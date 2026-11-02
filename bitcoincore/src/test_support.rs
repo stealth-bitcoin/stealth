@@ -4,9 +4,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use serde_json::json;
+use stealth_model::error::AnalysisError;
 
 use crate::config::{default_rpc_port, BitcoinCoreConfig};
 use crate::rpc::BitcoinCoreRpc;
+use crate::{ListTransactionEntry, ListUnspentEntry};
 
 pub(crate) fn temp_dir(label: &str) -> PathBuf {
     static SEQ: AtomicU64 = AtomicU64::new(0);
@@ -125,4 +127,37 @@ pub(crate) fn serve_node(
         Some("pass".into()),
     )
     .unwrap()
+}
+pub(crate) fn tx_entry(category: &str, address: &str, amount: f64) -> ListTransactionEntry {
+    serde_json::from_value(json!({
+        "txid": TXID, "address": address, "category": category, "amount": amount,
+    }))
+    .unwrap()
+}
+
+pub(crate) fn unspent_entry(address: &str, amount: f64) -> ListUnspentEntry {
+    serde_json::from_value(json!({
+        "txid": TXID, "vout": 0, "address": address, "amount": amount,
+    }))
+    .unwrap()
+}
+
+// A page as Core prints it after a fee bump whose replacement was mined.
+pub(crate) const ORIGINAL: &str =
+    "515ef5fdbfaebe7e5819b68a302739e92d7485517893b8fd3f7706e5496b2ccb";
+pub(crate) const REPLACEMENT: &str =
+    "a179853216e3e6c3bee813fb7f16c5cf4b81a85e974ebd8a99f45ebd13add7ab";
+pub(crate) const IN_MEMPOOL: &str =
+    "f5561a23e573423aeb6d9200aaf74db3ac73c83fae52f5261520d28506dadcd9";
+
+pub(crate) fn assert_names_call_and_txid(
+    result: Result<impl std::fmt::Debug, AnalysisError>,
+    call: &str,
+) {
+    let message = result.unwrap_err().to_string();
+    let body = message
+        .strip_prefix("environment unavailable: ")
+        .unwrap_or(&message);
+    assert!(body.starts_with(&format!("{call}: ")), "{message}");
+    assert!(message.contains(TXID), "{message}");
 }
