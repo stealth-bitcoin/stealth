@@ -131,7 +131,7 @@ impl TxGraph {
                         );
                     }
 
-                    // Change back to an input address already implies these two lines.
+                    // Change back to an input address already implies this line.
                     if change_back {
                         continue;
                     }
@@ -143,15 +143,6 @@ impl TxGraph {
                                 change.script_type, payment.script_type
                             ),
                         );
-                    }
-
-                    if let Some(meta) = self.addr_map.get(&change.address) {
-                        if meta.internal {
-                            note(
-                                "derivation_path",
-                                "Change uses an internal (BIP-44 /1/*) derivation path".into(),
-                            );
-                        }
                     }
                 }
             }
