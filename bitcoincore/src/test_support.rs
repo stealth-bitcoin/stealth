@@ -1,7 +1,12 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use std::sync::Arc;
+
+use serde_json::json;
+
 use crate::config::{default_rpc_port, BitcoinCoreConfig};
+use crate::rpc::BitcoinCoreRpc;
 
 pub(crate) fn temp_dir(label: &str) -> PathBuf {
     static SEQ: AtomicU64 = AtomicU64::new(0);
@@ -24,4 +29,100 @@ pub(crate) fn cookie_config(datadir: PathBuf, network: &str) -> BitcoinCoreConfi
         rpcpassword: None,
         cookie_file: None,
     }
+}
+pub(crate) const TXID: &str = "4a5e1e4baab89f3a32518a88c31bc87f618f76673e2cc77ab2127b7afdeda33b";
+pub(crate) const ADDR: &str = "bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080";
+
+/// A node that answers `failing` with `error` (a bare 403 when `error` is
+/// null, a raw 200 body when it is a string) and every other call with an
+/// empty result.
+pub(crate) fn fake_node(failing: &'static str, error: serde_json::Value) -> BitcoinCoreRpc {
+    serve_node(move |method| {
+        if method != failing {
+            ("200 OK", json!({ "result": {}, "error": null }).to_string())
+        } else if let Some(raw) = error.as_str() {
+            // A string stands for a raw, non-JSON 200 reply.
+            ("200 OK", raw.to_string())
+        } else if error.is_null() {
+            // Null stands for Core's empty-bodied 403.
+            ("403 Forbidden", String::new())
+        } else {
+            (
+                "500 Internal Server Error",
+                json!({ "result": null, "error": error }).to_string(),
+            )
+        }
+    })
+}
+
+/// A node answering each method with its result from `results`.
+pub(crate) fn answering_node(results: Vec<(&'static str, serde_json::Value)>) -> BitcoinCoreRpc {
+    serve_node(move |method| {
+        let result = results
+            .iter()
+            .find(|(name, _)| *name == method)
+            .map(|(_, result)| result.clone())
+            .unwrap_or_else(|| panic!("unexpected call {method}"));
+        (
+            "200 OK",
+            json!({ "result": result, "error": null }).to_string(),
+        )
+    })
+}
+
+// Serves JSON-RPC over HTTP, replying to each request by its method.
+pub(crate) fn serve_node(
+    reply: impl Fn(&str) -> (&'static str, String) + Send + Sync + 'static,
+) -> BitcoinCoreRpc {
+    use std::io::{BufRead, BufReader, Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let reply = Arc::new(reply);
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(stream) = stream else { return };
+            let reply = Arc::clone(&reply);
+            std::thread::spawn(move || {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut stream = stream;
+                loop {
+                    let mut length = 0;
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                            return;
+                        }
+                        let lower = line.to_ascii_lowercase();
+                        if let Some(value) = lower.strip_prefix("content-length:") {
+                            length = value.trim().parse().unwrap();
+                        }
+                        if line == "\r\n" {
+                            break;
+                        }
+                    }
+                    let mut body = vec![0; length];
+                    reader.read_exact(&mut body).unwrap();
+                    let request: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                    // A batch is an array; its first request names the method.
+                    let method = request
+                        .get("method")
+                        .or_else(|| request.get(0).and_then(|r| r.get("method")))
+                        .and_then(|m| m.as_str().map(str::to_owned))
+                        .unwrap_or_default();
+                    let (status, reply) = reply(&method);
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{reply}",
+                        reply.len()
+                    );
+                }
+            });
+        }
+    });
+    BitcoinCoreRpc::from_url(
+        &format!("http://127.0.0.1:{port}"),
+        Some("user".into()),
+        Some("pass".into()),
+    )
+    .unwrap()
 }
