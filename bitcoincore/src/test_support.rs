@@ -7,8 +7,8 @@ use serde_json::json;
 use stealth_model::error::AnalysisError;
 
 use crate::config::{default_rpc_port, BitcoinCoreConfig};
+use crate::history::{ListTransactionEntry, ListUnspentEntry};
 use crate::rpc::BitcoinCoreRpc;
-use crate::{ListTransactionEntry, ListUnspentEntry};
 
 pub(crate) fn temp_dir(label: &str) -> PathBuf {
     static SEQ: AtomicU64 = AtomicU64::new(0);

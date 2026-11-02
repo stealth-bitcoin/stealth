@@ -215,11 +215,11 @@ struct RawScriptPubKey {
 #[cfg(test)]
 mod tests {
     use super::{BitcoinCoreRpc, RawTransaction};
+    use crate::history::{ListTransactionEntry, ListUnspentEntry};
     use crate::rpc::JsonRpcBatchEnvelope;
     use crate::test_support::{
         assert_names_call_and_txid, tx_entry, unspent_entry, ADDR, ORIGINAL, TXID,
     };
-    use crate::{ListTransactionEntry, ListUnspentEntry};
     use bitcoin::{Amount, Txid};
     use serde_json::json;
     use stealth_model::error::AnalysisError;
