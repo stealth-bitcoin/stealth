@@ -7,9 +7,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use stealth_engine::error::HistoryOf;
 use stealth_engine::progress::ScanProgress;
 use stealth_engine::Report;
+
+use crate::error::ErrorBody;
 
 // Finished jobs stay queryable for a while, then get dropped lazily on
 // the next job creation (no dedicated timer).
@@ -19,14 +20,8 @@ const FINISHED_JOB_RETENTION: Duration = Duration::from_secs(15 * 60);
 #[derive(Debug, Clone)]
 pub enum JobOutcome {
     Done(Report),
-    Failed(String),
-    /// Stopped before loading a history above the limit.
-    HistoryTooLarge {
-        message: String,
-        of: HistoryOf,
-        tx_count: u64,
-        limit: u64,
-    },
+    /// The same error object a synchronous scan answers with.
+    Failed(ErrorBody),
     Cancelled,
 }
 
@@ -123,7 +118,10 @@ mod tests {
         let store = JobStore::default();
         let id = store.create(ScanProgress::new());
         store.finish(&id, JobOutcome::Cancelled);
-        store.finish(&id, JobOutcome::Failed("late".into()));
+        store.finish(
+            &id,
+            JobOutcome::Failed(crate::error::ApiError::Internal("late".into()).body()),
+        );
         let view = store.view(&id).expect("job must exist");
         assert!(matches!(view.outcome, Some(JobOutcome::Cancelled)));
     }

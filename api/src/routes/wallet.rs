@@ -8,11 +8,10 @@ use serde::{Deserialize, Serialize};
 use stealth_engine::engine::{
     AnalysisEngine, EngineSettings, HistoryLimit, ScanTarget, UtxoInput, DEFAULT_MAX_WALLET_TXS,
 };
-use stealth_engine::error::AnalysisError;
 use stealth_engine::progress::{ScanPhase, ScanProgress};
 use stealth_engine::Report;
 
-use crate::error::{history_of_name, ApiError};
+use crate::error::ApiError;
 use crate::jobs::JobOutcome;
 use crate::AppState;
 
@@ -126,7 +125,7 @@ async fn scans_create(
             // caller can even poll.
             state.jobs.finish(
                 &scan_id,
-                JobOutcome::Failed(ApiError::ScannerNotConfigured.to_string()),
+                JobOutcome::Failed(ApiError::ScannerNotConfigured.body()),
             );
         }
         Some(gw) => {
@@ -147,20 +146,7 @@ async fn scans_create(
                 } else {
                     match result {
                         Ok(report) => JobOutcome::Done(report),
-                        Err(
-                            error @ AnalysisError::HistoryTooLarge {
-                                of,
-                                tx_count,
-                                limit,
-                                ..
-                            },
-                        ) => JobOutcome::HistoryTooLarge {
-                            message: ApiError::Analysis(error).to_string(),
-                            of,
-                            tx_count,
-                            limit,
-                        },
-                        Err(error) => JobOutcome::Failed(ApiError::Analysis(error).to_string()),
+                        Err(error) => JobOutcome::Failed(ApiError::Analysis(error).body()),
                     }
                 };
                 jobs.finish(&job_id, outcome);
@@ -188,28 +174,19 @@ async fn scans_get(
             error: None,
             limit_exceeded: None,
         },
-        Some(JobOutcome::Failed(message)) => ScanJobStatus {
+        Some(JobOutcome::Failed(error)) => ScanJobStatus {
             state: "failed",
             progress: None,
             report: None,
-            error: Some(message),
-            limit_exceeded: None,
-        },
-        Some(JobOutcome::HistoryTooLarge {
-            message,
-            of,
-            tx_count,
-            limit,
-        }) => ScanJobStatus {
-            state: "failed",
-            progress: None,
-            report: None,
-            error: Some(message),
-            limit_exceeded: Some(LimitExceeded {
-                of: history_of_name(of),
-                tx_count,
-                limit,
-            }),
+            limit_exceeded: match (error.of, error.tx_count, error.limit) {
+                (Some(of), Some(tx_count), Some(limit)) => Some(LimitExceeded {
+                    of,
+                    tx_count,
+                    limit,
+                }),
+                _ => None,
+            },
+            error: Some(error.message),
         },
         Some(JobOutcome::Cancelled) => ScanJobStatus {
             state: "cancelled",
@@ -248,7 +225,7 @@ async fn scans_delete(
     if let Some(outcome) = view.outcome {
         let state_name = match outcome {
             JobOutcome::Done(_) => "done",
-            JobOutcome::Failed(_) | JobOutcome::HistoryTooLarge { .. } => "failed",
+            JobOutcome::Failed(_) => "failed",
             JobOutcome::Cancelled => "cancelled",
         };
         return Ok((StatusCode::OK, Json(ScanJobStateOnly { state: state_name })));

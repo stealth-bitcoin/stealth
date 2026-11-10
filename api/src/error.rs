@@ -77,51 +77,54 @@ impl ApiError {
             Self::Internal(_) => "internal_error",
         }
     }
-}
 
-impl IntoResponse for ApiError {
-    fn into_response(self) -> Response {
-        let status = self.status_code();
-        let message = self.to_string();
-        let code = self.error_code();
+    /// The `error` object of a failed request, and of a failed scan job.
+    pub(crate) fn body(&self) -> ErrorBody {
         let (of, tx_count, limit) = match self {
             Self::Analysis(AnalysisError::HistoryTooLarge {
                 of,
                 tx_count,
                 limit,
                 ..
-            }) => (Some(history_of_name(of)), Some(tx_count), Some(limit)),
+            }) => (Some(history_of_name(*of)), Some(*tx_count), Some(*limit)),
             _ => (None, None, None),
         };
-        let body = Json(ErrorResponse {
-            error: ErrorDetails {
-                code,
-                message,
-                of,
-                tx_count,
-                limit,
-            },
-        });
+        ErrorBody {
+            code: self.error_code(),
+            message: self.to_string(),
+            of,
+            tx_count,
+            limit,
+        }
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        let status = self.status_code();
+        let body = Json(ErrorResponse { error: self.body() });
         (status, body).into_response()
     }
 }
 
 #[derive(Debug, Serialize)]
 struct ErrorResponse {
-    error: ErrorDetails,
+    error: ErrorBody,
 }
 
-#[derive(Debug, Serialize)]
-struct ErrorDetails {
-    code: &'static str,
-    message: String,
+/// What a client can rely on: `code` and `message` are always present;
+/// the other fields only for the codes that name them.
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct ErrorBody {
+    pub(crate) code: &'static str,
+    pub(crate) message: String,
     /// Set for `history_too_large`.
     #[serde(skip_serializing_if = "Option::is_none")]
-    of: Option<&'static str>,
+    pub(crate) of: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    tx_count: Option<u64>,
+    pub(crate) tx_count: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    limit: Option<u64>,
+    pub(crate) limit: Option<u64>,
 }
 
 #[cfg(test)]
