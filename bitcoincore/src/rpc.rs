@@ -436,9 +436,9 @@ pub(crate) fn node_error(method: String, context: String, error: JsonRpcError) -
     }
 }
 
-// The node's answers when it cannot run the scan wallet: wallet support
-// disabled, or the wallet cannot be created (e.g. database or disk error).
+// The node's answer to a wallet call when its wallet support is disabled.
 pub(crate) const RPC_METHOD_NOT_FOUND: i64 = -32601;
+// Core's code for a wallet call that failed.
 const RPC_WALLET_ERROR: i64 = -4;
 // What importdescriptors reports a rescan failure with.
 pub(crate) const RPC_MISC_ERROR: i64 = -1;
@@ -565,21 +565,74 @@ pub(crate) fn import_call_error(error: RpcError) -> AnalysisError {
     }
 }
 
-// createwallet's answers when this node cannot run the scan wallet.
+// What Core answers, with -4, when it was built without descriptor wallets.
+const NO_DESCRIPTOR_WALLETS: &str = "Compiled without sqlite support";
+
+// createwallet's answers when this node cannot run the scan wallet: wallet
+// support disabled (no wallet RPCs) or built without descriptor wallets. Any
+// other -4 (a database or disk error) is the node's own error.
 pub(crate) fn history_unavailable(error: RpcError) -> AnalysisError {
     match error {
         RpcError::Node(
             _,
             JsonRpcError {
-                code: Some(RPC_METHOD_NOT_FOUND | RPC_WALLET_ERROR),
+                code: Some(RPC_METHOD_NOT_FOUND),
                 message,
             },
         ) => AnalysisError::history_unavailable(
             HistoryUnavailableReason::NoWalletSupport,
             format!("createwallet: {message}"),
         ),
+        RpcError::Node(
+            _,
+            JsonRpcError {
+                code: Some(RPC_WALLET_ERROR),
+                message,
+            },
+        ) if message.starts_with(NO_DESCRIPTOR_WALLETS) => AnalysisError::history_unavailable(
+            HistoryUnavailableReason::NoWalletSupport,
+            format!("createwallet: {message}"),
+        ),
+        RpcError::Node(method, error) => node_error(method, String::new(), on_the_node(error)),
         other => other.into(),
     }
+}
+
+/// A wallet error as a client may read it: Core's wallet errors name paths on the node
+/// (the wallet directory, a database file) and end its database errors with a newline.
+pub(crate) fn on_the_node(error: JsonRpcError) -> JsonRpcError {
+    JsonRpcError {
+        message: without_paths(error.message.trim_end()),
+        ..error
+    }
+}
+
+/// `message` with each path on the node, quoted or not, replaced by `[path]`.
+fn without_paths(message: &str) -> String {
+    let is_path = |text: &str| {
+        text.starts_with('/') || text.starts_with('~') || text.get(1..3) == Some(":\\")
+    };
+    let quoted: String = message
+        .split('\'')
+        .enumerate()
+        .map(|(i, part)| match i % 2 {
+            1 if is_path(part) => "[path]".to_owned(),
+            1 => format!("'{part}'"),
+            _ => part.to_owned(),
+        })
+        .collect();
+    quoted
+        .split(' ')
+        .map(|word| {
+            let bare = word.trim_end_matches(['.', ',', ';', ':', ')']);
+            if is_path(bare) {
+                format!("[path]{}", &word[bare.len()..])
+            } else {
+                word.to_owned()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// The request never got an answer. reqwest's message names the URL, so it
@@ -1352,17 +1405,68 @@ mod tests {
 
     #[test]
     fn a_node_that_cannot_run_the_scan_wallet_gives_history_unavailable() {
-        for code in [-32601, -4] {
+        for (code, message) in [
+            (-32601, "Method not found"),
+            (
+                -4,
+                "Compiled without sqlite support (required for descriptor wallets)",
+            ),
+        ] {
             let error = classify(&format!(
-                r#"{{"result": null, "error": {{"code": {code}, "message": "no wallet"}}}}"#
+                r#"{{"result": null, "error": {{"code": {code}, "message": "{message}"}}}}"#
             ));
             assert_eq!(
                 error,
                 AnalysisError::history_unavailable(
                     HistoryUnavailableReason::NoWalletSupport,
-                    "createwallet: no wallet"
+                    format!("createwallet: {message}")
                 ),
                 "{code}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_wallet_the_node_fails_to_create_is_its_rpc_error() {
+        for message in [
+            "Wallet file verification failed. SQLiteDatabase: Failed to open database: disk I/O error",
+            "Error: Disk space is too low!",
+        ] {
+            let error = classify(&format!(
+                r#"{{"result": null, "error": {{"code": -4, "message": "{message}"}}}}"#
+            ));
+            assert_eq!(
+                error,
+                AnalysisError::rpc("createwallet", String::new(), -4, message),
+                "{message}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_wallet_error_names_no_path_on_the_node_and_keeps_no_trailing_newline() {
+        // Core's own texts (wallet/walletdb.cpp, wallet/sqlite.cpp): a path on the node
+        // is the operator's to read in the node's log, not a client's.
+        for (message, shown) in [
+            (
+                "Failed to create database path '/home/alice/.bitcoin/regtest/wallets/_stealth_scan_1'. Database already exists.",
+                "Failed to create database path [path]. Database already exists.",
+            ),
+            (
+                "SQLiteDatabase: Failed to open database: unable to open database file\n",
+                "SQLiteDatabase: Failed to open database: unable to open database file",
+            ),
+            (
+                "Wallet file verification failed. Invalid -wallet path /home/alice/w. It must be a directory",
+                "Wallet file verification failed. Invalid -wallet path [path]. It must be a directory",
+            ),
+        ] {
+            let body = json!({ "result": null, "error": { "code": -4, "message": message } });
+            let error = classify(&body.to_string());
+            assert_eq!(
+                error,
+                AnalysisError::rpc("createwallet", String::new(), -4, shown),
+                "{message}"
             );
         }
     }
