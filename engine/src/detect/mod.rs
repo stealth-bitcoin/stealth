@@ -17,6 +17,7 @@ mod dust;
 mod linkage;
 mod origins;
 mod payjoin;
+mod script_type;
 mod signatures;
 
 #[cfg(test)]
