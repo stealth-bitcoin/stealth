@@ -2142,3 +2142,63 @@ fn possibly_moved_dust_moved_again_names_where_it_was_moved_from() {
     );
     assert_moved_from(f, txid(2));
 }
+
+#[test]
+fn pasted_attack_dust_already_spent_keeps_the_attack_note() {
+    let findings = spent_dust_with(
+        9,
+        &[(&wpkh(2), 50_000)],
+        vec![out(0, &wpkh(150), 49_000)],
+        true,
+        true,
+    );
+    let f = only(&findings);
+    assert_eq!(f.severity, Severity::Critical, "{f:?}");
+    assert_eq!(
+        f.description,
+        format!(
+            "Dust output {}:0 at {} (600 sats) was pasted as unspent but is already spent — \
+             parent TX {} matches a dust-attack pattern",
+            txid(1),
+            wpkh(1).assume_checked_ref(),
+            txid(1)
+        )
+    );
+}
+
+#[test]
+fn pasted_attack_dust_moved_and_already_spent_keeps_the_attack_note() {
+    let mut history = moved(
+        received(500, 9),
+        (txid(1), 0),
+        &[],
+        vec![out(0, &wpkh(12), 450)],
+        txid(3),
+    );
+    let child = txid(81);
+    let vin = vec![TxInputRef {
+        previous_txid: txid(3),
+        previous_vout: 0,
+        sequence: 0xffff_fffd,
+        coinbase: false,
+    }];
+    history
+        .transactions
+        .insert(child, tx(child, vin, vec![out(0, &wpkh(160), 300)]));
+    history
+        .wallet_txs
+        .push(entry(child, None, WalletTxCategory::Send));
+    let findings = dust_in(history, false);
+    let f = finding_from(&findings, txid(3));
+    assert_eq!(f.severity, Severity::Critical, "{f:?}");
+    assert_eq!(
+        f.description,
+        format!(
+            "Dust output {}:0 at {} (450 sats) was pasted as unspent but is already spent — it \
+             was moved from dust of TX {}, which matches a dust-attack pattern",
+            txid(3),
+            wpkh(12).assume_checked_ref(),
+            txid(1)
+        )
+    );
+}
