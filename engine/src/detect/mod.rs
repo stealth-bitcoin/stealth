@@ -15,6 +15,7 @@ mod change;
 mod coinjoin;
 mod dust;
 mod linkage;
+mod lookback;
 mod origins;
 mod payjoin;
 mod script_type;
