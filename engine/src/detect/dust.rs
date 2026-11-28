@@ -248,7 +248,11 @@ impl TxGraph {
                         thresholds,
                         &mut lineages,
                     );
-                    let (origin, _) = self.dust_lineage(&utxo.txid, thresholds, &mut lineages);
+                    let (origin, attack) = self.dust_lineage(&utxo.txid, thresholds, &mut lineages);
+                    let note = match &attack {
+                        Some(evidence) => attack_note(&utxo.txid, evidence),
+                        None => origin.note(true),
+                    };
                     finding.description = format!(
                     "{} output {}:{} at {} ({} sats) was pasted as unspent but is already spent{}",
                     capitalized(origin.noun()),
@@ -256,7 +260,7 @@ impl TxGraph {
                     utxo.vout,
                     utxo.address.assume_checked_ref(),
                     utxo.amount.to_sat(),
-                    origin.note(true),
+                    note,
                 );
                     finding
                 } else {
