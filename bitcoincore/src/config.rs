@@ -1,3 +1,5 @@
+//! Gateway configuration: stealth.ini, cookie files and the node's address.
+
 use std::fs;
 use std::path::{Path, PathBuf};
 

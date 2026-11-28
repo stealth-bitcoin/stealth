@@ -1,3 +1,5 @@
+//! Scan wallets: create, import, cache, unload and abort, and the rescan progress poller.
+
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};

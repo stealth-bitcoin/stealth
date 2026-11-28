@@ -1,3 +1,5 @@
+//! Wallet history: paged listtransactions, listunspent, their ancestors and the size check.
+
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::atomic::Ordering;
 

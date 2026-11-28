@@ -1,3 +1,5 @@
+//! The BlockchainGateway implementation over Bitcoin Core's RPC.
+
 use std::collections::HashSet;
 use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};

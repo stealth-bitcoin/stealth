@@ -1,3 +1,5 @@
+//! Decoding: raw transactions into DecodedTransaction, and the node values they carry.
+
 use bitcoin::address::NetworkUnchecked;
 use bitcoin::{Address, Amount, Txid};
 use serde::Deserialize;

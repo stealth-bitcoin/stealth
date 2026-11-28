@@ -1,3 +1,5 @@
+//! JSON-RPC transport: the gateway, its calls and batches, and how failures map to errors.
+
 use std::collections::HashMap;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, RwLock};
