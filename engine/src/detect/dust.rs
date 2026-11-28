@@ -22,6 +22,85 @@ const FEE_ONLY_SPEND: &str = "To get rid of it, spend it alone as fee: one coin 
      holds an ordinals inscription or runes, spending it as fee loses them: an ordinals \
      inscription goes to the miner and runes are burned; either way they are lost.";
 
+/// Advice for small change of the user's own spend, given after the freeze advice. The
+/// output may be the one the spend meant to make, such as inscription postage.
+const NEXT_TIME: &str = "If it is a remainder, next time let a remainder this small go to the \
+     fee, or leave it in the payment instead of splitting it off as change; if it carries an \
+     inscription or runes, or is a CoinJoin output, keep it as its own coin.";
+
+/// Whose spend made a dust coin, from the inputs of its parent tx.
+enum Origin {
+    /// Someone sent it: no normal coin of the wallet paid for it.
+    Received,
+    /// The spend spends a normal coin of the wallet: it is the user's change.
+    OwnChange(Spend),
+}
+
+/// The spend that made a coin the user's change.
+struct Spend {
+    txid: Txid,
+    /// Addresses of the spend's inputs that make it the user's.
+    from: Vec<String>,
+}
+
+impl Origin {
+    fn label(&self) -> &'static str {
+        match self {
+            Origin::Received => "received",
+            Origin::OwnChange(..) => "own_change",
+        }
+    }
+
+    /// What the description calls the coin.
+    fn noun(&self) -> &'static str {
+        match self {
+            Origin::OwnChange(..) => "change",
+            _ => "dust",
+        }
+    }
+
+    /// Adds the origin to `details`, with the input addresses of the coin's parent that make
+    /// it the user's.
+    fn describe(&self, details: &mut serde_json::Value) {
+        details["origin"] = json!(self.label());
+        if let Origin::OwnChange(spend) = self {
+            details["linking_input_addresses"] = json!(spend.from);
+        }
+    }
+
+    /// The description's note on whose spend made the coin, in the present or past tense.
+    fn note(&self, spent: bool) -> String {
+        let (spends, is) = if spent {
+            ("spent", "was")
+        } else {
+            ("spends", "is")
+        };
+        match self {
+            Origin::Received => String::new(),
+            Origin::OwnChange(Spend { txid, from }) => format!(
+                "; it {is} small change of your own spend in TX {txid}, which {spends} your \
+                 coins at {}",
+                list_addresses(from)
+            ),
+        }
+    }
+}
+
+fn add_once(list: &mut Vec<String>, text: &str) {
+    if !list.iter().any(|known| known == text) {
+        list.push(text.to_owned());
+    }
+}
+
+/// `text` with its first letter in upper case.
+fn capitalized(text: &str) -> String {
+    let mut chars = text.chars();
+    chars
+        .next()
+        .map(|first| first.to_uppercase().chain(chars).collect())
+        .unwrap_or_default()
+}
+
 impl TxGraph {
     // ── 3. Dust UTXO Detection ─────────────────────────────────────────────
     //
@@ -53,12 +132,15 @@ impl TxGraph {
                         utxo.amount,
                         thresholds,
                     );
+                    let (origin, _) = self.dust_lineage(&utxo.txid, thresholds);
                     finding.description = format!(
-                    "Dust output {}:{} at {} ({} sats) was pasted as unspent but is already spent",
+                    "{} output {}:{} at {} ({} sats) was pasted as unspent but is already spent{}",
+                    capitalized(origin.noun()),
                     utxo.txid,
                     utxo.vout,
                     utxo.address.assume_checked_ref(),
                     utxo.amount.to_sat(),
+                    origin.note(true),
                 );
                     finding
                 } else {
@@ -146,6 +228,41 @@ impl TxGraph {
         })
     }
 
+    /// Where a dust coin of `parent` came from, with the dust-attack evidence that marks it.
+    fn dust_lineage(
+        &self,
+        parent: &Txid,
+        thresholds: &DetectorThresholds,
+    ) -> (Origin, Option<serde_json::Value>) {
+        if let Some(evidence) = self.dust_attack_evidence(parent, thresholds) {
+            return (Origin::Received, Some(evidence));
+        }
+        // A CoinJoin round breaks the link to the coins it spent.
+        if self.coinjoin_shaped(parent) {
+            return (Origin::Received, None);
+        }
+        let mut own = Vec::new();
+        let mut own_normal = false;
+        for input in self.get_input_addresses(parent) {
+            let normal = input.value > thresholds.dust;
+            let text = input.address.assume_checked_ref().to_string();
+            if self.is_ours(&input.address) {
+                if normal {
+                    own_normal = true;
+                }
+                add_once(&mut own, &text);
+            }
+        }
+        if own_normal {
+            let spend = Spend {
+                txid: *parent,
+                from: own,
+            };
+            return (Origin::OwnChange(spend), None);
+        }
+        (Origin::Received, None)
+    }
+
     /// Outpoints of own dust in the UTXO list that no confirmed tx in the
     /// history spends.
     pub(crate) fn listed_dust(&self, thresholds: &DetectorThresholds) -> Vec<OutPoint> {
@@ -210,11 +327,11 @@ impl TxGraph {
         } else {
             Severity::Medium
         };
-        let attack = self.dust_attack_evidence(txid, thresholds);
-        let severity = if attack.is_some() {
-            Severity::Critical
-        } else {
-            base_severity
+        let (origin, attack) = self.dust_lineage(txid, thresholds);
+        let severity = match origin {
+            _ if attack.is_some() => Severity::Critical,
+            Origin::Received => base_severity,
+            Origin::OwnChange(..) => Severity::Low,
         };
         let mut details = json!({
             "status": "unspent",
@@ -224,6 +341,7 @@ impl TxGraph {
             "txid": txid,
             "vout": vout,
         });
+        origin.describe(&mut details);
         if let Some(ev) = attack.as_ref() {
             details["dust_attack"] = ev.clone();
         }
@@ -239,18 +357,27 @@ impl TxGraph {
             )
         } else {
             format!(
-                "Dust UTXO {}:{} at {} ({} sats, {}, unspent)",
+                "{} UTXO {}:{} at {} ({} sats, {}, unspent){}",
+                capitalized(origin.noun()),
                 txid,
                 vout,
                 address.assume_checked_ref(),
                 amt.to_sat(),
                 label,
+                origin.note(false),
             )
         };
-        let correction = format!(
-            "Freeze it in your wallet: spending it with your other coins links your \
-             other addresses to this one. {FEE_ONLY_SPEND}"
-        );
+        let correction = match &origin {
+            Origin::OwnChange(..) => format!(
+                "Freeze it in your wallet: as change of your own spend, it is already linked \
+                 to the coins that spend came from, and spending it with coins of another \
+                 origin links those to them as well. {FEE_ONLY_SPEND} {NEXT_TIME}"
+            ),
+            Origin::Received => format!(
+                "Freeze it in your wallet: spending it with your other coins links your \
+                 other addresses to this one. {FEE_ONLY_SPEND}"
+            ),
+        };
         Finding {
             vulnerability_type: VulnerabilityType::Dust,
             severity,
@@ -268,7 +395,7 @@ impl TxGraph {
         amt: Amount,
         thresholds: &DetectorThresholds,
     ) -> Finding {
-        let attack = self.dust_attack_evidence(txid, thresholds);
+        let (origin, attack) = self.dust_lineage(txid, thresholds);
         let alone = self.spent_from_its_address_only(&(*txid, vout), address);
         let severity = if attack.is_some() && !alone {
             Severity::Critical
@@ -282,6 +409,7 @@ impl TxGraph {
             "txid": txid,
             "vout": vout,
         });
+        origin.describe(&mut details);
         if let Some(ev) = attack.as_ref() {
             details["dust_attack"] = ev.clone();
         }
@@ -296,29 +424,39 @@ impl TxGraph {
             )
         } else {
             format!(
-                "Historical dust output {}:{} at {} ({} sats, already spent)",
+                "Historical {} output {}:{} at {} ({} sats, already spent){}",
+                origin.noun(),
                 txid,
                 vout,
                 address.assume_checked_ref(),
                 amt.to_sat(),
+                origin.note(true),
             )
+        };
+        let correction = match (&origin, alone) {
+            (Origin::OwnChange(..), true) => format!(
+                "This change has already been spent with no coins from your other \
+                 addresses, so this spend added no new link to it. {NEXT_TIME}"
+            ),
+            (Origin::OwnChange(..), false) => format!(
+                "This change has already been spent. From now on, freeze small change like \
+                 this in your wallet's coin control so it is never spent with your other \
+                 coins. {NEXT_TIME}"
+            ),
+            (_, true) => "This dust has already been spent with no coins from your other \
+                 addresses, so it linked none of them to this one. Keep any other dust \
+                 like it frozen in your wallet's coin control."
+                .into(),
+            (_, false) => "This dust has already been spent. From now on, freeze dust like \
+                 this in your wallet's coin control so it is never spent with your other coins."
+                .into(),
         };
         Finding {
             vulnerability_type: VulnerabilityType::Dust,
             severity,
             description,
             details: Some(details),
-            correction: Some(
-                if alone {
-                    "This dust has already been spent with no coins from your other \
-                     addresses, so it linked none of them to this one. Keep any other dust \
-                     like it frozen in your wallet's coin control."
-                } else {
-                    "This dust has already been spent. From now on, freeze dust like this \
-                     in your wallet's coin control so it is never spent with your other coins."
-                }
-                .into(),
-            ),
+            correction: Some(correction),
         }
     }
 
@@ -330,7 +468,7 @@ impl TxGraph {
         amt: Amount,
         thresholds: &DetectorThresholds,
     ) -> Finding {
-        let attack = self.dust_attack_evidence(txid, thresholds);
+        let (origin, attack) = self.dust_lineage(txid, thresholds);
         let severity = if attack.is_some() {
             Severity::Critical
         } else {
@@ -343,6 +481,7 @@ impl TxGraph {
             "txid": txid,
             "vout": vout,
         });
+        origin.describe(&mut details);
         if let Some(ev) = attack.as_ref() {
             details["dust_attack"] = ev.clone();
         }
@@ -357,11 +496,13 @@ impl TxGraph {
             )
         } else {
             format!(
-                "Dust output {}:{} at {} ({} sats, spend status unknown)",
+                "{} output {}:{} at {} ({} sats, spend status unknown){}",
+                capitalized(origin.noun()),
                 txid,
                 vout,
                 address.assume_checked_ref(),
                 amt.to_sat(),
+                origin.note(false),
             )
         };
         Finding {

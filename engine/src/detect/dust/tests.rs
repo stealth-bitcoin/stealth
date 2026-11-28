@@ -13,6 +13,7 @@ use crate::gateway::{
 };
 use crate::graph::TxGraph;
 use crate::types::{Finding, Severity};
+use serde_json::json;
 
 fn txid(n: u32) -> Txid {
     format!("{n:064x}").parse().expect("txid")
@@ -770,4 +771,609 @@ fn two_unattributed_inputs_with_two_equal_outputs_still_count() {
     let a = wpkh(1);
     let findings = dust_spending(with_outputs(dust_with_strangers(&a, 2), equal_outputs(2)));
     assert_eq!(findings.len(), 1, "{findings:?}");
+}
+
+/// A 100,000-sat coin at `a` peeled by `hops` spends, each paying a stranger and sending its
+/// change to the next own address, the last change being `change_sats` at `wpkh(10)`. The
+/// scan knows that last address, and the earlier ones when `inputs_known`. When `spent_with`
+/// is given, the last change is then spent with that coin (`wpkh(2)`, known) to a stranger;
+/// otherwise it is still unspent.
+fn own_change(
+    hops: u32,
+    change_sats: u64,
+    inputs_known: bool,
+    spent_with: Option<u64>,
+) -> WalletHistory {
+    let last = wpkh(10);
+    let fund = txid(1);
+    let mut transactions =
+        HashMap::from([(fund, tx(fund, vec![], vec![out(0, &wpkh(1), 100_000)]))]);
+    let mut wallet_txs = Vec::new();
+    if inputs_known {
+        wallet_txs.push(entry(fund, Some(&wpkh(1)), WalletTxCategory::Receive));
+    }
+    let (mut prev, mut held) = (fund, 100_000u64);
+    for hop in 1..=hops {
+        let id = txid(1 + hop);
+        let change = if hop == hops { change_sats } else { held / 2 };
+        let to = if hop == hops {
+            last.clone()
+        } else {
+            wpkh(20 + hop as u8)
+        };
+        let vin = vec![TxInputRef {
+            previous_txid: prev,
+            previous_vout: 1.min(hop - 1),
+            sequence: 0xffff_fffd,
+            coinbase: false,
+        }];
+        let vout = vec![
+            out(0, &wpkh(150 + hop as u8), held - change - 1_000),
+            out(1, &to, change),
+        ];
+        transactions.insert(id, tx(id, vin, vout));
+        if inputs_known {
+            wallet_txs.push(entry(id, None, WalletTxCategory::Send));
+        }
+        if inputs_known || hop == hops {
+            wallet_txs.push(entry(id, Some(&to), WalletTxCategory::Receive));
+        }
+        (prev, held) = (id, change);
+    }
+    let mut utxos = Vec::new();
+    match spent_with {
+        Some(sats) => {
+            let (other, child) = (txid(80), txid(81));
+            transactions.insert(other, tx(other, vec![], vec![out(0, &wpkh(2), sats)]));
+            wallet_txs.push(entry(other, Some(&wpkh(2)), WalletTxCategory::Receive));
+            let vin = [(prev, 1), (other, 0)]
+                .into_iter()
+                .map(|(previous_txid, previous_vout)| TxInputRef {
+                    previous_txid,
+                    previous_vout,
+                    sequence: 0xffff_fffd,
+                    coinbase: false,
+                })
+                .collect();
+            let vout = vec![out(0, &wpkh(160), sats + change_sats - 1_000)];
+            transactions.insert(child, tx(child, vin, vout));
+            wallet_txs.push(entry(child, None, WalletTxCategory::Send));
+        }
+        None => utxos.push(Utxo {
+            txid: prev,
+            vout: 1,
+            address: Some(last.clone()),
+            amount: Amount::from_sat(change_sats),
+            confirmations: 3,
+            script_type: DescriptorType::P2wpkh,
+        }),
+    }
+    WalletHistory {
+        wallet_txs,
+        utxos,
+        transactions,
+        internal_addresses: HashSet::new(),
+        derived_addresses: HashSet::new(),
+        ranged_addresses: HashSet::new(),
+        left_out: Default::default(),
+    }
+}
+
+/// Dust findings of `history`, from a partial scan when `partial`.
+fn dust_in(history: WalletHistory, partial: bool) -> Vec<Finding> {
+    let mut graph = TxGraph::from_wallet_history(history);
+    graph.partial_scan = partial;
+    let mut findings = Vec::new();
+    graph.detect_dust(&DetectorThresholds::default(), &mut findings);
+    findings
+}
+
+fn only(findings: &[Finding]) -> &Finding {
+    assert_eq!(findings.len(), 1, "{findings:?}");
+    &findings[0]
+}
+
+fn origin(f: &Finding) -> &str {
+    f.details
+        .as_ref()
+        .and_then(|d| d["origin"].as_str())
+        .unwrap_or_default()
+}
+
+/// The unspent finding of own change: Low, named as change of the user's spend, freeze first.
+fn assert_unspent_own_change(f: &Finding, parent: Txid, from: &Address<NetworkUnchecked>) {
+    assert_eq!(f.severity, Severity::Low, "{f:?}");
+    assert_eq!(origin(f), "own_change", "{f:?}");
+    let from = from.assume_checked_ref().to_string();
+    assert!(
+        f.description.contains(&format!(
+            "small change of your own spend in TX {parent}, which spends your coins at {from}"
+        )),
+        "{}",
+        f.description
+    );
+    assert!(
+        !f.description.contains("if that address"),
+        "{}",
+        f.description
+    );
+    assert_eq!(
+        f.correction,
+        Some(format!(
+            "Freeze it in your wallet: as change of your own spend, it is already linked to \
+             the coins that spend came from, and spending it with coins of another origin \
+             links those to them as well. {} {NEXT_TIME}",
+            super::FEE_ONLY_SPEND
+        ))
+    );
+    let details = f.details.as_ref().expect("details");
+    assert_eq!(details["linking_input_addresses"], json!([from]));
+    assert!(details.get("source_txid").is_none(), "{details}");
+}
+
+#[test]
+fn own_change_under_1000_sats_is_low_and_named_as_change() {
+    for sats in [600, 400] {
+        let findings = dust_in(own_change(1, sats, true, None), false);
+        assert_unspent_own_change(only(&findings), txid(2), &wpkh(1));
+    }
+}
+
+#[test]
+fn the_last_change_of_a_peel_chain_is_own_change() {
+    let findings = dust_in(own_change(4, 600, true, None), false);
+    assert_unspent_own_change(only(&findings), txid(5), &wpkh(23));
+}
+
+/// A 100,000-sat coin of a stranger at `wpkh(200)` paying `sats` to `a`, still unspent, and
+/// `recipients` other strangers 500 sats each.
+fn received(sats: u64, recipients: u8) -> WalletHistory {
+    let (a, stranger) = (wpkh(1), wpkh(200));
+    let (theirs, fund) = (txid(90), txid(1));
+    let mut vout = vec![out(0, &a, sats)];
+    vout.extend((1..=recipients).map(|n| out(u32::from(n), &wpkh(100 + n), 500)));
+    vout.push(out(u32::from(recipients) + 1, &stranger, 50_000));
+    let vin = vec![TxInputRef {
+        previous_txid: theirs,
+        previous_vout: 0,
+        sequence: 0xffff_fffd,
+        coinbase: false,
+    }];
+    WalletHistory {
+        wallet_txs: vec![entry(fund, Some(&a), WalletTxCategory::Receive)],
+        utxos: vec![Utxo {
+            txid: fund,
+            vout: 0,
+            address: Some(a.clone()),
+            amount: Amount::from_sat(sats),
+            confirmations: 3,
+            script_type: DescriptorType::P2wpkh,
+        }],
+        transactions: HashMap::from([
+            (theirs, tx(theirs, vec![], vec![out(0, &stranger, 100_000)])),
+            (fund, tx(fund, vin, vout)),
+        ]),
+        internal_addresses: HashSet::new(),
+        derived_addresses: HashSet::new(),
+        ranged_addresses: HashSet::new(),
+        left_out: Default::default(),
+    }
+}
+
+#[test]
+fn received_dust_keeps_its_severity_and_wording() {
+    for (sats, severity, label) in [
+        (600, Severity::Medium, "dust-class"),
+        (500, Severity::High, "STRICT_DUST"),
+    ] {
+        let findings = dust_in(received(sats, 0), false);
+        let f = only(&findings);
+        assert_eq!(f.severity, severity, "{f:?}");
+        assert_eq!(origin(f), "received", "{f:?}");
+        assert_eq!(
+            f.description,
+            format!(
+                "Dust UTXO {}:0 at {} ({sats} sats, {label}, unspent)",
+                txid(1),
+                wpkh(1).assume_checked_ref()
+            )
+        );
+        let correction = f.correction.as_deref().expect("a correction");
+        assert!(
+            correction.starts_with(
+                "Freeze it in your wallet: spending it with your other coins links your \
+                 other addresses to this one. To get rid of it"
+            ),
+            "{correction}"
+        );
+        assert!(!correction.contains("change"), "{correction}");
+    }
+}
+
+#[test]
+fn attack_shaped_dust_stays_critical_in_full_and_partial_scans() {
+    for partial in [false, true] {
+        let findings = dust_in(received(500, 9), partial);
+        let f = only(&findings);
+        assert_eq!(f.severity, Severity::Critical, "{f:?}");
+        assert_eq!(origin(f), "received", "{f:?}");
+        assert!(
+            f.description.ends_with("matches a dust-attack pattern"),
+            "{}",
+            f.description
+        );
+        assert!(!f.description.contains("change"), "{}", f.description);
+    }
+}
+
+#[test]
+fn own_change_spent_with_another_coin_is_a_low_historical_change_finding() {
+    let findings = dust_in(own_change(1, 600, true, Some(50_000)), false);
+    let f = only(&findings);
+    assert_eq!(f.severity, Severity::Low, "{f:?}");
+    assert_eq!(origin(f), "own_change", "{f:?}");
+    assert_eq!(f.details.as_ref().expect("details")["status"], "spent");
+    assert!(
+        f.description.starts_with("Historical change output"),
+        "{}",
+        f.description
+    );
+    assert!(
+        f.description.contains(&format!(
+            "small change of your own spend in TX {}, which spent your coins at {}",
+            txid(2),
+            wpkh(1).assume_checked_ref()
+        )),
+        "{}",
+        f.description
+    );
+    assert_eq!(
+        f.correction,
+        Some(format!(
+            "This change has already been spent. From now on, freeze small change like this \
+             in your wallet's coin control so it is never spent with your other coins. \
+             {NEXT_TIME}"
+        ))
+    );
+}
+
+/// The next-time line of the own change advice.
+const NEXT_TIME: &str = "If it is a remainder, next time let a remainder this small go to the \
+     fee, or leave it in the payment instead of splitting it off as change; if it carries an \
+     inscription or runes, or is a CoinJoin output, keep it as its own coin.";
+
+/// The finding of the last change of [`own_change`] after it is spent alone to its own
+/// address, from a scan that knows the earlier inputs when `inputs_known`.
+fn spent_alone(inputs_known: bool, partial: bool) -> Finding {
+    let mut history = own_change(1, 600, inputs_known, None);
+    history.utxos.clear();
+    let child = txid(81);
+    let vin = vec![TxInputRef {
+        previous_txid: txid(2),
+        previous_vout: 1,
+        sequence: 0xffff_fffd,
+        coinbase: false,
+    }];
+    history
+        .transactions
+        .insert(child, tx(child, vin, vec![out(0, &wpkh(10), 400)]));
+    history
+        .wallet_txs
+        .push(entry(child, None, WalletTxCategory::Send));
+    history
+        .wallet_txs
+        .push(entry(child, Some(&wpkh(10)), WalletTxCategory::Receive));
+    let findings = dust_in(history, partial);
+    findings
+        .into_iter()
+        .find(|f| {
+            f.details
+                .as_ref()
+                .is_some_and(|d| d["txid"] == json!(txid(2)))
+        })
+        .expect("the change's finding")
+}
+
+#[test]
+fn own_change_spent_alone_at_its_address_added_no_new_link() {
+    let f = spent_alone(true, false);
+    assert_eq!(f.severity, Severity::Low, "{f:?}");
+    assert_eq!(origin(&f), "own_change", "{f:?}");
+    assert_eq!(
+        f.correction,
+        Some(format!(
+            "This change has already been spent with no coins from your other addresses, so \
+             this spend added no new link to it. {NEXT_TIME}"
+        ))
+    );
+}
+
+#[test]
+fn a_full_scan_without_the_parents_input_data_reports_received_dust() {
+    let mut history = own_change(1, 600, true, None);
+    // The coin the parent spends could not be loaded, so its address is unknown.
+    history.transactions.remove(&txid(1));
+    let findings = dust_in(history, false);
+    let f = only(&findings);
+    assert_eq!(f.severity, Severity::Medium, "{f:?}");
+    assert_eq!(origin(f), "received", "{f:?}");
+}
+
+#[test]
+fn own_change_of_unknown_spend_status_is_named_as_change() {
+    let mut history = own_change(1, 600, true, None);
+    history.utxos.clear();
+    let findings = dust_in(history, false);
+    let f = only(&findings);
+    assert_eq!(f.severity, Severity::Low, "{f:?}");
+    assert_eq!(f.details.as_ref().expect("details")["status"], "unknown");
+    assert_eq!(
+        f.description,
+        format!(
+            "Change output {}:1 at {} (600 sats, spend status unknown); it is small change of \
+             your own spend in TX {}, which spends your coins at {}",
+            txid(2),
+            wpkh(10).assume_checked_ref(),
+            txid(2),
+            wpkh(1).assume_checked_ref()
+        )
+    );
+}
+
+#[test]
+fn received_dust_spent_with_another_coin_keeps_its_historical_finding() {
+    let findings = spent_dust(0, &[(&wpkh(2), 50_000)], vec![out(0, &wpkh(150), 49_000)]);
+    let f = spent_finding(&findings).expect("a spent dust finding");
+    assert_eq!(f.severity, Severity::Low, "{f:?}");
+    assert_eq!(origin(f), "received", "{f:?}");
+    assert!(
+        f.description.starts_with("Historical dust output"),
+        "{}",
+        f.description
+    );
+    assert!(!f.description.contains("change"), "{}", f.description);
+}
+
+/// The finding of the last change of [`own_change`], spent with another coin but pasted as
+/// unspent, from a scan that knows the earlier inputs when `inputs_known`.
+fn pasted_spent(inputs_known: bool, partial: bool) -> Finding {
+    let mut history = own_change(1, 600, inputs_known, Some(50_000));
+    history.utxos.push(Utxo {
+        txid: txid(2),
+        vout: 1,
+        address: Some(wpkh(10)),
+        amount: Amount::from_sat(600),
+        confirmations: 3,
+        script_type: DescriptorType::P2wpkh,
+    });
+    let findings = dust_in(history, partial);
+    only(&findings).clone()
+}
+
+#[test]
+fn pasted_own_change_already_spent_is_named_as_change() {
+    let f = pasted_spent(true, false);
+    assert_eq!(f.severity, Severity::Low, "{f:?}");
+    assert_eq!(origin(&f), "own_change", "{f:?}");
+    assert_eq!(
+        f.description,
+        format!(
+            "Change output {}:1 at {} (600 sats) was pasted as unspent but is already spent; \
+             it was small change of your own spend in TX {}, which spent your coins at {}",
+            txid(2),
+            wpkh(10).assume_checked_ref(),
+            txid(2),
+            wpkh(1).assume_checked_ref()
+        )
+    );
+}
+
+#[test]
+fn an_intended_small_output_of_an_own_spend_is_not_told_to_go_to_the_fee() {
+    // An inscription move: one own input, 546 sats of postage and a larger change.
+    let (a, postage, change) = (wpkh(1), wpkh(10), wpkh(11));
+    let (fund, moved) = (txid(1), txid(2));
+    let vin = vec![TxInputRef {
+        previous_txid: fund,
+        previous_vout: 0,
+        sequence: 0xffff_fffd,
+        coinbase: false,
+    }];
+    let history = WalletHistory {
+        wallet_txs: vec![
+            entry(fund, Some(&a), WalletTxCategory::Receive),
+            entry(moved, None, WalletTxCategory::Send),
+            entry(moved, Some(&postage), WalletTxCategory::Receive),
+            entry(moved, Some(&change), WalletTxCategory::Receive),
+        ],
+        utxos: vec![Utxo {
+            txid: moved,
+            vout: 0,
+            address: Some(postage.clone()),
+            amount: Amount::from_sat(546),
+            confirmations: 3,
+            script_type: DescriptorType::P2wpkh,
+        }],
+        transactions: HashMap::from([
+            (fund, tx(fund, vec![], vec![out(0, &a, 100_000)])),
+            (
+                moved,
+                tx(
+                    moved,
+                    vin,
+                    vec![out(0, &postage, 546), out(1, &change, 98_454)],
+                ),
+            ),
+        ]),
+        internal_addresses: HashSet::new(),
+        derived_addresses: HashSet::new(),
+        ranged_addresses: HashSet::new(),
+        left_out: Default::default(),
+    };
+    let findings = dust_in(history, false);
+    let f = only(&findings);
+    assert_eq!(f.severity, Severity::Low, "{f:?}");
+    assert_eq!(origin(f), "own_change", "{f:?}");
+    assert_eq!(
+        f.correction,
+        Some(format!(
+            "Freeze it in your wallet: as change of your own spend, it is already linked to \
+             the coins that spend came from, and spending it with coins of another origin \
+             links those to them as well. {} If it is a remainder, next time let a remainder \
+             this small go to the fee, or leave it in the payment instead of splitting it off \
+             as change; if it carries an inscription or runes, or is a CoinJoin output, keep \
+             it as its own coin.",
+            super::FEE_ONLY_SPEND
+        ))
+    );
+}
+
+/// `history` after the user moves the coin `from` (worth `from_sats`) to `to_sats` at a new own
+/// address in tx `id`, with `extra` as further own inputs, each from its own funding tx; the
+/// UTXO list then holds only the new coin. Returns the new coin's outpoint txid.
+fn moved(
+    mut history: WalletHistory,
+    from: (Txid, u32),
+    extra: &[u64],
+    vout: Vec<TxOutput>,
+    id: Txid,
+) -> WalletHistory {
+    let input = |previous_txid, previous_vout| TxInputRef {
+        previous_txid,
+        previous_vout,
+        sequence: 0xffff_fffd,
+        coinbase: false,
+    };
+    let mut vin = vec![input(from.0, from.1)];
+    for (i, sats) in extra.iter().enumerate() {
+        let (fund, address) = (txid(40 + i as u32), wpkh(40 + i as u8));
+        history
+            .transactions
+            .insert(fund, tx(fund, vec![], vec![out(0, &address, *sats)]));
+        history
+            .wallet_txs
+            .push(entry(fund, Some(&address), WalletTxCategory::Receive));
+        vin.push(input(fund, 0));
+    }
+    history.utxos.clear();
+    for o in &vout {
+        let Some(address) = o.address.clone() else {
+            continue;
+        };
+        // `wpkh(12)` to `wpkh(19)` stand for the user's new addresses.
+        if (12..20).any(|seed| wpkh(seed) == address) {
+            history
+                .wallet_txs
+                .push(entry(id, Some(&address), WalletTxCategory::Receive));
+            history.utxos.push(Utxo {
+                txid: id,
+                vout: o.n,
+                address: Some(address),
+                amount: o.value,
+                confirmations: 3,
+                script_type: DescriptorType::P2wpkh,
+            });
+        }
+    }
+    history
+        .wallet_txs
+        .push(entry(id, None, WalletTxCategory::Send));
+    history.transactions.insert(id, tx(id, vin, vout));
+    history
+}
+
+/// The finding of the coin created by tx `id`.
+fn finding_from(findings: &[Finding], id: Txid) -> &Finding {
+    findings
+        .iter()
+        .find(|f| f.details.as_ref().is_some_and(|d| d["txid"] == json!(id)))
+        .unwrap_or_else(|| panic!("no finding of {id}: {findings:?}"))
+}
+
+#[test]
+fn received_dust_moved_alone_to_a_new_own_address_stays_received_dust() {
+    let history = moved(
+        received(600, 0),
+        (txid(1), 0),
+        &[],
+        vec![out(0, &wpkh(12), 400)],
+        txid(3),
+    );
+    let findings = dust_in(history, false);
+    let f = finding_from(&findings, txid(3));
+    assert_eq!(f.severity, Severity::High, "{f:?}");
+    assert_eq!(origin(f), "received", "{f:?}");
+    assert_eq!(
+        f.description,
+        format!(
+            "Dust UTXO {}:0 at {} (400 sats, STRICT_DUST, unspent)",
+            txid(3),
+            wpkh(12).assume_checked_ref()
+        )
+    );
+}
+
+#[test]
+fn received_dust_spent_with_a_normal_own_coin_leaves_own_change() {
+    let history = moved(
+        received(600, 0),
+        (txid(1), 0),
+        &[50_000],
+        vec![out(0, &wpkh(150), 49_000), out(1, &wpkh(12), 400)],
+        txid(3),
+    );
+    let findings = dust_in(history, false);
+    let f = finding_from(&findings, txid(3));
+    assert_eq!(f.severity, Severity::Low, "{f:?}");
+    assert_eq!(origin(f), "own_change", "{f:?}");
+}
+
+#[test]
+fn a_coinjoin_shaped_spend_of_the_users_coin_does_not_leave_own_change() {
+    let mut history = own_change(1, 600, true, None);
+    let mut extra = Vec::new();
+    for i in 0..3u32 {
+        let theirs = txid(90 + i);
+        history.transactions.insert(
+            theirs,
+            tx(theirs, vec![], vec![out(0, &wpkh(200 + i as u8), 60_000)]),
+        );
+        extra.push(TxInputRef {
+            previous_txid: theirs,
+            previous_vout: 0,
+            sequence: 0xffff_fffd,
+            coinbase: false,
+        });
+    }
+    if let Some(round) = history.transactions.get_mut(&txid(2)) {
+        round.vin.extend(extra);
+        round.vout = vec![
+            out(0, &wpkh(150), 50_000),
+            out(1, &wpkh(10), 600),
+            out(2, &wpkh(151), 50_000),
+        ];
+    }
+    let findings = dust_in(history, false);
+    let f = only(&findings);
+    assert_eq!(f.severity, Severity::Medium, "{f:?}");
+    assert_eq!(origin(f), "received", "{f:?}");
+}
+
+#[test]
+fn an_own_input_of_exactly_1000_sats_is_dust_and_1001_a_normal_coin() {
+    for (sats, severity, expected) in [
+        (1_000, Severity::High, "received"),
+        (1_001, Severity::Low, "own_change"),
+    ] {
+        let history = moved(
+            received(600, 0),
+            (txid(1), 0),
+            &[sats],
+            vec![out(0, &wpkh(150), 800), out(1, &wpkh(12), 400)],
+            txid(3),
+        );
+        let findings = dust_in(history, false);
+        let f = finding_from(&findings, txid(3));
+        assert_eq!((f.severity, origin(f)), (severity, expected), "{f:?}");
+    }
 }
