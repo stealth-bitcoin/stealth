@@ -17,7 +17,7 @@ use stealth_engine::gateway::{
 };
 use stealth_engine::{Report, TxGraph};
 
-use crate::oracle::{Expectation, Where};
+use crate::oracle::{Check, Expectation, Where};
 use crate::pieces::Piece;
 
 pub type Addr = Address<NetworkUnchecked>;
@@ -97,6 +97,79 @@ impl Story {
             Where::Tx(txid) | Where::Output(txid, _) => self.piece_txids[index].contains(txid),
             Where::Address(address) => self.piece_addresses[index].contains(address),
             Where::Wallet => true,
+        }
+    }
+
+    /// Every transaction id the pieces made, in the order they were made: a transaction
+    /// comes after the ones it spends. Conflicted ids are among them.
+    pub fn txids_in_order(&self) -> Vec<Txid> {
+        self.piece_txids.iter().flatten().copied().collect()
+    }
+
+    /// The same story with its ids rewritten through `txids` and `addresses`, as another
+    /// tier realises them. The sends keep their planned fee and vsize: the fee rate is a
+    /// plan this tier states and the regtest tier leaves out of its judgement (see
+    /// `regtest::judged`). The history keeps the in-memory ids: the oracle never reads it.
+    pub fn translate(
+        &self,
+        txids: &HashMap<Txid, Txid>,
+        addresses: &HashMap<String, String>,
+    ) -> Story {
+        let txid = |t: &Txid| {
+            *txids
+                .get(t)
+                .unwrap_or_else(|| panic!("{t} was not realised"))
+        };
+        let address = |a: &String| {
+            addresses
+                .get(a)
+                .cloned()
+                .unwrap_or_else(|| panic!("{a} was not realised"))
+        };
+        let place = |at: &Where| match at {
+            Where::Tx(t) => Where::Tx(txid(t)),
+            Where::Output(t, vout) => Where::Output(txid(t), *vout),
+            Where::Address(a) => Where::Address(address(a)),
+            Where::Wallet => Where::Wallet,
+        };
+        let check = |c: &Check| match c {
+            Check::PeelHops(hops) => Check::PeelHops(hops.iter().map(txid).collect()),
+            other => other.clone(),
+        };
+        Story {
+            pieces: self.pieces.clone(),
+            history: self.history.clone(),
+            expectations: self
+                .expectations
+                .iter()
+                .map(|e| Expectation {
+                    vtype: e.vtype,
+                    kind: e.kind,
+                    at: place(&e.at),
+                    checks: e.checks.iter().map(check).collect(),
+                    piece: e.piece.clone(),
+                })
+                .collect(),
+            sends: self
+                .sends
+                .iter()
+                .map(|s| SendRecord {
+                    txid: txid(&s.txid),
+                    ..s.clone()
+                })
+                .collect(),
+            risky: self.risky.iter().map(txid).collect(),
+            conflicted: self.conflicted.iter().map(txid).collect(),
+            piece_txids: self
+                .piece_txids
+                .iter()
+                .map(|ids| ids.iter().map(txid).collect())
+                .collect(),
+            piece_addresses: self
+                .piece_addresses
+                .iter()
+                .map(|list| list.iter().map(address).collect())
+                .collect(),
         }
     }
 }

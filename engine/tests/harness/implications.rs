@@ -6,7 +6,7 @@
 //!
 //! Pairs left out of the map, and why:
 //! - Consolidate -> UTXO_AGE_SPREAD: the detector reads the ages of the unspent coins, and a
-//!   consolidation spends the coins it joins.
+//!   consolidation spends the coins it joins; neither tier can show the row, so it stays out.
 //! - DustAttack -> DUST: the engine reports the attack as the DUST finding itself (CRITICAL,
 //!   with `dust_attack` evidence), so the piece plants that finding directly.
 //! - ReceiveTainted spent together -> TAINTED_UTXO_MERGE: planted by the piece directly.
