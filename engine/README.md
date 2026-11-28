@@ -18,7 +18,7 @@ Primary public scanning API: `TxGraph::detect_all(...)`.
 | 2   | Common-input-ownership heuristic (CIOH) | HIGH – CRITICAL  |
 | 3   | Dust UTXO reception                     | LOW – CRITICAL   |
 | 4   | Dust spent alongside normal inputs      | MEDIUM – HIGH (MEDIUM only for possible ties in partial scans) |
-| 5   | Identifiable change outputs             | MEDIUM           |
+| 5   | Identifiable change outputs             | LOW – MEDIUM (LOW only for a possible PayJoin received) |
 | 6   | UTXOs born from consolidation txs       | MEDIUM           |
 | 7   | Mixed script types in inputs            | HIGH             |
 | 8   | Cross-origin cluster merge              | HIGH             |
