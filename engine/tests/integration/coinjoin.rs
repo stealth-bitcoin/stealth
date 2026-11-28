@@ -109,6 +109,29 @@ fn a_coinjoin_round_is_no_merge_of_the_participants_coins() {
     wallets[0].send_raw_transaction(&tx).unwrap();
     mine(&node, 1, &da);
 
+    // Alice later spends that change with a larger coin of hers.
+    let big = wallets[0].new_address().unwrap();
+    node.client
+        .send_to_address(&big, Amount::from_sat(200_000))
+        .unwrap();
+    mine(&node, 1, &da);
+    let merge = wallets[0]
+        .create_raw_transaction(
+            &[
+                input_at(&wallets[0], &alice_change),
+                input_at(&wallets[0], &big),
+            ],
+            &[Output::new(da.clone(), Amount::from_sat(196_000))],
+        )
+        .unwrap()
+        .transaction()
+        .unwrap();
+    let signed = wallets[0].sign_raw_transaction_with_wallet(&merge).unwrap();
+    wallets[0]
+        .send_raw_transaction(&signed.into_model().unwrap().tx)
+        .unwrap();
+    mine(&node, 1, &da);
+
     // An output limit the round's eight outputs fit, so only the round skip keeps
     // consolidation quiet.
     let thresholds = stealth_engine::config::DetectorThresholds {
@@ -127,4 +150,40 @@ fn a_coinjoin_round_is_no_merge_of_the_participants_coins() {
         let found = about(&report, vtype, "txid", &round);
         assert!(found.is_empty(), "{vtype}: {found:?}");
     }
+
+    // Only alice's 6,000-sat output (output 4) is change, and its merge is toxic.
+    let change = about(&report, VulnerabilityType::ChangeDetection, "txid", &round);
+    assert_eq!(change.len(), 1, "{change:?}");
+    let reasons = change[0].details.as_ref().expect("details")["reasons"].clone();
+    assert_eq!(reasons.as_array().map(Vec::len), Some(2), "{reasons}");
+    assert!(
+        reasons[0]
+            .as_str()
+            .is_some_and(|r| r.contains("output 4 (6000 sats)")),
+        "{reasons}"
+    );
+    // Alice's two coins paid for that change together, so it ties their addresses.
+    let tied = change[0].details.as_ref().expect("details")["tied_addresses"].clone();
+    let mut expected = vec![coins[0].1.to_string(), coins[1].1.to_string()];
+    let mut got: Vec<String> = tied
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|a| a.as_str().map(String::from))
+        .collect();
+    expected.sort();
+    got.sort();
+    assert_eq!(got, expected, "{tied}");
+
+    let toxic = about(
+        &report,
+        VulnerabilityType::ToxicChange,
+        "source_txid",
+        &round,
+    );
+    assert_eq!(toxic.len(), 1, "{toxic:?}");
+    assert_eq!(
+        toxic[0].details.as_ref().expect("details")["change_vout"],
+        4
+    );
 }

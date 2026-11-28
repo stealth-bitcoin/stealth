@@ -62,6 +62,18 @@ impl TxGraph {
         let joined = addresses.iter().any(|a| self.is_ours(a));
         (joined && !self.partial_scan) || round_outputs(&values)
     }
+
+    /// An output of the CoinJoin round `txid` at a value an output not the user's also
+    /// pays: a mixed coin, not change.
+    pub(super) fn coinjoin_denomination(&self, txid: &Txid, value: Amount) -> bool {
+        self.coinjoin_shaped(txid)
+            && self
+                .output_cache
+                .get(txid)
+                .into_iter()
+                .flatten()
+                .any(|o| o.value == value && !self.is_ours(&o.address))
+    }
 }
 
 /// Outputs, counted per value, only a round pays: at least half at values two or more

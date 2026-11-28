@@ -133,7 +133,13 @@ Some exchange batches can still pass, and then lose `EXCHANGE_ORIGIN`, unless yo
 A round's inputs belong to different people, so `CIOH`, `CLUSTER_MERGE`, `CONSOLIDATION`,
 `SCRIPT_TYPE_MIXING`, `UNNECESSARY_INPUT`, `DUST_SPENDING`, `EXCHANGE_ORIGIN` and
 `BEHAVIORAL_FINGERPRINT` leave it out. `TAINTED_UTXO_MERGE` reports only a tainted coin of
-yours put into the round, never other people's coins as your clean inputs.
+yours put into the round, never other people's coins as your clean inputs. An output of yours is a mixed coin when someone else's output pays the same
+value; any other output of yours is change. `CHANGE_DETECTION` reports it when you have an
+input above the dust threshold in the round, and says which of your input addresses it ties
+together when you brought coins from two or more: together they paid for that change, so it
+links them even though `CIOH` is silent. `TOXIC_CHANGE` reports it, under the same input
+condition, once it is merged with a larger coin, if it is within the toxic change band (546
+to 10,000 sats by default).
 
 ### Warning types
 

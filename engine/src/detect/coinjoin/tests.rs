@@ -7,6 +7,7 @@ use bitcoin::hashes::Hash;
 use bitcoin::{
     Address, Amount, Network, ScriptBuf, Txid, WPubkeyHash, WitnessProgram, WitnessVersion,
 };
+use serde_json::Value;
 
 use crate::config::DetectorThresholds;
 use crate::gateway::{
@@ -575,6 +576,198 @@ fn the_same_txs_built_alone_still_leave_a_behavioral_fingerprint() {
     assert_eq!(findings.len(), 1, "{findings:?}");
 }
 
+// ── change in a round ───────────────────────────────────────────────────────
+
+fn reasons(finding: &Finding) -> Vec<String> {
+    finding
+        .details
+        .as_ref()
+        .and_then(|d| d["reasons"].as_array())
+        .map(|r| {
+            r.iter()
+                .filter_map(Value::as_str)
+                .map(String::from)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+#[test]
+fn only_the_users_odd_output_of_a_round_is_change() {
+    let mut c = chain_of(&own());
+    joinmarket(&mut c, wpkh);
+    let findings = run(&c.graph(false), VulnerabilityType::ChangeDetection);
+    assert_eq!(findings.len(), 1, "{findings:?}");
+    let reasons = reasons(&findings[0]);
+    assert_eq!(reasons.len(), 2, "{reasons:?}");
+    assert!(reasons[0].contains("output 3"), "{reasons:?}");
+    assert!(reasons[0].contains("1390000 sats"), "{reasons:?}");
+}
+
+#[test]
+fn round_change_says_it_ties_the_users_input_addresses_together() {
+    let mut c = chain_of(&own());
+    joinmarket(&mut c, wpkh);
+    let findings = run(&c.graph(false), VulnerabilityType::ChangeDetection);
+    let (a, b) = (
+        wpkh(1).assume_checked_ref().to_string(),
+        wpkh(2).assume_checked_ref().to_string(),
+    );
+    let reasons = reasons(&findings[0]);
+    assert_eq!(
+        reasons[1],
+        format!("It also ties your inputs at {a}, {b} together, since together they paid for it"),
+        "{reasons:?}"
+    );
+    let details = findings[0].details.as_ref().expect("details");
+    assert_eq!(details["tied_addresses"], serde_json::json!([a, b]));
+}
+
+#[test]
+fn round_change_of_one_input_address_ties_nothing_together() {
+    let mut c = chain_of(&own());
+    wabisabi(&mut c);
+    let findings = run(&c.graph(false), VulnerabilityType::ChangeDetection);
+    let details = findings[0].details.as_ref().expect("details");
+    assert_eq!(details["tied_addresses"], serde_json::json!([]));
+}
+
+#[test]
+fn a_round_paying_the_user_only_equal_outputs_leaves_no_change() {
+    let mut c = chain_of(&own());
+    // A postmix address on the change chain would otherwise count as change.
+    c.internal.push(wpkh(11));
+    whirlpool(&mut c);
+    let findings = run(&c.graph(false), VulnerabilityType::ChangeDetection);
+    assert!(findings.is_empty(), "{findings:?}");
+}
+
+#[test]
+fn every_odd_output_of_the_user_in_a_wabisabi_round_is_change() {
+    let mut c = chain_of(&own());
+    wabisabi(&mut c);
+    let findings = run(&c.graph(false), VulnerabilityType::ChangeDetection);
+    assert_eq!(findings.len(), 1, "{findings:?}");
+    let reasons = reasons(&findings[0]);
+    assert_eq!(reasons.len(), 1, "{reasons:?}");
+    assert!(reasons[0].contains("output 2"), "{reasons:?}");
+}
+
+/// Ten outputs of the user at values no other party pays: the round's change finding keeps
+/// to the six reasons every change finding keeps, and still names each of those outputs.
+#[test]
+fn every_change_output_of_a_round_is_named_within_the_reasons_cap() {
+    let mut c = chain_of(&own());
+    let me = wpkh(1);
+    let strangers: Vec<Addr> = (201..=204).map(wpkh).collect();
+    let mut inputs: Vec<(&Addr, u64)> = vec![(&me, 9_000_000)];
+    inputs.extend(strangers.iter().map(|s| (s, 1_100_000)));
+    let theirs: Vec<Addr> = (211..=214).map(wpkh).collect();
+    let mine: Vec<Addr> = (11..=16).map(wpkh).chain((3..=6).map(wpkh)).collect();
+    let values: Vec<u64> = (0..mine.len() as u64)
+        .map(|i| 100_000 + 7_919 * i)
+        .collect();
+    let mut outputs: Vec<(&Addr, u64)> = theirs.iter().map(|a| (a, 1_000_000)).collect();
+    outputs.extend(mine.iter().zip(values.iter().copied()));
+    c.round(&inputs, &outputs);
+    let findings = run(&c.graph(false), VulnerabilityType::ChangeDetection);
+    assert_eq!(findings.len(), 1, "{findings:?}");
+    let reasons = reasons(&findings[0]);
+    assert!(
+        reasons.len() <= 6,
+        "{} reasons: {reasons:#?}",
+        reasons.len()
+    );
+    // The user's outputs follow the other four: outputs 4 to 13.
+    for (n, sats) in values.iter().enumerate() {
+        let named = format!(" {} ({sats} sats)", n + 4);
+        assert!(
+            reasons.iter().any(|r| r.contains(&named)),
+            "{named}: {reasons:#?}"
+        );
+    }
+}
+
+/// A round with a 5,000-sat denomination: the user's equal output at `wpkh(11)` (output 0)
+/// and 2,000 sats of change at `wpkh(12)` (output 4).
+fn small_round(c: &mut Chain) -> Txid {
+    c.round(
+        &[
+            (&wpkh(1), 8_000),
+            (&wpkh(201), 6_000),
+            (&wpkh(202), 6_000),
+            (&wpkh(203), 6_000),
+        ],
+        &[
+            (&wpkh(11), 5_000),
+            (&wpkh(211), 5_000),
+            (&wpkh(212), 5_000),
+            (&wpkh(213), 5_000),
+            (&wpkh(12), 2_000),
+        ],
+    )
+}
+
+#[test]
+fn a_rounds_equal_output_merged_later_is_not_toxic_change() {
+    let mut c = chain_of(&own());
+    let round = small_round(&mut c);
+    let big = c.coin(&wpkh(3), 50_000);
+    c.spend(&[(round, 0), big], &[(&wpkh(240), 54_000)]);
+    let findings = run(&c.graph(false), VulnerabilityType::ToxicChange);
+    assert!(findings.is_empty(), "{findings:?}");
+}
+
+#[test]
+fn a_rounds_odd_output_merged_later_is_toxic_change() {
+    let mut c = chain_of(&own());
+    let round = small_round(&mut c);
+    let big = c.coin(&wpkh(3), 50_000);
+    c.spend(&[(round, 4), big], &[(&wpkh(240), 51_000)]);
+    let findings = run(&c.graph(false), VulnerabilityType::ToxicChange);
+    assert_eq!(findings.len(), 1, "{findings:?}");
+    let details = findings[0].details.as_ref().expect("details");
+    assert_eq!(details["source_txid"], round.to_string());
+    assert_eq!(details["change_vout"], 4);
+}
+
+#[test]
+fn small_change_remixed_in_a_round_ties_nothing() {
+    let mut c = chain_of(&own());
+    let payment = c.round(
+        &[(&wpkh(1), 100_000)],
+        &[(&wpkh(240), 90_000), (&wpkh(12), 2_000)],
+    );
+    let big = c.coin(&wpkh(3), 1_000_000);
+    let mut coins = vec![(payment, 1), big];
+    coins.extend((201..=203).map(|s| c.coin(&wpkh(s), 1_100_000)));
+    c.spend(
+        &coins,
+        &[
+            (&wpkh(11), 1_000_000),
+            (&wpkh(211), 1_000_000),
+            (&wpkh(212), 1_000_000),
+            (&wpkh(213), 1_000_000),
+            (&wpkh(14), 1_500),
+        ],
+    );
+    let findings = run(&c.graph(false), VulnerabilityType::ToxicChange);
+    assert!(findings.is_empty(), "{findings:?}");
+}
+
+#[test]
+fn change_equal_to_the_payment_of_an_ordinary_spend_is_still_toxic() {
+    let mut c = chain_of(&own());
+    let payment = c.round(
+        &[(&wpkh(1), 10_000)],
+        &[(&wpkh(240), 4_000), (&wpkh(12), 4_000)],
+    );
+    let big = c.coin(&wpkh(3), 50_000);
+    c.spend(&[(payment, 1), big], &[(&wpkh(241), 53_000)]);
+    let findings = run(&c.graph(false), VulnerabilityType::ToxicChange);
+    assert_eq!(findings.len(), 1, "{findings:?}");
+}
+
 // ── as many input addresses as equal outputs ────────────────────────────────
 
 /// A hot wallet's batch withdrawal: coins at `addresses` exchange addresses paying five
@@ -630,6 +823,22 @@ fn a_joinmarket_round_of_one_input_per_party_is_a_coinjoin() {
         ],
     );
     assert!(c.graph(false).coinjoin_shaped(&round));
+}
+
+#[test]
+fn a_users_output_at_a_value_one_other_output_pays_is_mixed() {
+    let mut c = chain_of(&own());
+    let mut inputs: Vec<(Addr, u64)> = vec![(wpkh(1), 1_300_000)];
+    inputs.extend((201..=204).map(|s| (wpkh(s), 1_300_000)));
+    let mut outputs: Vec<(Addr, u64)> = vec![(wpkh(11), 1_000_000), (wpkh(12), 262_144)];
+    outputs.extend((211..=214).map(|s| (wpkh(s), 1_000_000)));
+    outputs.push((wpkh(215), 262_144));
+    c.round(
+        &inputs.iter().map(|(a, s)| (a, *s)).collect::<Vec<_>>(),
+        &outputs.iter().map(|(a, s)| (a, *s)).collect::<Vec<_>>(),
+    );
+    let findings = run(&c.graph(false), VulnerabilityType::ChangeDetection);
+    assert!(findings.is_empty(), "{findings:?}");
 }
 
 // ── txs the user only received from ─────────────────────────────────────────
@@ -690,6 +899,37 @@ fn a_wabisabi_round_the_user_only_received_from_is_a_coinjoin() {
     let mut c = chain_of(&[wpkh(11)]);
     let round = wabisabi(&mut c);
     assert!(c.graph(false).coinjoin_shaped(&round));
+}
+
+#[test]
+fn change_split_into_equal_outputs_only_the_user_holds_is_still_change() {
+    let mut c = chain_of(&own());
+    c.round(
+        &[
+            (&wpkh(1), 3_000_000),
+            (&wpkh(2), 400_000),
+            (&wpkh(201), 2_500_000),
+            (&wpkh(202), 2_600_000),
+        ],
+        &[
+            (&wpkh(11), 2_000_000),
+            (&wpkh(211), 2_000_000),
+            (&wpkh(212), 2_000_000),
+            (&wpkh(12), 650_000),
+            (&wpkh(13), 650_000),
+            (&wpkh(221), 500_300),
+            (&wpkh(222), 600_300),
+        ],
+    );
+    let findings = run(&c.graph(false), VulnerabilityType::ChangeDetection);
+    assert_eq!(findings.len(), 1, "{findings:?}");
+    // One reason names both change outputs, then the tie of the user's two input addresses.
+    let reasons = reasons(&findings[0]);
+    assert_eq!(reasons.len(), 2, "{reasons:?}");
+    assert!(
+        reasons[0].contains("outputs 3 (650000 sats) and 4 (650000 sats), so they are"),
+        "{reasons:?}"
+    );
 }
 
 #[test]
@@ -765,6 +1005,23 @@ fn a_received_round_of_two_denominations_and_one_change_is_a_coinjoin() {
 
 // ── dust and labels on a round ──────────────────────────────────────────────
 
+/// A round the user spends a coin of `coin` sats into, paying four `equal` outputs, the
+/// user's at `wpkh(11)` (output 0), and the user's `odd` sats at `wpkh(12)` (output 4).
+fn round_with_dust(coin: u64, equal: u64, odd: u64) -> TxGraph {
+    let mut c = chain_of(&own());
+    let mut inputs = vec![(wpkh(1), coin)];
+    inputs.extend((201..=203).map(|s| (wpkh(s), 1_100_000)));
+    let mut outputs = vec![(wpkh(11), equal)];
+    outputs.extend((211..=213).map(|s| (wpkh(s), equal)));
+    outputs.push((wpkh(12), odd));
+    outputs.extend((221..=223).map(|s| (wpkh(s), 90_000 + u64::from(s))));
+    c.round(
+        &inputs.iter().map(|(a, s)| (a, *s)).collect::<Vec<_>>(),
+        &outputs.iter().map(|(a, s)| (a, *s)).collect::<Vec<_>>(),
+    );
+    c.graph(false)
+}
+
 #[test]
 fn a_tx_labelled_as_an_exchange_withdrawal_is_one_even_when_shaped_like_a_round() {
     let mut c = chain_of(&[wpkh(11)]);
@@ -781,6 +1038,16 @@ fn a_tx_labelled_as_an_exchange_withdrawal_is_one_even_when_shaped_like_a_round(
 }
 
 #[test]
+fn a_round_the_user_put_only_dust_into_leaves_no_change_finding() {
+    // 1,000 sats is still dust.
+    for coin in [800, 1_000] {
+        let graph = round_with_dust(coin, 1_000_000, 600);
+        let findings = run(&graph, VulnerabilityType::ChangeDetection);
+        assert!(findings.is_empty(), "{coin}: {findings:?}");
+    }
+}
+
+#[test]
 fn dust_spent_into_a_round_is_no_dust_spending() {
     let mut c = chain_of(&own());
     let mut inputs: Vec<(Addr, u64)> = vec![(wpkh(1), 800), (wpkh(2), 1_050_000)];
@@ -793,6 +1060,37 @@ fn dust_spent_into_a_round_is_no_dust_spending() {
     );
     let findings = run(&c.graph(false), VulnerabilityType::DustSpending);
     assert!(findings.is_empty(), "{findings:?}");
+}
+
+#[test]
+fn odd_output_of_a_round_the_user_put_only_dust_into_is_no_toxic_change() {
+    for (coin, toxic) in [(900, 0), (1_000, 0), (1_001, 1)] {
+        let mut c = chain_of(&own());
+        let mut inputs = vec![(wpkh(1), coin)];
+        inputs.extend((201..=203).map(|s| (wpkh(s), 1_100_000)));
+        let mut outputs = vec![(wpkh(11), 1_000_000)];
+        outputs.extend((211..=213).map(|s| (wpkh(s), 1_000_000)));
+        outputs.push((wpkh(12), 600));
+        outputs.extend((221..=223).map(|s| (wpkh(s), 90_000 + u64::from(s))));
+        let round = c.round(
+            &inputs.iter().map(|(a, s)| (a, *s)).collect::<Vec<_>>(),
+            &outputs.iter().map(|(a, s)| (a, *s)).collect::<Vec<_>>(),
+        );
+        let big = c.coin(&wpkh(3), 50_000);
+        c.spend(&[(round, 4), big], &[(&wpkh(240), 50_000)]);
+        let findings = run(&c.graph(false), VulnerabilityType::ToxicChange);
+        assert_eq!(findings.len(), toxic, "{coin}: {findings:?}");
+    }
+}
+
+#[test]
+fn small_change_of_an_ordinary_spend_of_dust_is_still_toxic() {
+    let mut c = chain_of(&own());
+    let spend = c.round(&[(&wpkh(1), 900)], &[(&wpkh(240), 200), (&wpkh(12), 600)]);
+    let big = c.coin(&wpkh(3), 50_000);
+    c.spend(&[(spend, 1), big], &[(&wpkh(241), 50_000)]);
+    let findings = run(&c.graph(false), VulnerabilityType::ToxicChange);
+    assert_eq!(findings.len(), 1, "{findings:?}");
 }
 
 // ── partial scans with the user's input ─────────────────────────────────────
@@ -840,6 +1138,29 @@ fn real_rounds_the_user_joined_still_pass_in_a_partial_scan() {
     let graph = c.graph(true);
     assert!(graph.coinjoin_shaped(&whirlpool));
     assert!(graph.coinjoin_shaped(&joinmarket));
+}
+
+#[test]
+fn a_rounds_change_description_names_the_round_not_a_heuristic_count() {
+    let mut c = chain_of(&own());
+    let round = joinmarket(&mut c, wpkh);
+    let findings = run(&c.graph(false), VulnerabilityType::ChangeDetection);
+    assert_eq!(
+        findings[0].description,
+        format!("TX {round} is a CoinJoin round with identifiable change output(s)")
+    );
+}
+
+#[test]
+fn a_rounds_change_reason_says_no_other_party_pays_its_value() {
+    let mut c = chain_of(&own());
+    joinmarket(&mut c, wpkh);
+    let findings = run(&c.graph(false), VulnerabilityType::ChangeDetection);
+    assert_eq!(
+        reasons(&findings[0])[0],
+        "In this CoinJoin round no other party's output pays the value of your output 3 \
+         (1390000 sats), so it is the change of your inputs"
+    );
 }
 
 /// Tainted-merge findings of a Whirlpool round whose input funded by `risky` is tainted;

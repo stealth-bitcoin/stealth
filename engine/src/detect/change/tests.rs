@@ -129,7 +129,8 @@ fn spend_finding(payees: Vec<(Address<NetworkUnchecked>, u64)>, internal_change:
     };
 
     let mut findings = Vec::new();
-    TxGraph::from_wallet_history(history).detect_change_detection(&mut findings);
+    TxGraph::from_wallet_history(history)
+        .detect_change_detection(&DetectorThresholds::default(), &mut findings);
     let mut change_findings = findings
         .into_iter()
         .filter(|f| f.vulnerability_type == VulnerabilityType::ChangeDetection);
@@ -286,7 +287,7 @@ fn findings_for(
 ) -> Vec<Finding> {
     let mut findings = Vec::new();
     TxGraph::from_wallet_history(history_for(coins, vout, ours))
-        .detect_change_detection(&mut findings);
+        .detect_change_detection(&DetectorThresholds::default(), &mut findings);
     findings
 }
 

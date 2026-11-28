@@ -2,6 +2,7 @@
 
 use std::collections::HashSet;
 
+use bitcoin::Txid;
 use serde_json::json;
 
 use super::list_addresses;
@@ -35,7 +36,11 @@ fn cap_reasons(problems: Vec<(&'static str, String)>, cap: usize) -> Vec<String>
 impl TxGraph {
     // ── 5. Change Detection ────────────────────────────────────────────────
 
-    pub(super) fn detect_change_detection(&self, findings: &mut Vec<Finding>) {
+    pub(super) fn detect_change_detection(
+        &self,
+        thresholds: &DetectorThresholds,
+        findings: &mut Vec<Finding>,
+    ) {
         let txids = self.ordered_txids();
         for txid in &txids {
             let outputs = self.get_output_addresses(txid);
@@ -60,6 +65,14 @@ impl TxGraph {
                 .filter(|o| !self.is_ours(&o.address))
                 .collect();
             if our_outs.is_empty() || ext_outs.is_empty() {
+                continue;
+            }
+            // A round's other outputs are no payments to compare the change with.
+            if self.coinjoin_shaped(txid) {
+                // Dust alone carried through a round is the dust detector's to report.
+                if our_in.iter().any(|ia| ia.value > thresholds.dust) {
+                    findings.extend(self.coinjoin_change(txid, &our_in, &our_outs));
+                }
                 continue;
             }
 
@@ -169,6 +182,67 @@ impl TxGraph {
         }
     }
 
+    /// The change of the user's inputs to the CoinJoin round `txid`: those of `our_outs`
+    /// at a value no other output pays. The user's equal outputs are mixed coins. Change
+    /// paid for by inputs at several of the user's addresses ties those addresses together.
+    fn coinjoin_change(
+        &self,
+        txid: &Txid,
+        our_in: &[&InputInfo],
+        our_outs: &[&OutputInfo],
+    ) -> Option<Finding> {
+        let change: Vec<String> = our_outs
+            .iter()
+            .filter(|o| !self.coinjoin_denomination(txid, o.value))
+            .map(|o| format!("{} ({} sats)", o.index, o.value.to_sat()))
+            .collect();
+        // One reason names them all, so the list stays within MAX_CHANGE_REASONS and no
+        // output to freeze is left out.
+        let mut reasons = vec![match change.split_last()? {
+            (only, []) => format!(
+                "In this CoinJoin round no other party's output pays the value of your \
+                 output {only}, so it is the change of your inputs"
+            ),
+            (last, rest) => format!(
+                "In this CoinJoin round no other party's output pays the value of your \
+                 outputs {} and {last}, so they are the change of your inputs",
+                rest.join(", ")
+            ),
+        }];
+        let mut tied: Vec<String> = Vec::new();
+        for input in our_in {
+            let text = input.address.assume_checked_ref().to_string();
+            if !tied.contains(&text) {
+                tied.push(text);
+            }
+        }
+        if tied.len() < 2 {
+            tied.clear();
+        } else {
+            reasons.push(format!(
+                "It also ties your inputs at {} together, since together they paid for it",
+                list_addresses(&tied)
+            ));
+        }
+        Some(Finding {
+            vulnerability_type: VulnerabilityType::ChangeDetection,
+            severity: Severity::Medium,
+            description: format!(
+                "TX {txid} is a CoinJoin round with identifiable change output(s)"
+            ),
+            details: Some(json!({
+                "txid": txid,
+                "reasons": reasons,
+                "tied_addresses": tied,
+            })),
+            correction: Some(
+                "Change from a CoinJoin round is not mixed and stays tied to the coins you put \
+                 in. Freeze it, and never spend it together with your mixed coins."
+                    .into(),
+            ),
+        })
+    }
+
     // ── 17. Toxic Change Detection ─────────────────────────────────────────
     //
     // Port of: am-i-exposed/src/lib/analysis/chain/forward.ts
@@ -204,7 +278,12 @@ impl TxGraph {
                 if !self.is_ours(&out.address) {
                     continue;
                 }
-                if !(toxic_lower..=toxic_upper).contains(&out.value) {
+                // A round's equal outputs are mixed coins, not change.
+                if !(toxic_lower..=toxic_upper).contains(&out.value)
+                    || self.coinjoin_denomination(&txid, out.value)
+                    || (self.coinjoin_shaped(&txid)
+                        && !our_in.iter().any(|ia| ia.value > thresholds.dust))
+                {
                     continue;
                 }
                 let sats = out.value.to_sat();
@@ -215,7 +294,8 @@ impl TxGraph {
                     continue;
                 };
                 let child_inputs = self.get_input_addresses(&child_txid);
-                if child_inputs.len() < 2 {
+                // Inputs to a CoinJoin round are not tied to each other.
+                if child_inputs.len() < 2 || self.coinjoin_shaped(&child_txid) {
                     continue;
                 }
                 let larger = child_inputs.iter().filter(|ci| ci.value > toxic_upper);

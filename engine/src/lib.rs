@@ -52,7 +52,8 @@
 //! a partial scan; when none of the inputs is the user's, or in a partial scan,
 //! also at least half
 //! the outputs at shared values, and not one shared value plus one other output) spends different people's coins, so the detectors that read a
-//! tx's inputs as one owner's skip it.
+//! tx's inputs as one owner's skip it. A user output at a value someone else's
+//! output pays is a mixed coin; any other output of theirs is change.
 
 pub use stealth_model::config;
 pub use stealth_model::descriptor;
