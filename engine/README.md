@@ -184,7 +184,13 @@ empty sections, `## Diagnosis` and `## Follow-up`, for whoever reads it to fill:
 detector (or which piece, implication row or regtest realisation) is wrong and where,
 and what was done about it. A regtest-only failure whose story passes in memory
 usually means the real node shows the detector something the in-memory story hides,
-such as a resolvable payer.
+such as a resolvable payer. To replay a story on either tier,
+`scripts/harness/replay.sh` runs the report's command:
+
+```bash
+scripts/harness/replay.sh regtest 'DustAttack,SpendDust'
+scripts/harness/replay.sh memory 'DustAttack,SpendDust'
+```
 
 To add a piece: add a variant to `Piece` in `tests/harness/pieces.rs`, list it in
 `Piece::all()` and `name()`, and write its arm in `plant()`: build the transactions
