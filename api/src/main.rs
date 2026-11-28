@@ -23,7 +23,8 @@ Environment:
   STEALTH_API_BIND           Listen address (default 127.0.0.1:20899)
   STEALTH_API_ALLOW_ORIGINS  Extra web origins, comma-separated
   STEALTH_API_ALLOW_HOSTS    Extra Host header values, comma-separated
-  STEALTH_RPC_URL            bitcoind RPC endpoint (default: auto-detected)
+  STEALTH_RPC_URL            bitcoind RPC endpoint, http://host:port with a plain
+                             host (default: auto-detected)
   STEALTH_RPC_USER           RPC username (used only when both are set)
   STEALTH_RPC_PASS           RPC password (used only when both are set)
   STEALTH_RPC_COOKIE         Path to the RPC .cookie file
@@ -31,7 +32,9 @@ Environment:
   HOME                       Used to find the node's cookie under ~/.bitcoin
 
 Without RPC credentials in the environment, the API reads ./bitcoin.conf and
-then looks for a cookie file under ~/.bitcoin.
+then looks for a cookie file under ~/.bitcoin. For now STEALTH_RPC_URL must
+start with http:// in lower case, or with no scheme, and give a port after a
+bracketed IPv6 host.
 
 Loopback origins (localhost, 127.0.0.1, [::1]) are always allowed.
 Requests must name the API in their Host header: localhost, 127.0.0.1 or [::1]
@@ -263,6 +266,7 @@ fn allowed_from(
 
 fn build_gateway() -> Result<BitcoinCoreRpc, Box<dyn std::error::Error>> {
     let url = std::env::var("STEALTH_RPC_URL").unwrap_or_else(|_| auto_detect_rpc_url());
+    stealth_bitcoincore::refuse_old_misreads(&url)?;
     let settings = RpcSettings {
         user: std::env::var("STEALTH_RPC_USER").ok(),
         pass: std::env::var("STEALTH_RPC_PASS").ok(),

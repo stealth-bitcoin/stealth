@@ -378,6 +378,7 @@ impl ScanOpts {
             .clone()
             .or_else(|| env::var("STEALTH_RPC_URL").ok())
             .ok_or("--rpc-url or STEALTH_RPC_URL is required")?;
+        stealth_bitcoincore::refuse_old_misreads(&url)?;
 
         let auth = select_rpc_auth(
             self.rpc_user
@@ -873,6 +874,12 @@ fn usage() -> String {
         "  --rpc-cookie <PATH>      Path to .cookie file (recommended)\n",
         "  Env vars: STEALTH_RPC_URL, STEALTH_RPC_USER,",
         "            STEALTH_RPC_PASS, STEALTH_RPC_COOKIE\n",
+        "  --rpc-url must be http://host:port (or host:port; no port",
+        "  means 8332) with a plain host: https or another scheme, a",
+        "  path such as /wallet/x, a user or password, or a port 0 is",
+        "  refused, the same rule as stealth-api. For now it must also",
+        "  start with http:// in lower case, or with no scheme, and",
+        "  give a port after a bracketed IPv6 host.\n",
         "OUTPUT:",
         "  --format <text|json>     Output format (default: text)\n",
         "EXIT CODES:",
