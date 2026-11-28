@@ -1,3 +1,5 @@
+//! Script type mixing detector.
+
 use std::collections::HashSet;
 
 use serde_json::json;

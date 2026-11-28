@@ -1,3 +1,5 @@
+//! Behavioral fingerprint detector.
+
 use std::collections::HashSet;
 
 use bitcoin::{Amount, Txid};

@@ -1,4 +1,4 @@
-//! Wallet behaviour detectors: script mixing, UTXO age, fingerprint, peel chain.
+//! Peel chain detector.
 
 use std::collections::{HashMap, HashSet};
 

@@ -1,3 +1,5 @@
+//! Lookback depth (UTXO age) detector.
+
 use serde_json::json;
 
 use crate::config::DetectorThresholds;
