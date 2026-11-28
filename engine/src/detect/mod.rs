@@ -12,6 +12,7 @@ use crate::types::*;
 mod address_reuse;
 mod behavior;
 mod change;
+mod coinjoin;
 mod dust;
 mod linkage;
 mod origins;
@@ -103,27 +104,6 @@ impl TxGraph {
         };
 
         Report::new(stats, findings, warnings)
-    }
-
-    /// The spend looks like a CoinJoin round: two or more outputs of exactly the same value
-    /// and more than two input addresses the scan cannot attribute. Full CoinJoin detection
-    /// is separate work; this only keeps a round's participants from being called the user's.
-    fn coinjoin_shaped(&self, txid: &Txid) -> bool {
-        let Some(tx) = self.tx_cache.get(txid) else {
-            return false;
-        };
-        let equal_outputs = tx
-            .vout
-            .iter()
-            .enumerate()
-            .any(|(i, o)| tx.vout[i + 1..].iter().any(|p| p.value == o.value));
-        let mut strangers: Vec<&Address<NetworkUnchecked>> = Vec::new();
-        for input in self.input_cache.get(txid).into_iter().flatten() {
-            if !self.is_ours(&input.address) && !strangers.contains(&&input.address) {
-                strangers.push(&input.address);
-            }
-        }
-        equal_outputs && strangers.len() > 2
     }
 
     /// In a partial scan, an input address of `txid` the scan cannot tell apart from one of

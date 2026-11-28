@@ -693,7 +693,7 @@ fn dust_with_strangers(a: &Address<NetworkUnchecked>, n: u8) -> WalletHistory {
     spend_of(&coins, &[a])
 }
 
-/// Equal outputs, one per input, as a CoinJoin round pays them.
+/// Equal outputs, one per input address, as a CoinJoin round pays them.
 fn equal_outputs(n: u32) -> Vec<TxOutput> {
     (0..n)
         .map(|i| out(i, &wpkh(220 + i as u8), 25_000))
@@ -703,7 +703,7 @@ fn equal_outputs(n: u32) -> Vec<TxOutput> {
 #[test]
 fn a_coinjoin_shaped_spend_in_a_partial_scan_ties_no_unattributed_address() {
     let a = wpkh(1);
-    let findings = dust_spending(with_outputs(dust_with_strangers(&a, 8), equal_outputs(10)));
+    let findings = dust_spending(with_outputs(dust_with_strangers(&a, 8), equal_outputs(9)));
     assert!(findings.is_empty(), "{findings:?}");
 }
 
@@ -760,10 +760,17 @@ fn a_full_scan_with_only_non_ranged_descriptors_does_not_count_strangers() {
 }
 
 #[test]
-fn three_unattributed_inputs_with_two_equal_outputs_are_coinjoin_shaped() {
+fn three_unattributed_inputs_with_three_equal_outputs_are_coinjoin_shaped() {
+    let a = wpkh(1);
+    let findings = dust_spending(with_outputs(dust_with_strangers(&a, 3), equal_outputs(3)));
+    assert!(findings.is_empty(), "{findings:?}");
+}
+
+#[test]
+fn three_unattributed_inputs_with_two_equal_outputs_still_count() {
     let a = wpkh(1);
     let findings = dust_spending(with_outputs(dust_with_strangers(&a, 3), equal_outputs(2)));
-    assert!(findings.is_empty(), "{findings:?}");
+    assert_eq!(findings.len(), 1, "{findings:?}");
 }
 
 #[test]
@@ -1291,6 +1298,8 @@ fn a_coinjoin_shaped_parent_in_a_partial_scan_is_received_dust() {
         out(0, &wpkh(1), 500),
         out(1, &wpkh(210), 50_000),
         out(2, &wpkh(211), 50_000),
+        out(3, &wpkh(212), 50_000),
+        out(4, &wpkh(213), 9_000),
     ];
     history.transactions.insert(fund, tx(fund, vin, vout));
     let findings = dust_in(history, true);
@@ -1795,11 +1804,12 @@ fn possibly_own_change_moved_with_own_change_keeps_the_received_severity() {
     }
 }
 
-#[test]
-fn a_coinjoin_shaped_spend_of_the_users_coin_does_not_leave_own_change() {
+/// Own 600-sat change of a spend of the user's coin together with `strangers` strangers'
+/// coins, paying three equal outputs, in a full scan.
+fn change_of_a_round(strangers: u32) -> Vec<Finding> {
     let mut history = own_change(1, 600, true, None);
     let mut extra = Vec::new();
-    for i in 0..3u32 {
+    for i in 0..strangers {
         let theirs = txid(90 + i);
         history.transactions.insert(
             theirs,
@@ -1818,12 +1828,26 @@ fn a_coinjoin_shaped_spend_of_the_users_coin_does_not_leave_own_change() {
             out(0, &wpkh(150), 50_000),
             out(1, &wpkh(10), 600),
             out(2, &wpkh(151), 50_000),
+            out(3, &wpkh(152), 50_000),
         ];
     }
-    let findings = dust_in(history, false);
-    let f = only(&findings);
-    assert_eq!(f.severity, Severity::Medium, "{f:?}");
-    assert_eq!(origin(f), "received", "{f:?}");
+    dust_in(history, false)
+}
+
+#[test]
+fn a_coinjoin_shaped_spend_of_the_users_coin_does_not_leave_own_change() {
+    for strangers in [2, 3] {
+        let findings = change_of_a_round(strangers);
+        let f = only(&findings);
+        assert_eq!(f.severity, Severity::Medium, "{strangers}: {f:?}");
+        assert_eq!(origin(f), "received", "{strangers}: {f:?}");
+    }
+}
+
+#[test]
+fn a_spend_of_the_users_coin_with_one_stranger_leaves_own_change() {
+    let findings = change_of_a_round(1);
+    assert_eq!(origin(only(&findings)), "own_change", "{findings:?}");
 }
 
 #[test]

@@ -1,0 +1,609 @@
+//! Unit tests for CoinJoin recognition and for the detectors that leave a round alone.
+
+use std::collections::{HashMap, HashSet};
+
+use bitcoin::address::NetworkUnchecked;
+use bitcoin::hashes::Hash;
+use bitcoin::{Address, Amount, Network, ScriptBuf, Txid, WPubkeyHash};
+
+use crate::config::DetectorThresholds;
+use crate::gateway::{
+    DecodedTransaction, DescriptorType, TxInputRef, TxOutput, Utxo, WalletHistory,
+    WalletTxCategory, WalletTxEntry,
+};
+use crate::graph::TxGraph;
+use crate::types::{Finding, VulnerabilityType};
+
+type Addr = Address<NetworkUnchecked>;
+
+fn txid(n: u32) -> Txid {
+    format!("{n:064x}").parse().expect("txid")
+}
+
+fn parse(script: ScriptBuf) -> Addr {
+    Address::from_script(&script, Network::Regtest)
+        .expect("address")
+        .to_string()
+        .parse()
+        .expect("unchecked address")
+}
+
+fn wpkh(seed: u8) -> Addr {
+    parse(ScriptBuf::new_p2wpkh(&WPubkeyHash::from_byte_array(
+        [seed; 20],
+    )))
+}
+
+fn vin(previous_txid: Txid, previous_vout: u32) -> TxInputRef {
+    TxInputRef {
+        previous_txid,
+        previous_vout,
+        sequence: 0xffff_fffd,
+        coinbase: false,
+    }
+}
+
+fn entry(id: Txid, address: Option<&Addr>, category: WalletTxCategory) -> WalletTxEntry {
+    WalletTxEntry {
+        txid: id,
+        address: address.cloned(),
+        category,
+        amount: Amount::from_sat(0),
+        confirmations: 3,
+        blockheight: 100,
+    }
+}
+
+/// A history built one tx at a time, seen by a wallet owning `ours`.
+struct Chain {
+    ours: Vec<Addr>,
+    internal: Vec<Addr>,
+    txs: Vec<DecodedTransaction>,
+}
+
+impl Chain {
+    fn new(ours: &[&Addr]) -> Self {
+        Chain {
+            ours: ours.iter().map(|a| (*a).clone()).collect(),
+            internal: Vec::new(),
+            txs: Vec::new(),
+        }
+    }
+
+    fn push(&mut self, vin: Vec<TxInputRef>, outputs: &[(&Addr, u64)]) -> Txid {
+        let id = txid(self.txs.len() as u32 + 1);
+        let vout = outputs
+            .iter()
+            .enumerate()
+            .map(|(n, (address, sats))| TxOutput {
+                n: n as u32,
+                address: Some((*address).clone()),
+                value: Amount::from_sat(*sats),
+                script_type: DescriptorType::P2wpkh,
+            })
+            .collect();
+        self.txs.push(DecodedTransaction {
+            txid: id,
+            vin,
+            vout,
+            version: 2,
+            locktime: 0,
+            vsize: 200,
+            confirmations: 3,
+        });
+        id
+    }
+
+    /// A coin of `sats` at `address`, paid by a tx whose own input the history lacks.
+    fn coin(&mut self, address: &Addr, sats: u64) -> (Txid, u32) {
+        let missing = txid(100_000 + self.txs.len() as u32);
+        (self.push(vec![vin(missing, 0)], &[(address, sats)]), 0)
+    }
+
+    /// A tx spending `inputs` to `outputs`, in order.
+    fn spend(&mut self, inputs: &[(Txid, u32)], outputs: &[(&Addr, u64)]) -> Txid {
+        self.push(inputs.iter().map(|(t, v)| vin(*t, *v)).collect(), outputs)
+    }
+
+    /// One fresh coin per entry of `inputs`, all spent together to `outputs`.
+    fn round(&mut self, inputs: &[(&Addr, u64)], outputs: &[(&Addr, u64)]) -> Txid {
+        let coins: Vec<_> = inputs.iter().map(|(a, s)| self.coin(a, *s)).collect();
+        self.spend(&coins, outputs)
+    }
+
+    fn graph(&self, partial: bool) -> TxGraph {
+        let by_id: HashMap<Txid, &DecodedTransaction> =
+            self.txs.iter().map(|t| (t.txid, t)).collect();
+        let spent: HashSet<(Txid, u32)> = self
+            .txs
+            .iter()
+            .flat_map(|t| t.vin.iter().map(|i| (i.previous_txid, i.previous_vout)))
+            .collect();
+        let (mut wallet_txs, mut utxos) = (Vec::new(), Vec::new());
+        for t in &self.txs {
+            let sends = t.vin.iter().any(|i| {
+                by_id
+                    .get(&i.previous_txid)
+                    .and_then(|p| p.vout.iter().find(|o| o.n == i.previous_vout))
+                    .and_then(|o| o.address.as_ref())
+                    .is_some_and(|a| self.ours.contains(a))
+            });
+            if sends {
+                wallet_txs.push(entry(t.txid, None, WalletTxCategory::Send));
+            }
+            for o in &t.vout {
+                let Some(address) = o.address.as_ref().filter(|a| self.ours.contains(a)) else {
+                    continue;
+                };
+                wallet_txs.push(entry(t.txid, Some(address), WalletTxCategory::Receive));
+                if !spent.contains(&(t.txid, o.n)) {
+                    utxos.push(Utxo {
+                        txid: t.txid,
+                        vout: o.n,
+                        address: Some(address.clone()),
+                        amount: o.value,
+                        confirmations: 3,
+                        script_type: DescriptorType::P2wpkh,
+                    });
+                }
+            }
+        }
+        let ours: HashSet<Addr> = self.ours.iter().cloned().collect();
+        let mut graph = TxGraph::from_wallet_history(WalletHistory {
+            wallet_txs,
+            utxos,
+            transactions: self.txs.iter().map(|t| (t.txid, t.clone())).collect(),
+            internal_addresses: self.internal.iter().cloned().collect(),
+            derived_addresses: ours.clone(),
+            ranged_addresses: if partial { HashSet::new() } else { ours },
+            left_out: Default::default(),
+        });
+        graph.partial_scan = partial;
+        graph
+    }
+}
+
+/// Findings and warnings of `vtype` from a full run over `graph`.
+fn run_with(
+    graph: &TxGraph,
+    thresholds: &DetectorThresholds,
+    vtype: VulnerabilityType,
+) -> Vec<Finding> {
+    let report = graph.detect_all(thresholds, None, None);
+    report
+        .findings
+        .into_iter()
+        .chain(report.warnings)
+        .filter(|f| f.vulnerability_type == vtype)
+        .collect()
+}
+
+fn run(graph: &TxGraph, vtype: VulnerabilityType) -> Vec<Finding> {
+    run_with(graph, &DetectorThresholds::default(), vtype)
+}
+
+/// The addresses the user holds in the rounds below.
+fn own() -> Vec<Addr> {
+    (1..=6).map(wpkh).chain((11..=16).map(wpkh)).collect()
+}
+
+fn chain_of(ours: &[Addr]) -> Chain {
+    Chain::new(&ours.iter().collect::<Vec<_>>())
+}
+
+/// A Whirlpool-like 5x5 round: five coins from five addresses, the user's at `wpkh(1)`,
+/// paying five outputs of the 1,000,000-sat pool, the user's at `wpkh(11)`.
+fn whirlpool(c: &mut Chain) -> Txid {
+    let inputs: Vec<Addr> = std::iter::once(wpkh(1))
+        .chain((201..=204).map(wpkh))
+        .collect();
+    let outputs: Vec<Addr> = std::iter::once(wpkh(11))
+        .chain((211..=214).map(wpkh))
+        .collect();
+    c.round(
+        &inputs.iter().map(|a| (a, 1_050_000)).collect::<Vec<_>>(),
+        &outputs.iter().map(|a| (a, 1_000_000)).collect::<Vec<_>>(),
+    )
+}
+
+/// A JoinMarket-like round: the user as taker with coins at `wpkh(1)` and `wpkh(2)`, two
+/// makers with one coin each, three 2,000,000-sat outputs and everyone's change; the user's
+/// equal output is at `wpkh(11)` (output 0) and their change at `wpkh(12)` (output 3).
+fn joinmarket(c: &mut Chain, maker: fn(u8) -> Addr) -> Txid {
+    c.round(
+        &[
+            (&wpkh(1), 3_000_000),
+            (&wpkh(2), 400_000),
+            (&maker(201), 2_500_000),
+            (&maker(202), 2_600_000),
+        ],
+        &[
+            (&wpkh(11), 2_000_000),
+            (&wpkh(211), 2_000_000),
+            (&wpkh(212), 2_000_000),
+            (&wpkh(12), 1_390_000),
+            (&wpkh(221), 500_300),
+            (&wpkh(222), 600_300),
+        ],
+    )
+}
+
+/// A WabiSabi-like round: eleven coins, several denominations with two or more outputs
+/// each and a few odd amounts; the user gets one 1,048,576-sat and one 531,441-sat output
+/// and 13,337 sats of change.
+fn wabisabi(c: &mut Chain) -> Txid {
+    let mut inputs = vec![(wpkh(1), 1_600_000)];
+    inputs.extend((201..=210).map(|s| (wpkh(s), 1_100_000)));
+    let mut outputs = vec![
+        (wpkh(11), 1_048_576),
+        (wpkh(12), 531_441),
+        (wpkh(13), 13_337),
+    ];
+    outputs.extend((211..=213).map(|s| (wpkh(s), 1_048_576)));
+    outputs.extend((214..=215).map(|s| (wpkh(s), 531_441)));
+    outputs.extend((216..=217).map(|s| (wpkh(s), 200_000)));
+    outputs.extend([
+        (wpkh(218), 4_000_000),
+        (wpkh(219), 2_187_000),
+        (wpkh(220), 41_002),
+    ]);
+    c.round(
+        &inputs.iter().map(|(a, s)| (a, *s)).collect::<Vec<_>>(),
+        &outputs.iter().map(|(a, s)| (a, *s)).collect::<Vec<_>>(),
+    )
+}
+
+/// The user's own batch payout: coins at three own addresses paying five strangers
+/// 100,000 sats each, change to `wpkh(12)`.
+fn own_batch(c: &mut Chain) -> Txid {
+    let mut outputs: Vec<(Addr, u64)> = (211..=215).map(|s| (wpkh(s), 100_000)).collect();
+    outputs.push((wpkh(12), 1_390_000));
+    c.round(
+        &[
+            (&wpkh(1), 1_000_000),
+            (&wpkh(2), 500_000),
+            (&wpkh(3), 400_000),
+        ],
+        &outputs.iter().map(|(a, s)| (a, *s)).collect::<Vec<_>>(),
+    )
+}
+
+/// An exchange batch withdrawal from two addresses paying five people 100,000 sats each,
+/// the user at `wpkh(11)`.
+fn exchange_batch(c: &mut Chain) -> Txid {
+    let mut outputs: Vec<(Addr, u64)> = (211..=214).map(|s| (wpkh(s), 100_000)).collect();
+    outputs.push((wpkh(11), 100_000));
+    outputs.push((wpkh(230), 3_000_000));
+    c.round(
+        &[(&wpkh(201), 2_000_000), (&wpkh(202), 1_550_000)],
+        &outputs.iter().map(|(a, s)| (a, *s)).collect::<Vec<_>>(),
+    )
+}
+
+/// Spends at `wpkh(1)` and `wpkh(2)` plus one stranger's coin to three equal outputs.
+fn one_stranger(c: &mut Chain) -> Txid {
+    c.round(
+        &[
+            (&wpkh(1), 3_000_000),
+            (&wpkh(2), 400_000),
+            (&wpkh(201), 2_500_000),
+        ],
+        &[
+            (&wpkh(11), 2_000_000),
+            (&wpkh(211), 2_000_000),
+            (&wpkh(212), 2_000_000),
+            (&wpkh(12), 1_390_000),
+        ],
+    )
+}
+
+fn shaped(build: fn(&mut Chain) -> Txid, partial: bool) -> bool {
+    let mut c = chain_of(&own());
+    let round = build(&mut c);
+    c.graph(partial).coinjoin_shaped(&round)
+}
+
+// ── the shape ───────────────────────────────────────────────────────────────
+
+#[test]
+fn a_whirlpool_round_is_a_coinjoin() {
+    assert!(shaped(whirlpool, false));
+}
+
+#[test]
+fn a_joinmarket_round_with_two_makers_is_a_coinjoin() {
+    assert!(shaped(|c| joinmarket(c, wpkh), false));
+}
+
+#[test]
+fn a_wabisabi_round_with_several_denominations_is_a_coinjoin() {
+    assert!(shaped(wabisabi, false));
+}
+
+#[test]
+fn the_users_own_equal_batch_payout_is_not_a_coinjoin() {
+    assert!(!shaped(own_batch, false));
+}
+
+#[test]
+fn an_equal_batch_from_two_addresses_is_not_a_coinjoin() {
+    assert!(!shaped(exchange_batch, false));
+}
+
+#[test]
+fn a_normal_two_output_payment_is_not_a_coinjoin() {
+    let payment = |c: &mut Chain| {
+        c.round(
+            &[(&wpkh(1), 60_000), (&wpkh(2), 40_000)],
+            &[(&wpkh(211), 50_000), (&wpkh(12), 49_000)],
+        )
+    };
+    assert!(!shaped(payment, false));
+}
+
+#[test]
+fn one_strangers_coin_does_not_make_a_coinjoin() {
+    assert!(!shaped(one_stranger, false));
+}
+
+#[test]
+fn two_equal_outputs_do_not_make_a_coinjoin() {
+    let two_equal = |c: &mut Chain| {
+        c.round(
+            &[
+                (&wpkh(1), 3_000_000),
+                (&wpkh(201), 2_500_000),
+                (&wpkh(202), 2_600_000),
+                (&wpkh(203), 2_600_000),
+            ],
+            &[
+                (&wpkh(11), 2_000_000),
+                (&wpkh(211), 2_000_000),
+                (&wpkh(212), 1_500_000),
+                (&wpkh(213), 2_100_000),
+            ],
+        )
+    };
+    assert!(!shaped(two_equal, false));
+}
+
+#[test]
+fn a_partial_scan_needs_a_third_stranger_since_one_may_be_the_users() {
+    let strangers = |n: u8| {
+        move |c: &mut Chain| {
+            let mut inputs = vec![(wpkh(1), 3_000_000)];
+            inputs.extend((0..n).map(|i| (wpkh(201 + i), 2_500_000)));
+            c.round(
+                &inputs.iter().map(|(a, s)| (a, *s)).collect::<Vec<_>>(),
+                &[
+                    (&wpkh(11), 2_000_000),
+                    (&wpkh(211), 2_000_000),
+                    (&wpkh(212), 2_000_000),
+                ],
+            )
+        }
+    };
+    let mut c = chain_of(&[wpkh(1), wpkh(11)]);
+    let two = strangers(2)(&mut c);
+    let three = strangers(3)(&mut c);
+    let partial = c.graph(true);
+    assert!(!partial.coinjoin_shaped(&two));
+    assert!(partial.coinjoin_shaped(&three));
+    let full = c.graph(false);
+    assert!(full.coinjoin_shaped(&two));
+}
+
+// ── as many input addresses as equal outputs ────────────────────────────────
+
+/// A hot wallet's batch withdrawal: coins at `addresses` exchange addresses paying five
+/// people 100,000 sats each, the user at `wpkh(11)`, and change.
+fn hot_wallet_batch(c: &mut Chain, addresses: u8) -> Txid {
+    let inputs: Vec<(Addr, u64)> = (0..addresses).map(|i| (wpkh(201 + i), 400_000)).collect();
+    let mut outputs: Vec<(Addr, u64)> = (211..=214).map(|s| (wpkh(s), 100_000)).collect();
+    outputs.push((wpkh(11), 100_000));
+    outputs.push((wpkh(230), 400_000 * u64::from(addresses) - 510_000));
+    c.round(
+        &inputs.iter().map(|(a, s)| (a, *s)).collect::<Vec<_>>(),
+        &outputs.iter().map(|(a, s)| (a, *s)).collect::<Vec<_>>(),
+    )
+}
+
+#[test]
+fn a_batch_paying_more_equal_outputs_than_it_has_input_addresses_is_not_a_coinjoin() {
+    for (addresses, partial) in [(3, false), (3, true), (4, false), (4, true)] {
+        let mut c = chain_of(&[wpkh(11)]);
+        let batch = hot_wallet_batch(&mut c, addresses);
+        let graph = c.graph(partial);
+        assert!(!graph.coinjoin_shaped(&batch), "{addresses} {partial}");
+        let findings = run(&graph, VulnerabilityType::ExchangeOrigin);
+        assert_eq!(findings.len(), 1, "{addresses} {partial}: {findings:?}");
+    }
+}
+
+#[test]
+fn a_whirlpool_round_the_user_only_received_from_is_a_coinjoin() {
+    for partial in [false, true] {
+        let mut c = chain_of(&[wpkh(11)]);
+        let round = whirlpool(&mut c);
+        assert!(c.graph(partial).coinjoin_shaped(&round), "{partial}");
+    }
+}
+
+#[test]
+fn a_joinmarket_round_of_one_input_per_party_is_a_coinjoin() {
+    let mut c = chain_of(&own());
+    let round = c.round(
+        &[
+            (&wpkh(1), 2_300_000),
+            (&wpkh(201), 2_500_000),
+            (&wpkh(202), 2_600_000),
+        ],
+        &[
+            (&wpkh(11), 2_000_000),
+            (&wpkh(211), 2_000_000),
+            (&wpkh(212), 2_000_000),
+            (&wpkh(12), 290_000),
+            (&wpkh(221), 500_300),
+            (&wpkh(222), 600_300),
+        ],
+    );
+    assert!(c.graph(false).coinjoin_shaped(&round));
+}
+
+// ── txs the user only received from ─────────────────────────────────────────
+
+/// A received-only tx from `inputs` stranger addresses of 1,000,000 sats each to `outputs`,
+/// the user's output first at `wpkh(11)`.
+fn received_from(inputs: u8, outputs: &[u64]) -> (Chain, Txid) {
+    let mut c = chain_of(&[wpkh(11)]);
+    let coins: Vec<(Addr, u64)> = (0..inputs).map(|i| (wpkh(201 + i), 1_000_000)).collect();
+    let paid: Vec<(Addr, u64)> = outputs
+        .iter()
+        .enumerate()
+        .map(|(i, s)| {
+            let to = if i == 0 {
+                wpkh(11)
+            } else {
+                wpkh(160 + i as u8)
+            };
+            (to, *s)
+        })
+        .collect();
+    let tx = c.round(
+        &coins.iter().map(|(a, s)| (a, *s)).collect::<Vec<_>>(),
+        &paid.iter().map(|(a, s)| (a, *s)).collect::<Vec<_>>(),
+    );
+    (c, tx)
+}
+
+#[test]
+fn a_batch_from_five_addresses_with_one_change_is_not_a_coinjoin() {
+    for partial in [false, true] {
+        let (c, batch) =
+            received_from(5, &[100_000, 100_000, 100_000, 100_000, 100_000, 4_490_000]);
+        let graph = c.graph(partial);
+        assert!(!graph.coinjoin_shaped(&batch), "{partial}");
+        let findings = run(&graph, VulnerabilityType::ExchangeOrigin);
+        assert_eq!(findings.len(), 1, "{partial}: {findings:?}");
+    }
+}
+
+#[test]
+fn a_batch_with_few_equal_outputs_among_many_is_not_a_coinjoin() {
+    let mut outputs = vec![100_000; 3];
+    outputs.extend((1..=12).map(|i| 200_000 + i * 1_111));
+    let (c, batch) = received_from(6, &outputs);
+    assert!(!c.graph(false).coinjoin_shaped(&batch));
+}
+
+#[test]
+fn a_joinmarket_round_the_user_only_received_from_is_a_coinjoin() {
+    let (c, round) = received_from(3, &[2_000_000, 2_000_000, 2_000_000, 500_300, 600_300]);
+    assert!(c.graph(false).coinjoin_shaped(&round));
+    assert!(c.graph(true).coinjoin_shaped(&round));
+}
+
+#[test]
+fn a_wabisabi_round_the_user_only_received_from_is_a_coinjoin() {
+    let mut c = chain_of(&[wpkh(11)]);
+    let round = wabisabi(&mut c);
+    assert!(c.graph(false).coinjoin_shaped(&round));
+}
+
+#[test]
+fn a_received_round_with_as_many_changes_as_equal_outputs_is_a_coinjoin() {
+    let (c, round) = received_from(
+        3,
+        &[2_000_000, 2_000_000, 2_000_000, 500_300, 600_300, 700_100],
+    );
+    assert!(c.graph(false).coinjoin_shaped(&round));
+}
+
+#[test]
+fn a_received_batch_of_one_value_and_one_change_is_not_a_coinjoin() {
+    let (c, batch) = received_from(6, &[100_000, 100_000, 100_000, 100_000, 100_000, 77_777]);
+    assert!(!c.graph(false).coinjoin_shaped(&batch));
+}
+
+/// The user's coin and `strangers` strangers' coins paying five 100,000-sat outputs, the
+/// user's at `wpkh(11)`, and the user's change.
+fn joined_batch(strangers: u8) -> bool {
+    let mut c = chain_of(&own());
+    let mut coins = vec![(wpkh(1), 300_000)];
+    coins.extend((0..strangers).map(|i| (wpkh(201 + i), 300_000)));
+    let mut outputs = vec![(wpkh(11), 100_000)];
+    outputs.extend((211..=214).map(|s| (wpkh(s), 100_000)));
+    outputs.push((wpkh(12), 150_000));
+    let tx = c.round(
+        &coins.iter().map(|(a, s)| (a, *s)).collect::<Vec<_>>(),
+        &outputs.iter().map(|(a, s)| (a, *s)).collect::<Vec<_>>(),
+    );
+    c.graph(false).coinjoin_shaped(&tx)
+}
+
+#[test]
+fn a_joined_tx_with_more_equal_outputs_than_input_addresses_is_not_a_coinjoin() {
+    assert!(!joined_batch(2));
+    assert!(!joined_batch(3));
+}
+
+#[test]
+fn a_joined_tx_with_as_many_input_addresses_as_equal_outputs_is_a_coinjoin() {
+    assert!(joined_batch(4));
+}
+
+#[test]
+fn a_received_round_of_two_denominations_and_one_change_is_a_coinjoin() {
+    let mut outputs = vec![1_048_576; 3];
+    outputs.extend([531_441; 3]);
+    outputs.push(77_777);
+    let (c, round) = received_from(6, &outputs);
+    assert!(c.graph(false).coinjoin_shaped(&round));
+}
+
+// ── partial scans with the user's input ─────────────────────────────────────
+
+#[test]
+fn a_partial_scan_of_the_users_own_batch_from_unknown_addresses_is_not_a_coinjoin() {
+    // Two of the paying addresses are known; the other three are the user's too.
+    let mut c = chain_of(&[wpkh(1), wpkh(2), wpkh(12)]);
+    let mut inputs: Vec<(Addr, u64)> = vec![(wpkh(1), 200_000), (wpkh(2), 200_000)];
+    inputs.extend((3..=5).map(|s| (wpkh(s), 200_000)));
+    let mut outputs: Vec<(Addr, u64)> = (211..=215).map(|s| (wpkh(s), 100_000)).collect();
+    outputs.push((wpkh(12), 490_000));
+    let batch = c.round(
+        &inputs.iter().map(|(a, s)| (a, *s)).collect::<Vec<_>>(),
+        &outputs.iter().map(|(a, s)| (a, *s)).collect::<Vec<_>>(),
+    );
+    let graph = c.graph(true);
+    assert!(!graph.coinjoin_shaped(&batch));
+    assert_eq!(run(&graph, VulnerabilityType::Cioh).len(), 1);
+}
+
+#[test]
+fn real_rounds_the_user_joined_still_pass_in_a_partial_scan() {
+    let mut c = chain_of(&[wpkh(1), wpkh(2), wpkh(11), wpkh(12)]);
+    let whirlpool = whirlpool(&mut c);
+    let joinmarket = c.round(
+        &[
+            (&wpkh(1), 3_000_000),
+            (&wpkh(2), 400_000),
+            (&wpkh(201), 2_500_000),
+            (&wpkh(202), 2_600_000),
+            (&wpkh(203), 2_600_000),
+        ],
+        &[
+            (&wpkh(11), 2_000_000),
+            (&wpkh(211), 2_000_000),
+            (&wpkh(212), 2_000_000),
+            (&wpkh(213), 2_000_000),
+            (&wpkh(12), 1_390_000),
+            (&wpkh(221), 500_300),
+            (&wpkh(222), 600_300),
+            (&wpkh(223), 600_100),
+        ],
+    );
+    let graph = c.graph(true);
+    assert!(graph.coinjoin_shaped(&whirlpool));
+    assert!(graph.coinjoin_shaped(&joinmarket));
+}

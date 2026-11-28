@@ -118,6 +118,18 @@ Stealth currently runs **16 detectors** in `stealth-engine`.
 | 15  | `UNNECESSARY_INPUT`      | MEDIUM           | Extra inputs increasing CIOH exposure                  |
 | 16  | `TOXIC_CHANGE`           | MEDIUM - HIGH (MEDIUM only for possible ties in partial scans) | Toxic change consolidation patterns |
 
+A CoinJoin round is recognised by its shape: at least three outputs of one value, at least
+as many distinct input addresses as those equal outputs (every party brings a coin; a batch
+withdrawal pays many people from a few), and at least two input addresses not yours (three
+in a partial scan, where an unrecognised input may still be yours, so a partial scan misses
+the smallest JoinMarket round of a taker and two makers). When none of the inputs
+is yours, or in any partial scan, the outputs must look like a round's too: at least half of them at values two or
+more outputs share, and not the batch-withdrawal shape of a single shared value plus a
+single other output. A partial scan can still take your own payout from addresses it does
+not know for a round when its outputs have that shape, for example equal payouts with two or
+more change outputs. A round where most inputs are yours (several of your mixing clients with a single outside
+address, say) is not recognised, since it needs two input addresses that are not yours.
+
 ### Warning types
 
 | Type            | Typical severity | Meaning                                         |
