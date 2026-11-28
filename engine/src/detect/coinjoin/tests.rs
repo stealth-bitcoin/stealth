@@ -1022,6 +1022,37 @@ fn round_with_dust(coin: u64, equal: u64, odd: u64) -> TxGraph {
     c.graph(false)
 }
 
+fn dust_origin(f: &Finding) -> String {
+    f.details
+        .as_ref()
+        .and_then(|d| d["origin"].as_str())
+        .unwrap_or_default()
+        .to_string()
+}
+
+#[test]
+fn the_users_odd_dust_output_of_a_round_they_joined_is_their_change_in_both_detectors() {
+    let graph = round_with_dust(1_100_000, 1_000_000, 600);
+    let change = run(&graph, VulnerabilityType::ChangeDetection);
+    assert_eq!(change.len(), 1, "{change:?}");
+    assert!(
+        reasons(&change[0])[0].contains("output 4 (600 sats)"),
+        "{change:?}"
+    );
+    let dust = run(&graph, VulnerabilityType::Dust);
+    assert_eq!(dust.len(), 1, "{dust:?}");
+    assert_eq!(dust_origin(&dust[0]), "own_change", "{dust:?}");
+    assert_eq!(dust[0].severity, crate::types::Severity::Low, "{dust:?}");
+}
+
+#[test]
+fn the_users_equal_dust_output_of_a_round_stays_received_dust() {
+    let graph = round_with_dust(1_100_000, 900, 50_000);
+    let dust = run(&graph, VulnerabilityType::Dust);
+    assert_eq!(dust.len(), 1, "{dust:?}");
+    assert_eq!(dust_origin(&dust[0]), "received", "{dust:?}");
+}
+
 #[test]
 fn a_tx_labelled_as_an_exchange_withdrawal_is_one_even_when_shaped_like_a_round() {
     let mut c = chain_of(&[wpkh(11)]);
@@ -1035,6 +1066,54 @@ fn a_tx_labelled_as_an_exchange_withdrawal_is_one_even_when_shaped_like_a_round(
         .filter(|f| f.vulnerability_type == VulnerabilityType::ExchangeOrigin)
         .count();
     assert_eq!(found, 1, "{:?}", report.findings);
+}
+
+#[test]
+fn odd_dust_of_a_round_the_user_put_only_dust_into_stays_received_dust() {
+    for coin in [800, 1_000] {
+        let graph = round_with_dust(coin, 1_000_000, 600);
+        let dust: Vec<_> = run(&graph, VulnerabilityType::Dust)
+            .into_iter()
+            .filter(|f| f.description.contains(":4 "))
+            .collect();
+        assert_eq!(dust.len(), 1, "{coin}: {dust:?}");
+        assert_eq!(dust_origin(&dust[0]), "received", "{coin}: {dust:?}");
+    }
+}
+
+#[test]
+fn dust_moved_on_from_a_rounds_change_keeps_the_own_change_origin() {
+    let mut c = chain_of(&own());
+    let round = c.round(
+        &[
+            (&wpkh(1), 100_000),
+            (&wpkh(201), 60_000),
+            (&wpkh(202), 60_000),
+        ],
+        &[
+            (&wpkh(11), 50_000),
+            (&wpkh(211), 50_000),
+            (&wpkh(212), 50_000),
+            (&wpkh(12), 600),
+            (&wpkh(221), 9_000),
+            (&wpkh(222), 9_100),
+        ],
+    );
+    let moved = c.spend(&[(round, 3)], &[(&wpkh(13), 400)]);
+    let dust: Vec<_> = run(&c.graph(false), VulnerabilityType::Dust)
+        .into_iter()
+        .filter(|f| f.description.contains(&format!("{moved}:0")))
+        .collect();
+    assert_eq!(dust.len(), 1, "{dust:?}");
+    assert_eq!(dust_origin(&dust[0]), "own_change", "{dust:?}");
+    assert_eq!(dust[0].severity, crate::types::Severity::Low, "{dust:?}");
+    assert!(
+        dust[0].description.contains(&format!(
+            "moved from change of your own spend in TX {round}"
+        )),
+        "{}",
+        dust[0].description
+    );
 }
 
 #[test]

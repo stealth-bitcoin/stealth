@@ -1835,12 +1835,10 @@ fn change_of_a_round(strangers: u32) -> Vec<Finding> {
 }
 
 #[test]
-fn a_coinjoin_shaped_spend_of_the_users_coin_does_not_leave_own_change() {
+fn the_users_odd_output_of_a_round_they_spent_a_coin_into_is_own_change() {
     for strangers in [2, 3] {
         let findings = change_of_a_round(strangers);
-        let f = only(&findings);
-        assert_eq!(f.severity, Severity::Medium, "{strangers}: {f:?}");
-        assert_eq!(origin(f), "received", "{strangers}: {f:?}");
+        assert_unspent_own_change(only(&findings), txid(2), &wpkh(1));
     }
 }
 
@@ -2049,6 +2047,7 @@ fn the_dust_walk_visits_each_spend_of_a_diamond_once() {
     let mut lineages = super::Lineages::default();
     let (found, evidence) = graph.dust_lineage(
         &id(LEVELS, 0),
+        Amount::from_sat(600),
         &DetectorThresholds::default(),
         &mut lineages,
     );
@@ -2090,11 +2089,13 @@ fn a_walk_stopped_at_the_limit_does_not_decide_a_nearer_coin() {
     let graph = TxGraph::from_wallet_history(history);
     let thresholds = DetectorThresholds::default();
     let mut lineages = super::Lineages::default();
-    let (last, _) = graph.dust_lineage(&txid(19), &thresholds, &mut lineages);
+    let (last, _) =
+        graph.dust_lineage(&txid(19), Amount::from_sat(574), &thresholds, &mut lineages);
     assert_eq!(last.label(), "received");
     // The walk above reached the first move with no moves left; a walk from that move's
     // own coin has all of them.
-    let (first, _) = graph.dust_lineage(&txid(3), &thresholds, &mut lineages);
+    let (first, _) =
+        graph.dust_lineage(&txid(3), Amount::from_sat(590), &thresholds, &mut lineages);
     assert_eq!(first.label(), "own_change");
     // The scan judges the last coin, its only UTXO, first.
     let mut findings = Vec::new();
