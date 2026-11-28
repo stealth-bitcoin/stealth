@@ -102,7 +102,17 @@ fn a_consolidation_made_by_someone_else_is_not_ours() {
 
 #[test]
 fn a_coin_and_its_change_spent_together_are_one_chain() {
-    let (_, report) = scan(&[Piece::SpendSameChain]);
+    // Two own addresses spent together is the CIOH leak, planted by the piece; one
+    // funding chain is no CLUSTER_MERGE.
+    let (story, report) = scan(&[Piece::SpendSameChain]);
+    let planted: Vec<&Expectation> = story
+        .expectations
+        .iter()
+        .filter(|e| e.vtype == VulnerabilityType::Cioh && e.kind == Kind::Finding)
+        .collect();
+    assert_eq!(planted.len(), 1, "{:?}", story.expectations);
+    assert!(matches!(planted[0].at, Where::Tx(_)));
+    assert!(has(&report, Kind::Finding, VulnerabilityType::Cioh));
     assert!(!has(
         &report,
         Kind::Finding,
@@ -350,10 +360,12 @@ fn with_duplicate(report: &Report, vtype: VulnerabilityType) -> Report {
 
 #[test]
 fn the_oracle_flags_a_finding_reported_twice() {
-    // Once planted, once explained by a row, once planted wallet-wide: each explains one.
+    // Once planted, once explained by a row (MergeClusters plants CLUSTER_MERGE and the
+    // co-spend of two own addresses brings CIOH), once planted wallet-wide: each
+    // explains one.
     for (pieces, vtype) in [
         (vec![Piece::SpendTwoInputs], VulnerabilityType::Cioh),
-        (vec![Piece::SpendSameChain], VulnerabilityType::Cioh),
+        (vec![Piece::MergeClusters], VulnerabilityType::Cioh),
         (
             vec![Piece::PeelChain { hops: 2 }],
             VulnerabilityType::ChangeDetection,
@@ -455,8 +467,9 @@ fn assert_row_needed(pieces: &[Piece], by: By, implied: VulnerabilityType) {
 
 #[test]
 fn row_spends_of_two_own_addresses_bring_cioh() {
+    // MergeClusters plants CLUSTER_MERGE only; the CIOH of its co-spend is the row's.
     assert_row_needed(
-        &[Piece::SpendSameChain],
+        &[Piece::MergeClusters],
         By::OwnInputsFromDifferentAddresses,
         VulnerabilityType::Cioh,
     );
