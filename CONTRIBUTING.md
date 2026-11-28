@@ -179,9 +179,9 @@ cargo test --workspace -- --test-threads=2
 
 `api/tests/isolation.rs` fails any `Command::new` in the api, cli and engine tests that does not
 go through `common::isolated` or `common::command_in`, so a test never reads the machine's
-`HOME`, working directory or environment. Those two helpers exist in the api and cli crates
-only. The one exception is a `bitcoind` started with its own `-datadir=`, which is also the only
-process an engine test may start.
+`HOME`, working directory or environment. Both helpers exist in the api and cli crates; the
+harness has its own `common::command_in`, for the shell its sweep tests start. The one exception
+is a `bitcoind` started with its own `-datadir=`.
 
 Debug and test builds carry line tables only (`[profile.dev]` in the root `Cargo.toml`), which
 keeps backtraces readable and the test binaries small. For a debugger session,

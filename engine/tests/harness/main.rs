@@ -8,6 +8,7 @@
 // `replay_story_from_env` at the bottom; `replay_story_on_regtest` replays one
 // on a node.
 
+mod common;
 mod implications;
 mod oracle;
 mod pieces;
@@ -750,6 +751,24 @@ fn a_short_story_holds_on_regtest() {
         realized.report
     );
     assert!(realized.elapsed_ms < 60_000, "{} ms", realized.elapsed_ms);
+    let datadir = stage.datadir().to_path_buf();
+    let name = datadir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .expect("a directory name");
+    assert!(
+        name.starts_with(&format!("stealth-harness-{}-", std::process::id())),
+        "{name}"
+    );
+    assert!(
+        datadir.join("regtest/bitcoind.pid").exists(),
+        "the node runs"
+    );
+    drop(stage);
+    assert!(
+        !datadir.exists(),
+        "the node's directory goes with the stage"
+    );
 }
 
 /// The fee rate is the one habit the regtest tier cannot realise (`regtest::judged`):
@@ -830,6 +849,7 @@ fn shrink_on_regtest(
 ) -> Vec<Piece> {
     shrink_with(
         |candidate| {
+            regtest::halt_if_stopping();
             caught(|| stage.problems(candidate))
                 .ok()
                 .map(|(_, found)| found)
@@ -1172,12 +1192,15 @@ fn regtest_tier() {
     let mut failures: Vec<report::Failure> = Vec::new();
     let mut shrunk_by_signature: Vec<(Vec<String>, Vec<Piece>)> = Vec::new();
     for (n, pieces) in stories.iter().enumerate() {
+        regtest::halt_if_stopping();
         let label = format!("story {}/{}: {}", n + 1, stories.len(), describe(pieces));
         match caught(|| stage.problems(pieces)) {
             Ok((realized, problems)) if problems.is_empty() => {
                 println!("{label}: ok ({} ms)", realized.elapsed_ms);
             }
             Ok((realized, problems)) => {
+                // Once a stop is under way the problems are the shutdown's, not the story's.
+                regtest::halt_if_stopping();
                 println!("{label}: FAILED\n  {}", problems.join("\n  "));
                 let signature = signature(&problems);
                 let shrunk = match shrunk_by_signature.iter().find(|(s, _)| *s == signature) {
@@ -1194,6 +1217,7 @@ fn regtest_tier() {
                 ));
             }
             Err(why) => {
+                regtest::halt_if_stopping();
                 println!("{label}: could not be realised: {why}");
                 failures.push(report::Failure {
                     pieces: pieces.clone(),
@@ -1205,6 +1229,7 @@ fn regtest_tier() {
             }
         }
     }
+    regtest::halt_if_stopping();
     let elapsed = started.elapsed();
     println!(
         "regtest tier: {} stories in {:.1} s, {} failed (seed {seed})",
@@ -1219,8 +1244,15 @@ fn regtest_tier() {
     let text = report::render("regtest", &date, seed, cases, &failures);
     if let Ok(dir) = std::env::var("STEALTH_REPORT_DIR") {
         let path = report::path(&dir, &date, "regtest");
-        std::fs::create_dir_all(&dir).expect("the report directory exists");
-        std::fs::write(&path, &text).expect("the report is written");
+        // Written whole before a stop, or not at all: a signal from here on waits for it.
+        let written = regtest::unless_stopping(|| {
+            std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(&path, &text))
+        });
+        let Some(written) = written else {
+            regtest::halt_if_stopping();
+            return;
+        };
+        written.expect("the report is written");
         println!("report written to {}", path.display());
     } else {
         println!("{text}");
