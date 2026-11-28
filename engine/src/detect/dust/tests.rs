@@ -1616,6 +1616,52 @@ fn received_dust_moved_alone_to_a_new_own_address_stays_received_dust() {
 }
 
 #[test]
+fn attack_dust_moved_alone_keeps_the_attack_finding() {
+    let once = moved(
+        received(500, 9),
+        (txid(1), 0),
+        &[],
+        vec![out(0, &wpkh(12), 450)],
+        txid(3),
+    );
+    let twice = moved(
+        once,
+        (txid(3), 0),
+        &[],
+        vec![out(0, &wpkh(13), 400)],
+        txid(4),
+    );
+    for (history, id) in [
+        (
+            moved(
+                received(500, 9),
+                (txid(1), 0),
+                &[],
+                vec![out(0, &wpkh(12), 450)],
+                txid(3),
+            ),
+            txid(3),
+        ),
+        (twice, txid(4)),
+    ] {
+        let findings = dust_in(history, false);
+        let f = finding_from(&findings, id);
+        assert_eq!(f.severity, Severity::Critical, "{f:?}");
+        assert_eq!(origin(f), "received", "{f:?}");
+        let details = f.details.as_ref().expect("details");
+        assert_eq!(details["dust_attack"]["parent_txid"], txid(1).to_string());
+        assert!(
+            f.description.ends_with(&format!(
+                " — it was moved from dust of TX {}, which matches a dust-attack pattern",
+                txid(1)
+            )),
+            "{}",
+            f.description
+        );
+    }
+}
+
+#[test]
 fn received_dust_spent_with_a_normal_own_coin_leaves_own_change() {
     let history = moved(
         received(600, 0),
@@ -1628,6 +1674,125 @@ fn received_dust_spent_with_a_normal_own_coin_leaves_own_change() {
     let f = finding_from(&findings, txid(3));
     assert_eq!(f.severity, Severity::Low, "{f:?}");
     assert_eq!(origin(f), "own_change", "{f:?}");
+}
+
+#[test]
+fn own_change_moved_alone_stays_own_change() {
+    let history = moved(
+        own_change(1, 600, true, None),
+        (txid(2), 1),
+        &[],
+        vec![out(0, &wpkh(12), 400)],
+        txid(3),
+    );
+    let findings = dust_in(history, false);
+    let f = finding_from(&findings, txid(3));
+    assert_eq!(f.severity, Severity::Low, "{f:?}");
+    assert_eq!(origin(f), "own_change", "{f:?}");
+    assert_eq!(
+        f.description,
+        format!(
+            "Change UTXO {}:0 at {} (400 sats, STRICT_DUST, unspent); it was moved from change \
+             of your own spend in TX {}, which spent your coins at {}",
+            txid(3),
+            wpkh(12).assume_checked_ref(),
+            txid(2),
+            wpkh(1).assume_checked_ref()
+        )
+    );
+    assert_moved_from(f, txid(2));
+}
+
+/// The details of a coin moved from an output of `source` name the inputs of the move.
+fn assert_moved_from(f: &Finding, source: Txid) {
+    let details = f.details.as_ref().expect("details");
+    assert_eq!(
+        details["linking_input_addresses"],
+        json!([wpkh(10).assume_checked_ref().to_string()])
+    );
+    assert_eq!(details["source_txid"], json!(source));
+}
+
+#[test]
+fn possibly_own_change_moved_alone_names_where_it_was_moved_from() {
+    let history = moved(
+        own_change(1, 600, false, None),
+        (txid(2), 1),
+        &[],
+        vec![out(0, &wpkh(12), 400)],
+        txid(3),
+    );
+    let findings = dust_in(history, true);
+    let f = finding_from(&findings, txid(3));
+    assert_eq!(f.severity, Severity::High, "{f:?}");
+    assert_eq!(origin(f), "possibly_own_change", "{f:?}");
+    assert_eq!(
+        f.description,
+        format!(
+            "Dust UTXO {}:0 at {} (400 sats, STRICT_DUST, unspent); it was moved from an output \
+             of TX {}; if the inputs of that TX at {} are yours, it was moved from small change \
+             of your own spend; it is already linked to that chain",
+            txid(3),
+            wpkh(12).assume_checked_ref(),
+            txid(2),
+            wpkh(1).assume_checked_ref()
+        )
+    );
+    assert_moved_from(f, txid(2));
+}
+
+#[test]
+fn possibly_own_change_moved_with_own_change_keeps_the_received_severity() {
+    // Own change at `wpkh(31)`, paid for by a known normal coin at `wpkh(30)`.
+    let mut history = own_change(1, 600, false, None);
+    let (fund, spend) = (txid(51), txid(50));
+    history
+        .transactions
+        .insert(fund, tx(fund, vec![], vec![out(0, &wpkh(30), 100_000)]));
+    let vin = vec![TxInputRef {
+        previous_txid: fund,
+        previous_vout: 0,
+        sequence: 0xffff_fffd,
+        coinbase: false,
+    }];
+    history.transactions.insert(
+        spend,
+        tx(
+            spend,
+            vin,
+            vec![out(0, &wpkh(152), 98_500), out(1, &wpkh(31), 500)],
+        ),
+    );
+    history.wallet_txs.extend([
+        entry(fund, Some(&wpkh(30)), WalletTxCategory::Receive),
+        entry(spend, None, WalletTxCategory::Send),
+        entry(spend, Some(&wpkh(31)), WalletTxCategory::Receive),
+    ]);
+    let mut history = moved(
+        history,
+        (txid(2), 1),
+        &[],
+        vec![out(0, &wpkh(12), 900)],
+        txid(3),
+    );
+    if let Some(merge) = history.transactions.get_mut(&txid(3)) {
+        merge.vin.push(TxInputRef {
+            previous_txid: spend,
+            previous_vout: 1,
+            sequence: 0xffff_fffd,
+            coinbase: false,
+        });
+    }
+    for reversed in [false, true] {
+        let mut history = history.clone();
+        if let Some(merge) = history.transactions.get_mut(&txid(3)).filter(|_| reversed) {
+            merge.vin.reverse();
+        }
+        let findings = dust_in(history, true);
+        let f = finding_from(&findings, txid(3));
+        assert_eq!(f.severity, Severity::Medium, "{f:?}");
+        assert_eq!(origin(f), "possibly_own_change", "{f:?}");
+    }
 }
 
 #[test]
@@ -1659,6 +1824,53 @@ fn a_coinjoin_shaped_spend_of_the_users_coin_does_not_leave_own_change() {
     let f = only(&findings);
     assert_eq!(f.severity, Severity::Medium, "{f:?}");
     assert_eq!(origin(f), "received", "{f:?}");
+}
+
+#[test]
+fn own_change_merged_alone_with_received_dust_is_received_dust() {
+    // The 500-sat coin comes from a funding tx with no own input: received.
+    let history = moved(
+        own_change(1, 600, true, None),
+        (txid(2), 1),
+        &[500],
+        vec![out(0, &wpkh(12), 900)],
+        txid(3),
+    );
+    for reversed in [false, true] {
+        let mut history = history.clone();
+        if let Some(spend) = history.transactions.get_mut(&txid(3)).filter(|_| reversed) {
+            spend.vin.reverse();
+        }
+        let findings = dust_in(history, false);
+        let f = finding_from(&findings, txid(3));
+        assert_eq!(f.severity, Severity::Medium, "{f:?}");
+        assert_eq!(origin(f), "received", "{f:?}");
+    }
+}
+
+#[test]
+fn dust_moved_more_often_than_the_walk_follows_is_received_dust() {
+    let walk = |moves: u32| {
+        let mut history = own_change(1, 600, true, None);
+        let mut from = (txid(2), 1);
+        for hop in 0..moves {
+            let id = txid(3 + hop);
+            let to = wpkh(12 + (hop % 2) as u8);
+            history = moved(
+                history,
+                from,
+                &[],
+                vec![out(0, &to, 590 - u64::from(hop))],
+                id,
+            );
+            from = (id, 0);
+        }
+        let findings = dust_in(history, false);
+        let f = finding_from(&findings, from.0);
+        (f.severity, origin(f).to_owned())
+    };
+    assert_eq!(walk(16), (Severity::Low, "own_change".to_owned()));
+    assert_eq!(walk(17), (Severity::Medium, "received".to_owned()));
 }
 
 #[test]
@@ -1706,6 +1918,32 @@ fn change_of_unattributed(sats: u64, normal: bool) -> Finding {
 }
 
 #[test]
+fn change_of_unattributed_dust_only_may_be_moved_dust_of_unknown_origin() {
+    let f = change_of_unattributed(1_000, false);
+    assert_eq!(f.severity, Severity::Medium, "{f:?}");
+    assert_eq!(origin(&f), "possibly_moved_dust", "{f:?}");
+    assert_eq!(
+        f.description,
+        format!(
+            "Dust UTXO {}:1 at {} (600 sats, dust-class, unspent); if the inputs of TX {} at {} \
+             are yours, it may be dust moved from them, of unknown origin",
+            txid(2),
+            wpkh(10).assume_checked_ref(),
+            txid(2),
+            wpkh(1).assume_checked_ref()
+        )
+    );
+    assert_eq!(
+        f.correction.as_deref(),
+        Some(received_advice(600, false).as_str())
+    );
+    assert_eq!(
+        f.details.as_ref().expect("details")["linking_input_addresses"],
+        json!([wpkh(1).assume_checked_ref().to_string()])
+    );
+}
+
+#[test]
 fn an_unattributed_normal_coin_makes_the_change_possibly_own() {
     for (sats, normal, linking) in [(1_001, false, wpkh(1)), (1_000, true, wpkh(2))] {
         let f = change_of_unattributed(sats, normal);
@@ -1717,6 +1955,192 @@ fn an_unattributed_normal_coin_makes_the_change_possibly_own() {
             json!([linking.assume_checked_ref().to_string()])
         );
     }
+}
+
+#[test]
+fn possibly_moved_dust_outranks_possibly_own_change_when_moved_together() {
+    // Dust at `wpkh(31)` moved from an unattributed 900-sat coin at `wpkh(30)`.
+    let mut history = own_change(1, 600, false, None);
+    let (fund, spend) = (txid(51), txid(50));
+    history
+        .transactions
+        .insert(fund, tx(fund, vec![], vec![out(0, &wpkh(30), 900)]));
+    let vin = vec![TxInputRef {
+        previous_txid: fund,
+        previous_vout: 0,
+        sequence: 0xffff_fffd,
+        coinbase: false,
+    }];
+    history
+        .transactions
+        .insert(spend, tx(spend, vin, vec![out(0, &wpkh(31), 500)]));
+    history.wallet_txs.extend([
+        entry(spend, None, WalletTxCategory::Send),
+        entry(spend, Some(&wpkh(31)), WalletTxCategory::Receive),
+    ]);
+    let mut history = moved(
+        history,
+        (txid(2), 1),
+        &[],
+        vec![out(0, &wpkh(12), 900)],
+        txid(3),
+    );
+    if let Some(merge) = history.transactions.get_mut(&txid(3)) {
+        merge.vin.push(TxInputRef {
+            previous_txid: spend,
+            previous_vout: 0,
+            sequence: 0xffff_fffd,
+            coinbase: false,
+        });
+    }
+    for reversed in [false, true] {
+        let mut history = history.clone();
+        if let Some(merge) = history.transactions.get_mut(&txid(3)).filter(|_| reversed) {
+            merge.vin.reverse();
+        }
+        let findings = dust_in(history, true);
+        let f = finding_from(&findings, txid(3));
+        assert_eq!(f.severity, Severity::Medium, "{f:?}");
+        assert_eq!(origin(f), "possibly_moved_dust", "{f:?}");
+    }
+}
+
+#[test]
+fn own_change_merged_with_unattributed_dust_is_possibly_moved_dust() {
+    // Own change merged with a 500-sat coin at `wpkh(45)`, which a partial scan cannot
+    // attribute: if that coin is the user's, it is dust of unknown origin.
+    let mut history = moved(
+        own_change(1, 600, true, None),
+        (txid(2), 1),
+        &[],
+        vec![out(0, &wpkh(12), 900)],
+        txid(3),
+    );
+    let theirs = txid(71);
+    history
+        .transactions
+        .insert(theirs, tx(theirs, vec![], vec![out(0, &wpkh(45), 500)]));
+    if let Some(merge) = history.transactions.get_mut(&txid(3)) {
+        merge.vin.push(TxInputRef {
+            previous_txid: theirs,
+            previous_vout: 0,
+            sequence: 0xffff_fffd,
+            coinbase: false,
+        });
+    }
+    for reversed in [false, true] {
+        let mut history = history.clone();
+        if let Some(merge) = history.transactions.get_mut(&txid(3)).filter(|_| reversed) {
+            merge.vin.reverse();
+        }
+        let findings = dust_in(history, true);
+        let f = finding_from(&findings, txid(3));
+        assert_eq!(
+            (f.severity, origin(f)),
+            (Severity::Medium, "possibly_moved_dust"),
+            "{f:?}"
+        );
+        assert_eq!(
+            f.description,
+            format!(
+                "Dust UTXO {}:0 at {} (900 sats, dust-class, unspent); if the inputs of TX {} \
+                 at {} are yours, it may be dust moved from them, of unknown origin",
+                txid(3),
+                wpkh(12).assume_checked_ref(),
+                txid(3),
+                wpkh(45).assume_checked_ref()
+            )
+        );
+        assert_eq!(
+            f.correction.as_deref(),
+            Some(received_advice(900, false).as_str())
+        );
+        let details = f.details.as_ref().expect("details");
+        assert_eq!(
+            details["linking_input_addresses"],
+            json!([
+                wpkh(10).assume_checked_ref().to_string(),
+                wpkh(45).assume_checked_ref().to_string()
+            ])
+        );
+        assert!(details.get("source_txid").is_none(), "{details}");
+    }
+}
+
+/// In a partial scan, the coin `from` of `history` moved to 900 sats at `wpkh(12)` together
+/// with an unattributed 500-sat coin at `wpkh(45)`.
+fn moved_with_unattributed_dust(history: WalletHistory, from: (Txid, u32)) -> Finding {
+    let (theirs, merge) = (txid(71), txid(3));
+    let mut history = moved(history, from, &[], vec![out(0, &wpkh(12), 900)], merge);
+    history
+        .transactions
+        .insert(theirs, tx(theirs, vec![], vec![out(0, &wpkh(45), 500)]));
+    if let Some(spend) = history.transactions.get_mut(&merge) {
+        spend.vin.push(TxInputRef {
+            previous_txid: theirs,
+            previous_vout: 0,
+            sequence: 0xffff_fffd,
+            coinbase: false,
+        });
+    }
+    let findings = dust_in(history, true);
+    finding_from(&findings, merge).clone()
+}
+
+#[test]
+fn received_dust_merged_with_unattributed_dust_stays_received_dust() {
+    // The sender's coin is not in the history, so the scan sees no input of the dust's parent:
+    // plain received dust, more exposed than dust of unknown origin.
+    let mut history = received(600, 0);
+    history.transactions.remove(&txid(90));
+    let f = moved_with_unattributed_dust(history, (txid(1), 0));
+    assert_eq!(
+        (f.severity, origin(&f)),
+        (Severity::Medium, "received"),
+        "{f:?}"
+    );
+    assert_eq!(
+        f.description,
+        format!(
+            "Dust UTXO {}:0 at {} (900 sats, dust-class, unspent)",
+            txid(3),
+            wpkh(12).assume_checked_ref()
+        )
+    );
+    let details = f.details.as_ref().expect("details");
+    assert!(
+        details.get("linking_input_addresses").is_none(),
+        "{details}"
+    );
+}
+
+#[test]
+fn possibly_moved_dust_merged_with_unattributed_dust_keeps_where_it_was_moved_from() {
+    // The parent of the dust at `wpkh(10)` spends only an unattributed 1,000-sat coin: dust of
+    // unknown origin, as exposed as the unattributed dust next to it, so it is kept.
+    let mut history = own_change(1, 600, false, None);
+    if let Some(fund) = history.transactions.get_mut(&txid(1)) {
+        fund.vout[0].value = Amount::from_sat(1_000);
+    }
+    let f = moved_with_unattributed_dust(history, (txid(2), 1));
+    assert_eq!(
+        (f.severity, origin(&f)),
+        (Severity::Medium, "possibly_moved_dust"),
+        "{f:?}"
+    );
+    assert_eq!(
+        f.description,
+        format!(
+            "Dust UTXO {}:0 at {} (900 sats, dust-class, unspent); it was moved from an output \
+             of TX {}; if the inputs of that TX at {} are yours, it may be dust moved from them, \
+             of unknown origin",
+            txid(3),
+            wpkh(12).assume_checked_ref(),
+            txid(2),
+            wpkh(1).assume_checked_ref()
+        )
+    );
+    assert_moved_from(&f, txid(2));
 }
 
 /// In a partial scan, the coin `from` of `history` moved to 400 sats at `wpkh(12)` together
@@ -1778,4 +2202,42 @@ fn assert_possibly_own_change_of_the_merge(f: &Finding) {
 fn own_dust_spent_with_an_unattributed_normal_coin_is_possibly_own_change_of_that_spend() {
     let f = moved_with_an_unattributed_normal_coin(received(600, 0), (txid(1), 0));
     assert_possibly_own_change_of_the_merge(&f);
+}
+
+#[test]
+fn attack_dust_spent_with_an_unattributed_normal_coin_is_not_a_move_of_the_attack_dust() {
+    let f = moved_with_an_unattributed_normal_coin(received(500, 9), (txid(1), 0));
+    assert_possibly_own_change_of_the_merge(&f);
+}
+
+#[test]
+fn possibly_moved_dust_moved_again_names_where_it_was_moved_from() {
+    let mut history = own_change(1, 600, false, None);
+    if let Some(fund) = history.transactions.get_mut(&txid(1)) {
+        fund.vout[0].value = Amount::from_sat(1_000);
+    }
+    let history = moved(
+        history,
+        (txid(2), 1),
+        &[],
+        vec![out(0, &wpkh(12), 400)],
+        txid(3),
+    );
+    let findings = dust_in(history, true);
+    let f = finding_from(&findings, txid(3));
+    assert_eq!(f.severity, Severity::High, "{f:?}");
+    assert_eq!(origin(f), "possibly_moved_dust", "{f:?}");
+    assert_eq!(
+        f.description,
+        format!(
+            "Dust UTXO {}:0 at {} (400 sats, STRICT_DUST, unspent); it was moved from an output \
+             of TX {}; if the inputs of that TX at {} are yours, it may be dust moved from them, \
+             of unknown origin",
+            txid(3),
+            wpkh(12).assume_checked_ref(),
+            txid(2),
+            wpkh(1).assume_checked_ref()
+        )
+    );
+    assert_moved_from(f, txid(2));
 }
