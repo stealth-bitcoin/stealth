@@ -30,11 +30,12 @@ generally not a good fit.
 - A test that pins a fix goes in the same commit as the fix, so no commit has a failing
   test.
 - The subject has the form `area: subject`, where the area is the part touched: `engine`,
-  `detect`, `bitcoincore`, `api`, `cli`, `model`, `frontend`, `report`, `build`, `ci`, `doc`,
-  `test` or `scripts`. `doc` is the Markdown documentation (README.md, CONTRIBUTING.md, the
-  crate READMEs and `docs/`) and `scripts` the development helper scripts in `scripts/`.
-  Several areas are separated by commas (`api, cli: ...`). After the colon, lower case and
-  imperative mood ("add", not "added"), no final period, about 50 characters and at most 72.
+  `detect`, `bitcoincore`, `api`, `cli`, `model`, `frontend`, `report`, `harness`, `build`,
+  `ci`, `doc`, `test` or `scripts`. `doc` is the Markdown documentation (README.md,
+  CONTRIBUTING.md, the crate READMEs and `docs/`) and `scripts` the development helper
+  scripts in `scripts/`. Several areas are separated by commas (`api, cli: ...`). After the
+  colon, lower case and imperative mood ("add", not "added"), no final period, about 50
+  characters and at most 72.
 - Older commits use `type(scope): subject` or `type: subject` (such as `docs:` or `feat:`);
   new commits use the areas above.
 - After a blank line, the body is wrapped at 72 columns and explains why the change is
