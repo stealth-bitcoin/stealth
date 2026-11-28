@@ -126,6 +126,19 @@ describe('InputScreen', () => {
     expect(screen.queryByRole('alert')).toBeNull()
   })
 
+  it('accepts and submits a bare tpub with a multipath suffix', () => {
+    const onAnalyze = setup()
+    const text = `tpub${XPUB.slice(4)}/<0;1>/*`
+    type(text)
+    expect(screen.getByText('Extended public key')).toBeTruthy()
+    fireEvent.click(screen.getByRole('button', { name: /analyze/i }))
+    expect(onAnalyze).toHaveBeenCalledWith({
+      body: { descriptor: text },
+      kind: 'xpub',
+      text,
+    })
+  })
+
   it('submits a utxos body', () => {
     const onAnalyze = setup()
     type(`${TXID}:0`)

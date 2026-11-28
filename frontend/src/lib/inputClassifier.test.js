@@ -68,6 +68,64 @@ describe('classifyInput: xpub', () => {
     expect(classifyInput(`${XPUB}/0/*`).kind).toBe('xpub')
   })
 
+  it.each(['xpub', 'tpub'])('accepts a %s with a multipath suffix /<0;1>/*', (prefix) => {
+    const key = `${prefix}${XPUB.slice(4)}/<0;1>/*`
+    expect(classifyInput(key)).toEqual({ kind: 'xpub', value: key })
+  })
+
+  it.each(["/<0h;1h;2'>/*", '/<0;1h>/*', '/0h/*', "/0'/<0;1>/*", '/<0;1>/5h'])(
+    'rejects a hardened step in %s: a bare public key cannot derive it',
+    (suffix) => {
+      expect(classifyInput(`${XPUB}${suffix}`).kind).toBe('unknown')
+    }
+  )
+
+  it.each(['/*/0', '/<0;1>/*/*', '/*/<0;1>'])('rejects a wildcard before the last step in %s', (suffix) => {
+    expect(classifyInput(`${XPUB}${suffix}`).kind).toBe('unknown')
+  })
+
+  it.each(['/*', '/0/*', '/<0;1>/*', '/0/5'])('accepts %s, wildcard last or absent', (suffix) => {
+    expect(classifyInput(`${XPUB}${suffix}`).kind).toBe('xpub')
+  })
+
+  it('leaves hardened steps in a descriptor key origin alone', () => {
+    expect(classifyInput(`wpkh([a1b2c3d4/84h/0h/0h]${XPUB}/<0;1>/*)`).kind).toBe('descriptor')
+  })
+
+  it('accepts a multipath step after a fixed step', () => {
+    expect(classifyInput(`${XPUB}/0/<0;1>/*`).kind).toBe('xpub')
+  })
+
+  it.each(['/<0>/*', '/<0;>/*', '/<;1>/*', '/<0;1/*', '/<a;b>/*'])(
+    'rejects a malformed multipath suffix %s',
+    (suffix) => {
+      expect(classifyInput(`${XPUB}${suffix}`).kind).toBe('unknown')
+    }
+  )
+
+  it('rejects two multipath groups in one key', () => {
+    expect(classifyInput(`${XPUB}/<0;1>/<2;3>/*`).kind).toBe('unknown')
+  })
+
+  it.each(['<0;0>', '<1;1>', '<0;1;0>'])('rejects a repeated index in the group %s', (group) => {
+    expect(classifyInput(`${XPUB}/${group}/*`).kind).toBe('unknown')
+  })
+
+  it('still accepts a valid three-path group', () => {
+    expect(classifyInput(`${XPUB}/<0;1;2>/*`).kind).toBe('xpub')
+  })
+
+  it.each(['/2147483648/*', '/<0;2147483648>/*', '/<2147483648;0>/*'])(
+    'rejects an index of 2^31 or more in %s',
+    (suffix) => {
+      expect(classifyInput(`${XPUB}${suffix}`).kind).toBe('unknown')
+    }
+  )
+
+  it('accepts the largest index, 2^31 - 1', () => {
+    expect(classifyInput(`${XPUB}/2147483647/*`).kind).toBe('xpub')
+  })
+
   it('rejects invalid base58 characters after the prefix', () => {
     expect(classifyInput(`xpub0OIl${XPUB.slice(8)}`).kind).toBe('unknown')
   })
