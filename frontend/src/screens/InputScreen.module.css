@@ -183,3 +183,9 @@
   border: 1px solid var(--border);
   color: var(--text-dim);
 }
+
+.warning code {
+  font-family: var(--font-data);
+  font-size: 12px;
+  white-space: nowrap;
+}
