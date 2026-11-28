@@ -1,6 +1,6 @@
 //! Dust reception and dust spending detectors.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use bitcoin::address::NetworkUnchecked;
 use bitcoin::{Address, Amount, OutPoint, Txid};
@@ -33,6 +33,7 @@ const MAX_DUST_HOPS: usize = 16;
 
 /// Whose spend made a dust coin, from the inputs of its parent tx, or of the tx the dust it
 /// was moved from came out of.
+#[derive(Clone)]
 enum Origin {
     /// Someone sent it: no normal coin of the wallet paid for it.
     Received,
@@ -47,7 +48,17 @@ enum Origin {
     PossiblyMovedDust(Spend),
 }
 
+/// Lineages of dust coins already worked out in one scan, keyed by spend and hops left, so
+/// a history where moved dust merges and splits again is walked once per spend.
+#[derive(Default)]
+struct Lineages {
+    known: HashMap<(Txid, usize), (Origin, Option<serde_json::Value>)>,
+    /// How many lineages were worked out rather than looked up.
+    computed: usize,
+}
+
 /// The spend that made a coin the user's change, or possibly theirs.
+#[derive(Clone)]
 struct Spend {
     txid: Txid,
     /// Addresses of the spend's inputs that make it the user's, or possibly theirs.
@@ -214,6 +225,7 @@ impl TxGraph {
 
     pub(super) fn detect_dust(&self, thresholds: &DetectorThresholds, findings: &mut Vec<Finding>) {
         let dust = thresholds.dust;
+        let mut lineages = Lineages::default();
 
         // Current UTXOs; a pasted one is spent when a confirmed tx in the
         // history spends it or the node says so, and otherwise stays as pasted.
@@ -233,8 +245,9 @@ impl TxGraph {
                         &utxo.address,
                         utxo.amount,
                         thresholds,
+                        &mut lineages,
                     );
-                    let (origin, _) = self.dust_lineage(&utxo.txid, thresholds);
+                    let (origin, _) = self.dust_lineage(&utxo.txid, thresholds, &mut lineages);
                     finding.description = format!(
                     "{} output {}:{} at {} ({} sats) was pasted as unspent but is already spent{}",
                     capitalized(origin.noun()),
@@ -252,6 +265,7 @@ impl TxGraph {
                         &utxo.address,
                         utxo.amount,
                         thresholds,
+                        &mut lineages,
                     )
                 };
             findings.push(finding);
@@ -281,6 +295,7 @@ impl TxGraph {
                 &out.address,
                 out.value,
                 thresholds,
+                &mut lineages,
             ));
         }
     }
@@ -335,8 +350,9 @@ impl TxGraph {
         &self,
         parent: &Txid,
         thresholds: &DetectorThresholds,
+        lineages: &mut Lineages,
     ) -> (Origin, Option<serde_json::Value>) {
-        self.dust_lineage_within(parent, thresholds, MAX_DUST_HOPS)
+        self.dust_lineage_within(parent, thresholds, MAX_DUST_HOPS, lineages)
     }
 
     /// As [`Self::dust_lineage`], walking back at most `hops` own spends of dust alone.
@@ -345,6 +361,23 @@ impl TxGraph {
         parent: &Txid,
         thresholds: &DetectorThresholds,
         hops: usize,
+        lineages: &mut Lineages,
+    ) -> (Origin, Option<serde_json::Value>) {
+        if let Some(known) = lineages.known.get(&(*parent, hops)) {
+            return known.clone();
+        }
+        lineages.computed += 1;
+        let lineage = self.work_out_lineage(parent, thresholds, hops, lineages);
+        lineages.known.insert((*parent, hops), lineage.clone());
+        lineage
+    }
+
+    fn work_out_lineage(
+        &self,
+        parent: &Txid,
+        thresholds: &DetectorThresholds,
+        hops: usize,
+        lineages: &mut Lineages,
     ) -> (Origin, Option<serde_json::Value>) {
         if let Some(evidence) = self.dust_attack_evidence(parent, thresholds) {
             return (Origin::Received, Some(evidence));
@@ -397,7 +430,8 @@ impl TxGraph {
             }
             let mut lineage: Option<Origin> = None;
             for source in &sources {
-                let (origin, evidence) = self.dust_lineage_within(source, thresholds, hops - 1);
+                let (origin, evidence) =
+                    self.dust_lineage_within(source, thresholds, hops - 1, lineages);
                 if evidence.is_some() {
                     return (Origin::Received, evidence);
                 }
@@ -477,6 +511,7 @@ impl TxGraph {
         address: &Address<NetworkUnchecked>,
         amt: Amount,
         thresholds: &DetectorThresholds,
+        lineages: &mut Lineages,
     ) -> Finding {
         let strict_dust = thresholds.strict_dust;
         let label = if amt <= strict_dust {
@@ -489,7 +524,7 @@ impl TxGraph {
         } else {
             Severity::Medium
         };
-        let (origin, attack) = self.dust_lineage(txid, thresholds);
+        let (origin, attack) = self.dust_lineage(txid, thresholds, lineages);
         let severity = match origin {
             _ if attack.is_some() => Severity::Critical,
             // Change of inputs the scan cannot attribute may still be someone else's dust.
@@ -561,8 +596,9 @@ impl TxGraph {
         address: &Address<NetworkUnchecked>,
         amt: Amount,
         thresholds: &DetectorThresholds,
+        lineages: &mut Lineages,
     ) -> Finding {
-        let (origin, attack) = self.dust_lineage(txid, thresholds);
+        let (origin, attack) = self.dust_lineage(txid, thresholds, lineages);
         let alone = self.spent_from_its_address_only(&(*txid, vout), address);
         let severity = if attack.is_some() && !alone {
             Severity::Critical
@@ -634,8 +670,9 @@ impl TxGraph {
         address: &Address<NetworkUnchecked>,
         amt: Amount,
         thresholds: &DetectorThresholds,
+        lineages: &mut Lineages,
     ) -> Finding {
-        let (origin, attack) = self.dust_lineage(txid, thresholds);
+        let (origin, attack) = self.dust_lineage(txid, thresholds, lineages);
         let severity = if attack.is_some() {
             Severity::Critical
         } else {
