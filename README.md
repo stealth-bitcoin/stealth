@@ -141,6 +141,24 @@ links them even though `CIOH` is silent. `TOXIC_CHANGE` reports it, under the sa
 condition, once it is merged with a larger coin, if it is within the toxic change band (546
 to 10,000 sats by default).
 
+In a transaction you spent from where some other input is not in the scan and that is not a
+CoinJoin round (the round rules above come first), Stealth looks at your balance in it: the
+sum of your outputs minus the sum of your inputs. You look like the receiver of a PayJoin,
+who adds a coin to the payment, when you get back more than you put in by more than the
+transaction's fee, every input is known, and none of your outputs pays the same value as
+another party's (that is a mix, such as a two-party join). A gain within the fee is what a
+counterparty paying the fee, or a mix maker's fee, leaves. Stealth cannot prove the other
+inputs are not yours: they may be coins of another account, script type or wallet you did
+not scan, or past the derivation range, and then the transaction is your own spend and its
+change leaks. So it never hides the finding. `CHANGE_DETECTION`, `TOXIC_CHANGE`, the
+own-change origin of `DUST` and the change line of `ADDRESS_REUSE` stay, and each says that
+if those inputs are not yours, this is a PayJoin you received and the output is the payment,
+not change. `CHANGE_DETECTION` and `TOXIC_CHANGE` drop to LOW for it (own-change `DUST` is
+LOW already), and `ADDRESS_REUSE` adds the advice to receive each PayJoin at a fresh address.
+When you put in more than you got back, you paid or mixed, and change sent back to the
+address you spent from is reported as before. PayJoins between other people are not looked
+for.
+
 ### Warning types
 
 | Type            | Typical severity | Meaning                                         |
