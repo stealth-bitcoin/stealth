@@ -196,6 +196,17 @@ pub fn split_url_scheme(url: &str) -> (&str, &str) {
     }
 }
 
+/// The URL's `scheme://`, its authority (`user:password@host:port`, which ends at the
+/// first `/`, `?` or `#`) and what follows.
+pub fn split_url_authority(url: &str) -> (&str, &str, &str) {
+    let (scheme, rest) = split_url_scheme(url);
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let (authority, tail) = rest.split_at(end);
+    (scheme, authority, tail)
+}
+
+const URL_USERINFO_REFUSED: &str = "the RPC URL holds an @, as a user and password would; they are not taken from the URL: remove them and give the user in STEALTH_RPC_USER and the password in STEALTH_RPC_PASS, or use the node's cookie with STEALTH_RPC_COOKIE";
+
 const URL_READ_OTHERWISE: &str = "for now the RPC URL must start with http:// in lower case, or with no scheme, and give a port after a bracketed IPv6 host";
 
 const URL_NOT_PLAIN: &str = "the RPC URL must be http://host:port with a plain host and a port from 1 to 65535, without a path, a query or another scheme such as https, since anything else could make the node connected to differ from the one named";
@@ -280,13 +291,20 @@ fn is_plain_ipv4(host: &str) -> bool {
 }
 
 /// Host and port of an RPC URL: `http://` or no scheme, a plain host, an optional port
-/// (`None` means none was given) and at most a trailing `/`. Anything else is refused;
-/// the error never repeats the URL.
+/// (`None` means none was given) and at most a trailing `/`. Anything else is refused,
+/// a user and password with their own message; the error never repeats the URL.
 pub fn rpc_url_host_port(url: &str) -> Result<(String, Option<u16>), String> {
-    let (scheme, rest) = split_url_scheme(url);
+    let (scheme, authority, tail) = split_url_authority(url);
+    // A user and password in the URL would silently beat the ones given where they belong
+    // (reqwest sends them first), and an @ past the host part can only be such a pair cut
+    // short: refuse any @.
+    if authority.contains('@') || tail.contains('@') {
+        return Err(URL_USERINFO_REFUSED.to_owned());
+    }
     if !(scheme.is_empty() || scheme.eq_ignore_ascii_case("http://")) {
         return Err(URL_NOT_PLAIN.to_owned());
     }
+    let rest = &url[scheme.len()..];
     let host_port = rest.strip_suffix('/').unwrap_or(rest);
     split_host_port(host_port, false).map_err(|_| URL_NOT_PLAIN.to_owned())
 }
@@ -497,6 +515,32 @@ mod tests {
                 crate::BitcoinCoreRpc::from_url(url, None, None).is_err(),
                 "{url}"
             );
+        }
+    }
+
+    #[test]
+    fn any_at_in_the_url_is_refused_without_echoing_it() {
+        for url in [
+            // The path is not used to connect, so any @ past the host part is refused.
+            "http://127.0.0.1:18443/wallet/zq@xy",
+            "http://127.0.0.1:18443/?zq=b@xy",
+            "http://127.0.0.1:18443#zq@xy",
+            "http://alice:12/zqxy@127.0.0.1:18999",
+            "alice:zq@n/xy@127.0.0.1:18443",
+            "http://u:zq/xy@127.0.0.1:18443",
+            "http://u:zq?xy@127.0.0.1:18443",
+            "http://u:zq#xy@127.0.0.1:18443",
+            "u:zq://xy@host:18443",
+            // A user and password, even percent-encoded, are not taken from the URL.
+            "http://zq:xy@127.0.0.1:18443",
+            "http://zq:xy%2F@127.0.0.1:18443",
+        ] {
+            let error = crate::BitcoinCoreRpc::from_url(url, None, None)
+                .map(|_| ())
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("STEALTH_RPC_PASS"), "{error}");
+            assert!(!error.contains("zq") && !error.contains("xy"), "{error}");
         }
     }
 
