@@ -34,13 +34,20 @@ enum Origin {
     Received,
     /// The spend spends a normal coin of the wallet: it is the user's change.
     OwnChange(Spend),
+    /// In a partial scan, the spend spends coins the scan cannot attribute: it is the user's
+    /// change if they are the user's, and is otherwise reported as received dust, since a
+    /// sender's inputs are never the scanned address.
+    PossiblyOwnChange(Spend),
 }
 
-/// The spend that made a coin the user's change.
+/// The spend that made a coin the user's change, or possibly theirs.
 struct Spend {
     txid: Txid,
-    /// Addresses of the spend's inputs that make it the user's.
+    /// Addresses of the spend's inputs that make it the user's, or possibly theirs.
     from: Vec<String>,
+    /// Addresses of the spend's inputs that link the coin to the user: `from`, and the
+    /// user's own dust next to coins the scan cannot attribute.
+    linking: Vec<String>,
 }
 
 impl Origin {
@@ -48,6 +55,7 @@ impl Origin {
         match self {
             Origin::Received => "received",
             Origin::OwnChange(..) => "own_change",
+            Origin::PossiblyOwnChange(..) => "possibly_own_change",
         }
     }
 
@@ -60,11 +68,11 @@ impl Origin {
     }
 
     /// Adds the origin to `details`, with the input addresses of the coin's parent that make
-    /// it the user's.
+    /// it the user's, or possibly theirs.
     fn describe(&self, details: &mut serde_json::Value) {
         details["origin"] = json!(self.label());
-        if let Origin::OwnChange(spend) = self {
-            details["linking_input_addresses"] = json!(spend.from);
+        if let Origin::OwnChange(spend) | Origin::PossiblyOwnChange(spend) = self {
+            details["linking_input_addresses"] = json!(spend.linking);
         }
     }
 
@@ -77,9 +85,14 @@ impl Origin {
         };
         match self {
             Origin::Received => String::new(),
-            Origin::OwnChange(Spend { txid, from }) => format!(
+            Origin::OwnChange(Spend { txid, from, .. }) => format!(
                 "; it {is} small change of your own spend in TX {txid}, which {spends} your \
                  coins at {}",
+                list_addresses(from)
+            ),
+            Origin::PossiblyOwnChange(Spend { txid, from, .. }) => format!(
+                "; if the inputs of TX {txid} at {} are yours, this {is} small change of your \
+                 own spend; it {is} already linked to that chain",
                 list_addresses(from)
             ),
         }
@@ -242,7 +255,11 @@ impl TxGraph {
             return (Origin::Received, None);
         }
         let mut own = Vec::new();
+        let mut unattributed_normal = Vec::new();
         let mut own_normal = false;
+        // Whether an address not the user's is unattributed turns on the spend, not on the
+        // address, and telling a round reads every input: it is asked once per spend.
+        let mut others_unattributed = None;
         for input in self.get_input_addresses(parent) {
             let normal = input.value > thresholds.dust;
             let text = input.address.assume_checked_ref().to_string();
@@ -251,14 +268,26 @@ impl TxGraph {
                     own_normal = true;
                 }
                 add_once(&mut own, &text);
+            } else if normal
+                && *others_unattributed
+                    .get_or_insert_with(|| self.unattributed(parent, &input.address))
+            {
+                add_once(&mut unattributed_normal, &text);
             }
         }
+        let spend = |from: Vec<String>| Spend {
+            txid: *parent,
+            linking: from.clone(),
+            from,
+        };
         if own_normal {
-            let spend = Spend {
-                txid: *parent,
-                from: own,
-            };
-            return (Origin::OwnChange(spend), None);
+            return (Origin::OwnChange(spend(own)), None);
+        }
+        // A normal coin the scan cannot attribute may be the user's: then this is their spend.
+        if !unattributed_normal.is_empty() {
+            let mut found = spend(unattributed_normal);
+            found.linking = own.into_iter().chain(found.from.clone()).collect();
+            return (Origin::PossiblyOwnChange(found), None);
         }
         (Origin::Received, None)
     }
@@ -330,7 +359,8 @@ impl TxGraph {
         let (origin, attack) = self.dust_lineage(txid, thresholds);
         let severity = match origin {
             _ if attack.is_some() => Severity::Critical,
-            Origin::Received => base_severity,
+            // Change of inputs the scan cannot attribute may still be someone else's dust.
+            Origin::Received | Origin::PossiblyOwnChange(..) => base_severity,
             Origin::OwnChange(..) => Severity::Low,
         };
         let mut details = json!({
@@ -373,7 +403,7 @@ impl TxGraph {
                  to the coins that spend came from, and spending it with coins of another \
                  origin links those to them as well. {FEE_ONLY_SPEND} {NEXT_TIME}"
             ),
-            Origin::Received => format!(
+            Origin::Received | Origin::PossiblyOwnChange(..) => format!(
                 "Freeze it in your wallet: spending it with your other coins links your \
                  other addresses to this one. {FEE_ONLY_SPEND}"
             ),

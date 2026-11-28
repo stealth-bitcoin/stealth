@@ -1089,6 +1089,21 @@ fn own_change_spent_alone_at_its_address_added_no_new_link() {
 }
 
 #[test]
+fn possibly_own_change_spent_alone_in_a_partial_scan_gets_the_received_advice() {
+    let f = spent_alone(false, true);
+    assert_eq!(f.severity, Severity::Low, "{f:?}");
+    assert_eq!(origin(&f), "possibly_own_change", "{f:?}");
+    assert_eq!(
+        f.correction.as_deref(),
+        Some(
+            "This dust has already been spent with no coins from your other addresses, so it \
+             linked none of them to this one. Keep any other dust like it frozen in your \
+             wallet's coin control."
+        )
+    );
+}
+
+#[test]
 fn a_full_scan_without_the_parents_input_data_reports_received_dust() {
     let mut history = own_change(1, 600, true, None);
     // The coin the parent spends could not be loaded, so its address is unknown.
@@ -1121,6 +1136,28 @@ fn own_change_of_unknown_spend_status_is_named_as_change() {
 }
 
 #[test]
+fn possibly_own_change_of_unknown_spend_status_gets_the_conditional_note() {
+    let mut history = own_change(1, 600, false, None);
+    history.utxos.clear();
+    let findings = dust_in(history, true);
+    let f = only(&findings);
+    assert_eq!(f.severity, Severity::Low, "{f:?}");
+    assert_eq!(origin(f), "possibly_own_change", "{f:?}");
+    assert_eq!(
+        f.description,
+        format!(
+            "Dust output {}:1 at {} (600 sats, spend status unknown); if the inputs of TX {} \
+             at {} are yours, this is small change of your own spend; it is already linked to \
+             that chain",
+            txid(2),
+            wpkh(10).assume_checked_ref(),
+            txid(2),
+            wpkh(1).assume_checked_ref()
+        )
+    );
+}
+
+#[test]
 fn received_dust_spent_with_another_coin_keeps_its_historical_finding() {
     let findings = spent_dust(0, &[(&wpkh(2), 50_000)], vec![out(0, &wpkh(150), 49_000)]);
     let f = spent_finding(&findings).expect("a spent dust finding");
@@ -1132,6 +1169,134 @@ fn received_dust_spent_with_another_coin_keeps_its_historical_finding() {
         f.description
     );
     assert!(!f.description.contains("change"), "{}", f.description);
+}
+
+/// The received-dust advice, which a coin only possibly the user's change keeps.
+fn received_advice(sats: u64, spent: bool) -> String {
+    let mut history = received(sats, 0);
+    if spent {
+        let child = txid(81);
+        let vin = vec![TxInputRef {
+            previous_txid: txid(1),
+            previous_vout: 0,
+            sequence: 0xffff_fffd,
+            coinbase: false,
+        }];
+        history
+            .transactions
+            .insert(child, tx(child, vin, vec![out(0, &wpkh(160), sats)]));
+        history
+            .wallet_txs
+            .push(entry(child, None, WalletTxCategory::Send));
+        history.utxos.clear();
+        history.transactions.insert(
+            txid(80),
+            tx(txid(80), vec![], vec![out(0, &wpkh(2), 50_000)]),
+        );
+    }
+    let findings = dust_in(history, false);
+    only(&findings).correction.clone().expect("a correction")
+}
+
+#[test]
+fn a_partial_scan_keeps_received_severity_for_change_of_unattributed_inputs() {
+    let from = wpkh(1).assume_checked_ref().to_string();
+    for (sats, severity) in [
+        (600, Severity::Medium),
+        (546, Severity::High),
+        (500, Severity::High),
+    ] {
+        let findings = dust_in(own_change(1, sats, false, None), true);
+        let f = only(&findings);
+        assert_eq!(f.severity, severity, "{f:?}");
+        assert_eq!(origin(f), "possibly_own_change", "{f:?}");
+        assert!(f.description.starts_with("Dust UTXO"), "{}", f.description);
+        assert!(
+            f.description.ends_with(&format!(
+                "; if the inputs of TX {} at {from} are yours, this is small change of your own \
+                 spend; it is already linked to that chain",
+                txid(2)
+            )),
+            "{}",
+            f.description
+        );
+        assert_eq!(
+            f.correction.as_deref(),
+            Some(received_advice(sats, false).as_str())
+        );
+        assert_eq!(
+            f.details.as_ref().expect("details")["linking_input_addresses"],
+            json!([from])
+        );
+    }
+    // The scan that knows the inputs is certain.
+    let findings = dust_in(own_change(1, 500, true, None), true);
+    assert_unspent_own_change(only(&findings), txid(2), &wpkh(1));
+}
+
+#[test]
+fn a_full_scan_does_not_call_a_strangers_spend_own_change() {
+    let findings = dust_in(own_change(1, 500, false, None), false);
+    let f = only(&findings);
+    assert_eq!(f.severity, Severity::High, "{f:?}");
+    assert_eq!(origin(f), "received", "{f:?}");
+}
+
+#[test]
+fn a_partial_scan_notes_spent_change_of_unattributed_inputs_conditionally() {
+    let findings = dust_in(own_change(1, 600, false, Some(50_000)), true);
+    let f = only(&findings);
+    assert_eq!(f.severity, Severity::Low, "{f:?}");
+    assert_eq!(origin(f), "possibly_own_change", "{f:?}");
+    assert!(
+        f.description.starts_with("Historical dust output"),
+        "{}",
+        f.description
+    );
+    assert!(
+        f.description.ends_with(&format!(
+            "; if the inputs of TX {} at {} are yours, this was small change of your own \
+             spend; it was already linked to that chain",
+            txid(2),
+            wpkh(1).assume_checked_ref()
+        )),
+        "{}",
+        f.description
+    );
+    assert_eq!(
+        f.correction.as_deref(),
+        Some(received_advice(600, true).as_str())
+    );
+}
+
+#[test]
+fn a_coinjoin_shaped_parent_in_a_partial_scan_is_received_dust() {
+    let mut history = received(500, 0);
+    let fund = txid(1);
+    let mut vin = Vec::new();
+    for i in 0..3u32 {
+        let theirs = txid(90 + i);
+        history.transactions.insert(
+            theirs,
+            tx(theirs, vec![], vec![out(0, &wpkh(200 + i as u8), 60_000)]),
+        );
+        vin.push(TxInputRef {
+            previous_txid: theirs,
+            previous_vout: 0,
+            sequence: 0xffff_fffd,
+            coinbase: false,
+        });
+    }
+    let vout = vec![
+        out(0, &wpkh(1), 500),
+        out(1, &wpkh(210), 50_000),
+        out(2, &wpkh(211), 50_000),
+    ];
+    history.transactions.insert(fund, tx(fund, vin, vout));
+    let findings = dust_in(history, true);
+    let f = only(&findings);
+    assert_eq!(f.severity, Severity::High, "{f:?}");
+    assert_eq!(origin(f), "received", "{f:?}");
 }
 
 /// The finding of the last change of [`own_change`], spent with another coin but pasted as
@@ -1166,6 +1331,143 @@ fn pasted_own_change_already_spent_is_named_as_change() {
             wpkh(1).assume_checked_ref()
         )
     );
+}
+
+#[test]
+fn pasted_possibly_own_change_already_spent_gets_the_past_tense_note() {
+    let f = pasted_spent(false, true);
+    assert_eq!(f.severity, Severity::Low, "{f:?}");
+    assert_eq!(origin(&f), "possibly_own_change", "{f:?}");
+    assert_eq!(
+        f.description,
+        format!(
+            "Dust output {}:1 at {} (600 sats) was pasted as unspent but is already spent; if \
+             the inputs of TX {} at {} are yours, this was small change of your own spend; it \
+             was already linked to that chain",
+            txid(2),
+            wpkh(10).assume_checked_ref(),
+            txid(2),
+            wpkh(1).assume_checked_ref()
+        )
+    );
+}
+
+#[test]
+fn a_known_input_makes_change_certain_in_a_partial_scan_next_to_an_unattributed_one() {
+    let mut history = own_change(1, 500, true, None);
+    let (theirs, spend) = (txid(70), txid(2));
+    history
+        .transactions
+        .insert(theirs, tx(theirs, vec![], vec![out(0, &wpkh(201), 30_000)]));
+    if let Some(parent) = history.transactions.get_mut(&spend) {
+        parent.vin.push(TxInputRef {
+            previous_txid: theirs,
+            previous_vout: 0,
+            sequence: 0xffff_fffd,
+            coinbase: false,
+        });
+    }
+    let findings = dust_in(history, true);
+    let f = only(&findings);
+    assert_eq!(f.severity, Severity::Low, "{f:?}");
+    assert_eq!(origin(f), "own_change", "{f:?}");
+}
+
+#[test]
+fn the_conditional_note_caps_the_named_inputs() {
+    let mut history = own_change(1, 600, false, None);
+    let mut strangers = Vec::new();
+    for i in 0..6u8 {
+        let (theirs, address) = (txid(60 + u32::from(i)), wpkh(170 + i));
+        history.transactions.insert(
+            theirs,
+            tx(
+                theirs,
+                vec![],
+                vec![out(0, &address, 10_000 + u64::from(i))],
+            ),
+        );
+        if let Some(parent) = history.transactions.get_mut(&txid(2)) {
+            parent.vin.push(TxInputRef {
+                previous_txid: theirs,
+                previous_vout: 0,
+                sequence: 0xffff_fffd,
+                coinbase: false,
+            });
+        }
+        strangers.push(address.assume_checked_ref().to_string());
+    }
+    let findings = dust_in(history, true);
+    let f = only(&findings);
+    assert_eq!(origin(f), "possibly_own_change", "{f:?}");
+    let named = std::iter::once(wpkh(1).assume_checked_ref().to_string())
+        .chain(strangers[..4].iter().cloned())
+        .collect::<Vec<_>>()
+        .join(", ");
+    assert!(
+        f.description.ends_with(&format!(
+            "; if the inputs of TX {} at {named} and 2 more are yours, this is small change of \
+             your own spend; it is already linked to that chain",
+            txid(2)
+        )),
+        "{}",
+        f.description
+    );
+    assert_eq!(
+        f.details.as_ref().expect("details")["linking_input_addresses"]
+            .as_array()
+            .map(Vec::len),
+        Some(7)
+    );
+}
+
+#[test]
+fn a_parent_of_a_thousand_unattributed_inputs_is_checked_in_quadratic_time() {
+    // The parent of a partial scan's change also spends 1,000 coins, each at an address of
+    // its own. Asking once per input whether the parent is a CoinJoin round takes seconds in
+    // a debug build; once per spend, well under one.
+    const N: u32 = 1_000;
+    let at = |n: u32| -> Address<NetworkUnchecked> {
+        let mut hash = [7u8; 20];
+        hash[..4].copy_from_slice(&n.to_be_bytes());
+        let script = ScriptBuf::new_p2wpkh(&WPubkeyHash::from_byte_array(hash));
+        Address::from_script(&script, Network::Regtest)
+            .expect("address")
+            .to_string()
+            .parse()
+            .expect("unchecked address")
+    };
+    let mut history = own_change(1, 600, false, None);
+    for n in 0..N {
+        let theirs = txid(10_000 + n);
+        history
+            .transactions
+            .insert(theirs, tx(theirs, vec![], vec![out(0, &at(n), 10_000)]));
+        if let Some(parent) = history.transactions.get_mut(&txid(2)) {
+            parent.vin.push(TxInputRef {
+                previous_txid: theirs,
+                previous_vout: 0,
+                sequence: 0xffff_fffd,
+                coinbase: false,
+            });
+        }
+    }
+    let mut graph = TxGraph::from_wallet_history(history);
+    graph.partial_scan = true;
+    let mut findings = Vec::new();
+    let started = std::time::Instant::now();
+    graph.detect_dust(&DetectorThresholds::default(), &mut findings);
+    let elapsed = started.elapsed();
+    let f = only(&findings);
+    assert_eq!(origin(f), "possibly_own_change", "{f:?}");
+    assert_eq!(
+        f.details.as_ref().expect("details")["linking_input_addresses"]
+            .as_array()
+            .map(Vec::len),
+        Some(N as usize + 1)
+    );
+    eprintln!("detect_dust on a parent of {N} inputs took {elapsed:?}");
+    assert!(elapsed.as_secs() < 2, "detect_dust took {elapsed:?}");
 }
 
 #[test]
@@ -1376,4 +1678,104 @@ fn an_own_input_of_exactly_1000_sats_is_dust_and_1001_a_normal_coin() {
         let f = finding_from(&findings, txid(3));
         assert_eq!((f.severity, origin(f)), (severity, expected), "{f:?}");
     }
+}
+
+/// [`own_change`] of 600 sats in a partial scan, its parent spending an unattributed coin
+/// of `sats` at `wpkh(1)`, and, when `normal`, one of 50,000 sats at `wpkh(2)` too.
+fn change_of_unattributed(sats: u64, normal: bool) -> Finding {
+    let mut history = own_change(1, 600, false, None);
+    if let Some(fund) = history.transactions.get_mut(&txid(1)) {
+        fund.vout[0].value = Amount::from_sat(sats);
+    }
+    if normal {
+        let other = txid(70);
+        history
+            .transactions
+            .insert(other, tx(other, vec![], vec![out(0, &wpkh(2), 50_000)]));
+        if let Some(parent) = history.transactions.get_mut(&txid(2)) {
+            parent.vin.push(TxInputRef {
+                previous_txid: other,
+                previous_vout: 0,
+                sequence: 0xffff_fffd,
+                coinbase: false,
+            });
+        }
+    }
+    let findings = dust_in(history, true);
+    only(&findings).clone()
+}
+
+#[test]
+fn an_unattributed_normal_coin_makes_the_change_possibly_own() {
+    for (sats, normal, linking) in [(1_001, false, wpkh(1)), (1_000, true, wpkh(2))] {
+        let f = change_of_unattributed(sats, normal);
+        assert_eq!(f.severity, Severity::Medium, "{f:?}");
+        assert_eq!(origin(&f), "possibly_own_change", "{f:?}");
+        // Only the normal coin can make the spend the user's.
+        assert_eq!(
+            f.details.as_ref().expect("details")["linking_input_addresses"],
+            json!([linking.assume_checked_ref().to_string()])
+        );
+    }
+}
+
+/// In a partial scan, the coin `from` of `history` moved to 400 sats at `wpkh(12)` together
+/// with an unattributed 50,000-sat coin at `wpkh(45)`, paying the rest to a stranger.
+fn moved_with_an_unattributed_normal_coin(history: WalletHistory, from: (Txid, u32)) -> Finding {
+    let (theirs, merge) = (txid(71), txid(3));
+    let mut history = moved(
+        history,
+        from,
+        &[],
+        vec![out(0, &wpkh(150), 49_000), out(1, &wpkh(12), 400)],
+        merge,
+    );
+    history
+        .transactions
+        .insert(theirs, tx(theirs, vec![], vec![out(0, &wpkh(45), 50_000)]));
+    if let Some(spend) = history.transactions.get_mut(&merge) {
+        spend.vin.push(TxInputRef {
+            previous_txid: theirs,
+            previous_vout: 0,
+            sequence: 0xffff_fffd,
+            coinbase: false,
+        });
+    }
+    let findings = dust_in(history, true);
+    finding_from(&findings, merge).clone()
+}
+
+/// The finding of a coin whose parent spends own dust and an unattributed normal coin: the
+/// parent is possibly the user's own spend, named by that coin's address.
+fn assert_possibly_own_change_of_the_merge(f: &Finding) {
+    assert_eq!(f.severity, Severity::High, "{f:?}");
+    assert_eq!(origin(f), "possibly_own_change", "{f:?}");
+    assert_eq!(
+        f.description,
+        format!(
+            "Dust UTXO {}:1 at {} (400 sats, STRICT_DUST, unspent); if the inputs of TX {} at \
+             {} are yours, this is small change of your own spend; it is already linked to \
+             that chain",
+            txid(3),
+            wpkh(12).assume_checked_ref(),
+            txid(3),
+            wpkh(45).assume_checked_ref()
+        )
+    );
+    let details = f.details.as_ref().expect("details");
+    assert_eq!(
+        details["linking_input_addresses"],
+        json!([
+            wpkh(1).assume_checked_ref().to_string(),
+            wpkh(45).assume_checked_ref().to_string()
+        ])
+    );
+    assert!(details.get("dust_attack").is_none(), "{details}");
+    assert!(details.get("source_txid").is_none(), "{details}");
+}
+
+#[test]
+fn own_dust_spent_with_an_unattributed_normal_coin_is_possibly_own_change_of_that_spend() {
+    let f = moved_with_an_unattributed_normal_coin(received(600, 0), (txid(1), 0));
+    assert_possibly_own_change_of_the_merge(&f);
 }
