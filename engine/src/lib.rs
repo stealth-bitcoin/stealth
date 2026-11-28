@@ -46,6 +46,13 @@
 //! cannot attribute the parent's inputs, the finding keeps the received-dust
 //! severity and only notes that the coin is the user's change if those inputs
 //! are theirs.
+//!
+//! A CoinJoin round (at least three equal outputs, no fewer distinct input
+//! addresses than those outputs, at least two of them not the user's, three in
+//! a partial scan; when none of the inputs is the user's, or in a partial scan,
+//! also at least half
+//! the outputs at shared values, and not one shared value plus one other output) spends different people's coins, so the detectors that read a
+//! tx's inputs as one owner's skip it.
 
 pub use stealth_model::config;
 pub use stealth_model::descriptor;

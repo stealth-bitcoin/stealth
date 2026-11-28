@@ -805,7 +805,8 @@ impl TxGraph {
         let txids = self.ordered_txids();
         for txid in &txids {
             let input_addrs = self.get_input_addresses(txid);
-            if input_addrs.len() < 2 {
+            // A CoinJoin round's inputs are not tied to each other.
+            if input_addrs.len() < 2 || self.coinjoin_shaped(txid) {
                 continue;
             }
 

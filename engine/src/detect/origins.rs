@@ -30,7 +30,7 @@ impl TxGraph {
             };
             let n_in = parent.vin.len();
             let n_out = parent.vout.len();
-            if n_in < min_inputs || n_out > max_outputs {
+            if n_in < min_inputs || n_out > max_outputs || self.coinjoin_shaped(&utxo.txid) {
                 continue;
             }
 
@@ -144,7 +144,9 @@ impl TxGraph {
             let input_addrs = self.get_input_addresses(txid);
             let recipients = self.recipient_outputs(txid);
             let n_out = recipients.len();
-            if n_out < batch_threshold {
+            let labelled = known_exchange_txids.is_some_and(|t| t.contains(txid));
+            // A CoinJoin round fans out to many equal outputs too; the user's label wins.
+            if n_out < batch_threshold || (!labelled && self.coinjoin_shaped(txid)) {
                 continue;
             }
 

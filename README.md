@@ -129,6 +129,10 @@ single other output. A partial scan can still take your own payout from addresse
 not know for a round when its outputs have that shape, for example equal payouts with two or
 more change outputs. A round where most inputs are yours (several of your mixing clients with a single outside
 address, say) is not recognised, since it needs two input addresses that are not yours.
+Some exchange batches can still pass, and then lose `EXCHANGE_ORIGIN`, unless you label the tx as an exchange withdrawal: the label wins over the shape.
+A round's inputs belong to different people, so `CIOH`, `CLUSTER_MERGE`, `CONSOLIDATION`,
+`SCRIPT_TYPE_MIXING`, `UNNECESSARY_INPUT`, `DUST_SPENDING`, `EXCHANGE_ORIGIN` and
+`BEHAVIORAL_FINGERPRINT` leave it out.
 
 ### Warning types
 

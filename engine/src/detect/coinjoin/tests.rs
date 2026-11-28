@@ -4,7 +4,9 @@ use std::collections::{HashMap, HashSet};
 
 use bitcoin::address::NetworkUnchecked;
 use bitcoin::hashes::Hash;
-use bitcoin::{Address, Amount, Network, ScriptBuf, Txid, WPubkeyHash};
+use bitcoin::{
+    Address, Amount, Network, ScriptBuf, Txid, WPubkeyHash, WitnessProgram, WitnessVersion,
+};
 
 use crate::config::DetectorThresholds;
 use crate::gateway::{
@@ -32,6 +34,11 @@ fn wpkh(seed: u8) -> Addr {
     parse(ScriptBuf::new_p2wpkh(&WPubkeyHash::from_byte_array(
         [seed; 20],
     )))
+}
+
+fn tr(seed: u8) -> Addr {
+    let program = WitnessProgram::new(WitnessVersion::V1, &[seed; 32]).expect("v1 program");
+    parse(ScriptBuf::new_witness_program(&program))
 }
 
 fn vin(previous_txid: Txid, previous_vout: u32) -> TxInputRef {
@@ -393,6 +400,181 @@ fn a_partial_scan_needs_a_third_stranger_since_one_may_be_the_users() {
     assert!(full.coinjoin_shaped(&two));
 }
 
+// ── detectors that assume one owner ─────────────────────────────────────────
+
+#[test]
+fn cioh_is_silent_on_a_coinjoin() {
+    let mut c = chain_of(&own());
+    joinmarket(&mut c, wpkh);
+    let findings = run(&c.graph(false), VulnerabilityType::Cioh);
+    assert!(findings.is_empty(), "{findings:?}");
+}
+
+#[test]
+fn cioh_still_fires_on_the_same_shape_with_one_stranger() {
+    let mut c = chain_of(&own());
+    one_stranger(&mut c);
+    let findings = run(&c.graph(false), VulnerabilityType::Cioh);
+    assert_eq!(findings.len(), 1, "{findings:?}");
+}
+
+#[test]
+fn cioh_still_fires_on_an_own_equal_batch_payout() {
+    let mut c = chain_of(&own());
+    own_batch(&mut c);
+    let findings = run(&c.graph(false), VulnerabilityType::Cioh);
+    assert_eq!(findings.len(), 1, "{findings:?}");
+}
+
+#[test]
+fn cluster_merge_is_silent_on_a_coinjoin() {
+    let mut c = chain_of(&own());
+    joinmarket(&mut c, wpkh);
+    let findings = run(&c.graph(false), VulnerabilityType::ClusterMerge);
+    assert!(findings.is_empty(), "{findings:?}");
+}
+
+#[test]
+fn cluster_merge_still_fires_on_the_same_shape_with_one_stranger() {
+    let mut c = chain_of(&own());
+    one_stranger(&mut c);
+    let findings = run(&c.graph(false), VulnerabilityType::ClusterMerge);
+    assert_eq!(findings.len(), 1, "{findings:?}");
+}
+
+/// Thresholds that let a six-output tx count as a consolidation.
+fn wide_consolidation() -> DetectorThresholds {
+    DetectorThresholds {
+        consolidation_max_outputs: 6,
+        ..DetectorThresholds::default()
+    }
+}
+
+#[test]
+fn consolidation_is_silent_on_a_coinjoin() {
+    let mut c = chain_of(&own());
+    joinmarket(&mut c, wpkh);
+    let findings = run_with(
+        &c.graph(false),
+        &wide_consolidation(),
+        VulnerabilityType::Consolidation,
+    );
+    assert!(findings.is_empty(), "{findings:?}");
+}
+
+#[test]
+fn consolidation_still_fires_on_the_same_shape_when_every_input_is_the_users() {
+    let mut ours = own();
+    ours.extend([wpkh(201), wpkh(202)]);
+    let mut c = chain_of(&ours);
+    joinmarket(&mut c, wpkh);
+    let findings = run_with(
+        &c.graph(false),
+        &wide_consolidation(),
+        VulnerabilityType::Consolidation,
+    );
+    assert!(!findings.is_empty(), "{findings:?}");
+}
+
+#[test]
+fn script_type_mixing_is_silent_on_a_coinjoin() {
+    let mut c = chain_of(&own());
+    joinmarket(&mut c, tr);
+    let findings = run(&c.graph(false), VulnerabilityType::ScriptTypeMixing);
+    assert!(findings.is_empty(), "{findings:?}");
+}
+
+#[test]
+fn script_type_mixing_still_fires_with_one_stranger_of_another_type() {
+    let mut c = chain_of(&own());
+    c.round(
+        &[
+            (&wpkh(1), 3_000_000),
+            (&wpkh(2), 400_000),
+            (&tr(201), 2_500_000),
+        ],
+        &[
+            (&wpkh(11), 2_000_000),
+            (&wpkh(211), 2_000_000),
+            (&wpkh(212), 2_000_000),
+            (&wpkh(12), 1_390_000),
+        ],
+    );
+    let findings = run(&c.graph(false), VulnerabilityType::ScriptTypeMixing);
+    assert_eq!(findings.len(), 1, "{findings:?}");
+}
+
+#[test]
+fn unnecessary_input_is_silent_on_a_coinjoin() {
+    let mut c = chain_of(&own());
+    c.round(
+        &[
+            (&wpkh(1), 9_000_000),
+            (&wpkh(2), 100_000),
+            (&wpkh(201), 2_500_000),
+            (&wpkh(202), 2_600_000),
+        ],
+        &[
+            (&wpkh(11), 2_000_000),
+            (&wpkh(211), 2_000_000),
+            (&wpkh(212), 2_000_000),
+            (&wpkh(12), 7_090_000),
+            (&wpkh(221), 500_300),
+            (&wpkh(222), 600_300),
+        ],
+    );
+    let findings = run(&c.graph(false), VulnerabilityType::UnnecessaryInput);
+    assert!(findings.is_empty(), "{findings:?}");
+}
+
+#[test]
+fn a_coinjoin_received_in_a_partial_scan_is_no_exchange_withdrawal() {
+    let mut c = chain_of(&[wpkh(11)]);
+    whirlpool(&mut c);
+    let findings = run(&c.graph(true), VulnerabilityType::ExchangeOrigin);
+    assert!(findings.is_empty(), "{findings:?}");
+}
+
+#[test]
+fn an_equal_batch_from_two_addresses_still_looks_like_an_exchange_withdrawal() {
+    let mut c = chain_of(&[wpkh(11)]);
+    exchange_batch(&mut c);
+    let findings = run(&c.graph(true), VulnerabilityType::ExchangeOrigin);
+    assert_eq!(findings.len(), 1, "{findings:?}");
+}
+
+/// Three Whirlpool-like rounds, each spending a fresh own coin; `strangers` says whether the
+/// other four inputs are someone else's.
+fn three_rounds(strangers: bool) -> TxGraph {
+    let mut ours = own();
+    if !strangers {
+        ours.extend((201..=204).map(wpkh));
+    }
+    let mut c = chain_of(&ours);
+    for _ in 0..3 {
+        whirlpool(&mut c);
+    }
+    c.graph(false)
+}
+
+#[test]
+fn coinjoin_rounds_leave_no_behavioral_fingerprint() {
+    let findings = run(
+        &three_rounds(true),
+        VulnerabilityType::BehavioralFingerprint,
+    );
+    assert!(findings.is_empty(), "{findings:?}");
+}
+
+#[test]
+fn the_same_txs_built_alone_still_leave_a_behavioral_fingerprint() {
+    let findings = run(
+        &three_rounds(false),
+        VulnerabilityType::BehavioralFingerprint,
+    );
+    assert_eq!(findings.len(), 1, "{findings:?}");
+}
+
 // ── as many input addresses as equal outputs ────────────────────────────────
 
 /// A hot wallet's batch withdrawal: coins at `addresses` exchange addresses paying five
@@ -519,6 +701,26 @@ fn a_received_round_with_as_many_changes_as_equal_outputs_is_a_coinjoin() {
     assert!(c.graph(false).coinjoin_shaped(&round));
 }
 
+/// Five 1,048,576-sat, three 531,441-sat and two 200,000-sat outputs, then `odd`.
+fn denominations_only(odd: &[u64]) -> Vec<u64> {
+    let mut outputs = vec![1_048_576; 5];
+    outputs.extend([531_441; 3]);
+    outputs.extend([200_000; 2]);
+    outputs.extend(odd);
+    outputs
+}
+
+#[test]
+fn a_received_round_of_denominations_only_is_a_coinjoin() {
+    for odd in [&[][..], &[77_777][..]] {
+        let (c, round) = received_from(10, &denominations_only(odd));
+        let graph = c.graph(false);
+        assert!(graph.coinjoin_shaped(&round), "{odd:?}");
+        let findings = run(&graph, VulnerabilityType::ExchangeOrigin);
+        assert!(findings.is_empty(), "{odd:?}: {findings:?}");
+    }
+}
+
 #[test]
 fn a_received_batch_of_one_value_and_one_change_is_not_a_coinjoin() {
     let (c, batch) = received_from(6, &[100_000, 100_000, 100_000, 100_000, 100_000, 77_777]);
@@ -559,6 +761,38 @@ fn a_received_round_of_two_denominations_and_one_change_is_a_coinjoin() {
     outputs.push(77_777);
     let (c, round) = received_from(6, &outputs);
     assert!(c.graph(false).coinjoin_shaped(&round));
+}
+
+// ── dust and labels on a round ──────────────────────────────────────────────
+
+#[test]
+fn a_tx_labelled_as_an_exchange_withdrawal_is_one_even_when_shaped_like_a_round() {
+    let mut c = chain_of(&[wpkh(11)]);
+    let round = whirlpool(&mut c);
+    let graph = c.graph(true);
+    let labelled = HashSet::from([round]);
+    let report = graph.detect_all(&DetectorThresholds::default(), None, Some(&labelled));
+    let found = report
+        .findings
+        .iter()
+        .filter(|f| f.vulnerability_type == VulnerabilityType::ExchangeOrigin)
+        .count();
+    assert_eq!(found, 1, "{:?}", report.findings);
+}
+
+#[test]
+fn dust_spent_into_a_round_is_no_dust_spending() {
+    let mut c = chain_of(&own());
+    let mut inputs: Vec<(Addr, u64)> = vec![(wpkh(1), 800), (wpkh(2), 1_050_000)];
+    inputs.extend((201..=204).map(|s| (wpkh(s), 1_050_000)));
+    let mut outputs: Vec<(Addr, u64)> = vec![(wpkh(11), 1_000_000)];
+    outputs.extend((211..=214).map(|s| (wpkh(s), 1_000_000)));
+    c.round(
+        &inputs.iter().map(|(a, s)| (a, *s)).collect::<Vec<_>>(),
+        &outputs.iter().map(|(a, s)| (a, *s)).collect::<Vec<_>>(),
+    );
+    let findings = run(&c.graph(false), VulnerabilityType::DustSpending);
+    assert!(findings.is_empty(), "{findings:?}");
 }
 
 // ── partial scans with the user's input ─────────────────────────────────────
