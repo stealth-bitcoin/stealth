@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ini::Ini;
-use stealth_api::rpc::{self, RpcSettings};
+use stealth_api::rpc::{self, host_port_from_url, RpcSettings};
 use stealth_api::{app_with_hosts, AllowedHosts, AllowedOrigins};
 use stealth_bitcoincore::BitcoinCoreRpc;
 use stealth_engine::gateway::BlockchainGateway;
@@ -327,17 +327,6 @@ fn rpc_port_reachable(url: &str) -> bool {
         }
     }
     false
-}
-
-fn host_port_from_url(url: &str) -> Option<(String, u16)> {
-    let without_scheme = url
-        .strip_prefix("http://")
-        .or_else(|| url.strip_prefix("https://"))
-        .unwrap_or(url);
-    let authority = without_scheme.split('/').next()?;
-    let (host, port_str) = authority.rsplit_once(':')?;
-    let port = port_str.parse::<u16>().ok()?;
-    Some((host.to_owned(), port))
 }
 
 fn detect_cookie_file(url: &str) -> Option<PathBuf> {
