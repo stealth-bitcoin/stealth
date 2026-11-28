@@ -28,7 +28,11 @@ const NEXT_TIME: &str = "If it is a remainder, next time let a remainder this sm
      fee, or leave it in the payment instead of splitting it off as change; if it carries an \
      inscription or runes, or is a CoinJoin output, keep it as its own coin.";
 
-/// Whose spend made a dust coin, from the inputs of its parent tx.
+/// Most own hops of dust alone walked back to find where moved dust came from.
+const MAX_DUST_HOPS: usize = 16;
+
+/// Whose spend made a dust coin, from the inputs of its parent tx, or of the tx the dust it
+/// was moved from came out of.
 enum Origin {
     /// Someone sent it: no normal coin of the wallet paid for it.
     Received,
@@ -38,6 +42,9 @@ enum Origin {
     /// change if they are the user's, and is otherwise reported as received dust, since a
     /// sender's inputs are never the scanned address.
     PossiblyOwnChange(Spend),
+    /// In a partial scan, the spend spends only dust the scan cannot attribute: if it is the
+    /// user's, the coin is dust moved from it, of unknown origin; reported as received dust.
+    PossiblyMovedDust(Spend),
 }
 
 /// The spend that made a coin the user's change, or possibly theirs.
@@ -48,6 +55,9 @@ struct Spend {
     /// Addresses of the spend's inputs that link the coin to the user: `from`, and the
     /// user's own dust next to a normal coin the scan cannot attribute.
     linking: Vec<String>,
+    /// When the coin was moved from an output of the spend, the own input addresses of the
+    /// coin's own parent.
+    moved_by: Option<Vec<String>>,
 }
 
 impl Origin {
@@ -56,6 +66,7 @@ impl Origin {
             Origin::Received => "received",
             Origin::OwnChange(..) => "own_change",
             Origin::PossiblyOwnChange(..) => "possibly_own_change",
+            Origin::PossiblyMovedDust(..) => "possibly_moved_dust",
         }
     }
 
@@ -68,11 +79,20 @@ impl Origin {
     }
 
     /// Adds the origin to `details`, with the input addresses of the coin's parent that make
-    /// it the user's, or possibly theirs.
+    /// it the user's, or possibly theirs, and the spend it was moved from.
     fn describe(&self, details: &mut serde_json::Value) {
         details["origin"] = json!(self.label());
-        if let Origin::OwnChange(spend) | Origin::PossiblyOwnChange(spend) = self {
-            details["linking_input_addresses"] = json!(spend.linking);
+        if let Origin::OwnChange(spend)
+        | Origin::PossiblyOwnChange(spend)
+        | Origin::PossiblyMovedDust(spend) = self
+        {
+            match &spend.moved_by {
+                Some(parent_inputs) => {
+                    details["linking_input_addresses"] = json!(parent_inputs);
+                    details["source_txid"] = json!(spend.txid);
+                }
+                None => details["linking_input_addresses"] = json!(spend.linking),
+            }
         }
     }
 
@@ -85,17 +105,86 @@ impl Origin {
         };
         match self {
             Origin::Received => String::new(),
-            Origin::OwnChange(Spend { txid, from, .. }) => format!(
+            Origin::OwnChange(Spend {
+                txid,
+                from,
+                moved_by: None,
+                ..
+            }) => format!(
                 "; it {is} small change of your own spend in TX {txid}, which {spends} your \
                  coins at {}",
                 list_addresses(from)
             ),
-            Origin::PossiblyOwnChange(Spend { txid, from, .. }) => format!(
+            Origin::OwnChange(Spend { txid, from, .. }) => format!(
+                "; it was moved from change of your own spend in TX {txid}, which spent your \
+                 coins at {}",
+                list_addresses(from)
+            ),
+            Origin::PossiblyOwnChange(Spend {
+                txid,
+                from,
+                moved_by: None,
+                ..
+            }) => format!(
                 "; if the inputs of TX {txid} at {} are yours, this {is} small change of your \
                  own spend; it {is} already linked to that chain",
                 list_addresses(from)
             ),
+            Origin::PossiblyMovedDust(Spend {
+                txid,
+                from,
+                moved_by: None,
+                ..
+            }) => format!(
+                "; if the inputs of TX {txid} at {} are yours, it may be dust moved from them, \
+                 of unknown origin",
+                list_addresses(from)
+            ),
+            Origin::PossiblyMovedDust(Spend { txid, from, .. }) => format!(
+                "; it was moved from an output of TX {txid}; if the inputs of that TX at {} are \
+                 yours, it may be dust moved from them, of unknown origin",
+                list_addresses(from)
+            ),
+            Origin::PossiblyOwnChange(Spend { txid, from, .. }) => format!(
+                "; it was moved from an output of TX {txid}; if the inputs of that TX at {} are \
+                 yours, it was moved from small change of your own spend; it {is} already \
+                 linked to that chain",
+                list_addresses(from)
+            ),
         }
+    }
+}
+
+impl Origin {
+    /// How exposed a coin of this origin is, for moved dust of several origins.
+    fn exposure(&self) -> u8 {
+        match self {
+            Origin::OwnChange(..) => 0,
+            Origin::PossiblyOwnChange(..) => 1,
+            Origin::PossiblyMovedDust(..) => 2,
+            Origin::Received => 3,
+        }
+    }
+}
+
+impl Spend {
+    /// The spend as seen from a coin moved from its output by a tx with these own inputs.
+    fn moved_by(self, parent_inputs: Vec<String>) -> Spend {
+        Spend {
+            moved_by: Some(parent_inputs),
+            ..self
+        }
+    }
+}
+
+/// The description's note on a dust-attack match: of the coin's parent `txid`, or of the tx
+/// the dust it was moved from came out of.
+fn attack_note(txid: &Txid, evidence: &serde_json::Value) -> String {
+    match evidence["parent_txid"].as_str() {
+        Some(source) if source != txid.to_string() => {
+            format!(" — it was moved from dust of TX {source}, which matches a dust-attack pattern")
+        }
+        _ => format!(" — parent TX {txid} matches a dust-attack pattern"),
     }
 }
 
@@ -247,6 +336,16 @@ impl TxGraph {
         parent: &Txid,
         thresholds: &DetectorThresholds,
     ) -> (Origin, Option<serde_json::Value>) {
+        self.dust_lineage_within(parent, thresholds, MAX_DUST_HOPS)
+    }
+
+    /// As [`Self::dust_lineage`], walking back at most `hops` own spends of dust alone.
+    fn dust_lineage_within(
+        &self,
+        parent: &Txid,
+        thresholds: &DetectorThresholds,
+        hops: usize,
+    ) -> (Origin, Option<serde_json::Value>) {
         if let Some(evidence) = self.dust_attack_evidence(parent, thresholds) {
             return (Origin::Received, Some(evidence));
         }
@@ -254,7 +353,7 @@ impl TxGraph {
         if self.coinjoin_shaped(parent) {
             return (Origin::Received, None);
         }
-        let mut own = Vec::new();
+        let (mut own, mut unattributed, mut sources) = (Vec::new(), Vec::new(), Vec::new());
         let mut unattributed_normal = Vec::new();
         let mut own_normal = false;
         for input in self.get_input_addresses(parent) {
@@ -263,27 +362,67 @@ impl TxGraph {
             if self.is_ours(&input.address) {
                 if normal {
                     own_normal = true;
+                } else if !sources.contains(&input.funding_txid) {
+                    sources.push(input.funding_txid);
                 }
                 add_once(&mut own, &text);
-            } else if normal && self.unattributed(parent, &input.address) {
-                add_once(&mut unattributed_normal, &text);
+            } else if self.unattributed(parent, &input.address) {
+                add_once(&mut unattributed, &text);
+                if normal {
+                    add_once(&mut unattributed_normal, &text);
+                }
             }
         }
         let spend = |from: Vec<String>| Spend {
             txid: *parent,
             linking: from.clone(),
             from,
+            moved_by: None,
         };
         if own_normal {
             return (Origin::OwnChange(spend(own)), None);
         }
-        // A normal coin the scan cannot attribute may be the user's: then this is their spend.
+        // A normal coin the scan cannot attribute may be the user's: then this is their spend,
+        // not a move of dust alone.
         if !unattributed_normal.is_empty() {
             let mut found = spend(unattributed_normal);
             found.linking = own.into_iter().chain(found.from.clone()).collect();
             return (Origin::PossiblyOwnChange(found), None);
         }
-        (Origin::Received, None)
+        if !own.is_empty() {
+            // Dust moved with no normal coin keeps the origin of the dust it was moved from,
+            // the most exposed one when there are several.
+            if hops == 0 {
+                return (Origin::Received, None);
+            }
+            let mut lineage: Option<Origin> = None;
+            for source in &sources {
+                let (origin, evidence) = self.dust_lineage_within(source, thresholds, hops - 1);
+                if evidence.is_some() {
+                    return (Origin::Received, evidence);
+                }
+                lineage = Some(match lineage {
+                    Some(known) if known.exposure() >= origin.exposure() => known,
+                    _ => origin,
+                });
+            }
+            let lineage = match lineage {
+                Some(Origin::OwnChange(found)) => Origin::OwnChange(found.moved_by(own)),
+                Some(Origin::PossiblyOwnChange(found)) => {
+                    Origin::PossiblyOwnChange(found.moved_by(own))
+                }
+                Some(Origin::PossiblyMovedDust(found)) => {
+                    Origin::PossiblyMovedDust(found.moved_by(own))
+                }
+                _ => Origin::Received,
+            };
+            return (lineage, None);
+        }
+        if unattributed.is_empty() {
+            (Origin::Received, None)
+        } else {
+            (Origin::PossiblyMovedDust(spend(unattributed)), None)
+        }
     }
 
     /// Outpoints of own dust in the UTXO list that no confirmed tx in the
@@ -354,7 +493,9 @@ impl TxGraph {
         let severity = match origin {
             _ if attack.is_some() => Severity::Critical,
             // Change of inputs the scan cannot attribute may still be someone else's dust.
-            Origin::Received | Origin::PossiblyOwnChange(..) => base_severity,
+            Origin::Received | Origin::PossiblyOwnChange(..) | Origin::PossiblyMovedDust(..) => {
+                base_severity
+            }
             Origin::OwnChange(..) => Severity::Low,
         };
         let mut details = json!({
@@ -369,15 +510,15 @@ impl TxGraph {
         if let Some(ev) = attack.as_ref() {
             details["dust_attack"] = ev.clone();
         }
-        let description = if attack.is_some() {
+        let description = if let Some(ev) = attack.as_ref() {
             format!(
-                "Dust UTXO {}:{} at {} ({} sats, {}, unspent) — parent TX {} matches a dust-attack pattern",
+                "Dust UTXO {}:{} at {} ({} sats, {}, unspent){}",
                 txid,
                 vout,
                 address.assume_checked_ref(),
                 amt.to_sat(),
                 label,
-                txid,
+                attack_note(txid, ev),
             )
         } else {
             format!(
@@ -397,10 +538,12 @@ impl TxGraph {
                  to the coins that spend came from, and spending it with coins of another \
                  origin links those to them as well. {FEE_ONLY_SPEND} {NEXT_TIME}"
             ),
-            Origin::Received | Origin::PossiblyOwnChange(..) => format!(
-                "Freeze it in your wallet: spending it with your other coins links your \
+            Origin::Received | Origin::PossiblyOwnChange(..) | Origin::PossiblyMovedDust(..) => {
+                format!(
+                    "Freeze it in your wallet: spending it with your other coins links your \
                  other addresses to this one. {FEE_ONLY_SPEND}"
-            ),
+                )
+            }
         };
         Finding {
             vulnerability_type: VulnerabilityType::Dust,
@@ -437,14 +580,14 @@ impl TxGraph {
         if let Some(ev) = attack.as_ref() {
             details["dust_attack"] = ev.clone();
         }
-        let description = if attack.is_some() {
+        let description = if let Some(ev) = attack.as_ref() {
             format!(
-                "Historical dust output {}:{} at {} ({} sats, already spent) — parent TX {} matches a dust-attack pattern",
+                "Historical dust output {}:{} at {} ({} sats, already spent){}",
                 txid,
                 vout,
                 address.assume_checked_ref(),
                 amt.to_sat(),
-                txid,
+                attack_note(txid, ev),
             )
         } else {
             format!(
@@ -509,14 +652,14 @@ impl TxGraph {
         if let Some(ev) = attack.as_ref() {
             details["dust_attack"] = ev.clone();
         }
-        let description = if attack.is_some() {
+        let description = if let Some(ev) = attack.as_ref() {
             format!(
-                "Dust output {}:{} at {} ({} sats, spend status unknown) — parent TX {} matches a dust-attack pattern",
+                "Dust output {}:{} at {} ({} sats, spend status unknown){}",
                 txid,
                 vout,
                 address.assume_checked_ref(),
                 amt.to_sat(),
-                txid,
+                attack_note(txid, ev),
             )
         } else {
             format!(
