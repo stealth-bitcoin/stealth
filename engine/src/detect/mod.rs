@@ -14,6 +14,7 @@ mod behavior;
 mod change;
 mod coinjoin;
 mod dust;
+mod fingerprint;
 mod linkage;
 mod lookback;
 mod origins;
