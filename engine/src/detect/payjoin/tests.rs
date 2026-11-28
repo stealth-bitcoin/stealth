@@ -61,6 +61,14 @@ fn payjoin_advice(t: Txid) -> String {
     )
 }
 
+/// "if the input at `wpkh(201)` is not yours, TX `t` is a PayJoin you received".
+fn if_not_yours(t: Txid) -> String {
+    format!(
+        "if the input at {} is not yours, TX {t} is a PayJoin you received",
+        text(&wpkh(201))
+    )
+}
+
 /// The user, at `wpkh(1)`, receives 100,000 sats as a PayJoin and adds the 50,000-sat coin
 /// they hold at that same address; the sender's 300,000-sat coin is at `wpkh(201)`, their
 /// change goes to `wpkh(202)` (output 0) and the user's 150,000 sats back to `wpkh(1)`
@@ -528,6 +536,224 @@ fn a_payment_received_without_adding_a_coin_is_no_payjoin() {
         &wpkh(1),
     );
     assert!(!correction(&reuse).contains("PayJoin"), "{reuse:?}");
+}
+
+// ── toxic change and dust ───────────────────────────────────────────────────
+
+/// The user adds a 3,000-sat coin at `wpkh(1)` to a 4,000-sat PayJoin payment received at
+/// `wpkh(2)` (output 1), then spends that output with a 50,000-sat coin at `wpkh(3)`.
+fn small_payjoin_merged(c: &mut Chain) -> Txid {
+    let user = c.coin(&wpkh(1), 3_000);
+    let sender = c.coin(&wpkh(201), 300_000);
+    let payjoin = c.spend(&[user, sender], &[(&wpkh(202), 295_000), (&wpkh(2), 7_000)]);
+    let big = c.coin(&wpkh(3), 50_000);
+    c.spend(&[(payjoin, 1), big], &[(&wpkh(240), 56_000)]);
+    payjoin
+}
+
+#[test]
+fn toxic_change_of_a_possible_payjoin_received_stays_lowered_with_the_condition() {
+    for partial in [false, true] {
+        let mut c = wallet(&[&wpkh(1), &wpkh(2), &wpkh(3)]);
+        let payjoin = small_payjoin_merged(&mut c);
+        let toxic = run(&c.graph(partial), VulnerabilityType::ToxicChange);
+        assert_eq!(toxic.len(), 1, "{toxic:?}");
+        assert_eq!(toxic[0].severity, Severity::Low, "{toxic:?}");
+        assert!(
+            toxic[0].description.ends_with(&format!(
+                "; {} and this output is the payment, not change",
+                if_not_yours(payjoin)
+            )),
+            "{}",
+            toxic[0].description
+        );
+    }
+}
+
+#[test]
+fn small_change_of_a_payjoin_the_user_paid_merged_later_is_still_toxic() {
+    let mut c = wallet(&[&wpkh(1), &wpkh(2), &wpkh(3)]);
+    let user = c.coin(&wpkh(1), 300_000);
+    let receiver = c.coin(&wpkh(201), 3_000);
+    let payjoin = c.spend(
+        &[user, receiver],
+        &[(&wpkh(202), 295_000), (&wpkh(2), 7_000)],
+    );
+    let big = c.coin(&wpkh(3), 50_000);
+    c.spend(&[(payjoin, 1), big], &[(&wpkh(240), 56_000)]);
+    let toxic = run(&c.graph(false), VulnerabilityType::ToxicChange);
+    assert_eq!(toxic.len(), 1, "{toxic:?}");
+    assert_eq!(toxic[0].severity, Severity::High, "{toxic:?}");
+    assert!(!toxic[0].description.contains("PayJoin"), "{toxic:?}");
+}
+
+#[test]
+fn own_change_dust_of_a_possible_payjoin_received_keeps_its_origin_with_the_condition() {
+    for partial in [false, true] {
+        // 150,000 sats at `wpkh(1)` and 800 at `wpkh(2)` (output 2), the 800 later spent
+        // with a 50,000-sat coin at `wpkh(3)`.
+        let mut c = wallet(&[&wpkh(1), &wpkh(2), &wpkh(3)]);
+        let user = c.coin(&wpkh(1), 50_000);
+        let sender = c.coin(&wpkh(201), 300_000);
+        let payjoin = c.spend(
+            &[user, sender],
+            &[(&wpkh(202), 198_200), (&wpkh(1), 150_000), (&wpkh(2), 800)],
+        );
+        let big = c.coin(&wpkh(3), 50_000);
+        c.spend(&[(payjoin, 2), big], &[(&wpkh(240), 49_000)]);
+        let dust: Vec<_> = run(&c.graph(partial), VulnerabilityType::Dust)
+            .into_iter()
+            .filter(|f| {
+                f.details
+                    .as_ref()
+                    .is_some_and(|d| d["origin"] == "own_change")
+            })
+            .collect();
+        assert_eq!(dust.len(), 1, "{dust:?}");
+        assert_eq!(dust[0].severity, Severity::Low, "{dust:?}");
+        assert!(
+            dust[0].description.ends_with(&format!(
+                "; {} and this coin is part of the payment, not change",
+                if_not_yours(payjoin)
+            )),
+            "{}",
+            dust[0].description
+        );
+    }
+}
+
+#[test]
+fn dust_moved_on_from_own_change_of_a_possible_payjoin_received_keeps_the_condition() {
+    // The 800 sats at `wpkh(2)` (output 2) move alone to 600 sats at `wpkh(4)`.
+    let mut c = wallet(&[&wpkh(1), &wpkh(2), &wpkh(4)]);
+    let user = c.coin(&wpkh(1), 50_000);
+    let sender = c.coin(&wpkh(201), 300_000);
+    let payjoin = c.spend(
+        &[user, sender],
+        &[(&wpkh(202), 198_200), (&wpkh(1), 150_000), (&wpkh(2), 800)],
+    );
+    let moved = c.spend(&[(payjoin, 2)], &[(&wpkh(4), 600)]);
+    let dust: Vec<_> = run(&c.graph(false), VulnerabilityType::Dust)
+        .into_iter()
+        .filter(|f| f.description.contains(&format!("{moved}:0")))
+        .collect();
+    assert_eq!(dust.len(), 1, "{dust:?}");
+    assert!(
+        dust[0].description.contains(&format!(
+            "moved from change of your own spend in TX {payjoin}"
+        )),
+        "{}",
+        dust[0].description
+    );
+    assert!(
+        dust[0].description.ends_with(&format!(
+            "; {} and this coin is part of the payment, not change",
+            if_not_yours(payjoin)
+        )),
+        "{}",
+        dust[0].description
+    );
+    assert_eq!(
+        dust[0].details.as_ref().expect("details")[OTHER_INPUTS],
+        json!([text(&wpkh(201))]),
+        "{dust:?}"
+    );
+}
+
+#[test]
+fn toxic_change_and_dust_name_every_other_input_address_in_the_details() {
+    // 800 sats at `wpkh(2)` (output 2), later spent with a 50,000-sat coin at `wpkh(3)`.
+    let mut c = wallet(&[&wpkh(1), &wpkh(2), &wpkh(3)]);
+    let others: Vec<Addr> = (201..207).map(wpkh).collect();
+    let mut coins = vec![c.coin(&wpkh(1), 50_000)];
+    coins.extend(others.iter().map(|other| c.coin(other, 50_000)));
+    let payjoin = c.spend(
+        &coins,
+        &[(&wpkh(220), 198_200), (&wpkh(1), 150_000), (&wpkh(2), 800)],
+    );
+    let big = c.coin(&wpkh(3), 50_000);
+    c.spend(&[(payjoin, 2), big], &[(&wpkh(240), 49_000)]);
+    let graph = c.graph(false);
+    let toxic = run(&graph, VulnerabilityType::ToxicChange);
+    let dust: Vec<_> = run(&graph, VulnerabilityType::Dust)
+        .into_iter()
+        .filter(|f| {
+            f.details
+                .as_ref()
+                .is_some_and(|d| d["origin"] == "own_change")
+        })
+        .collect();
+    assert_eq!((toxic.len(), dust.len()), (1, 1), "{toxic:?} {dust:?}");
+    let all = json!(others.iter().map(text).collect::<Vec<_>>());
+    for finding in [&toxic[0], &dust[0]] {
+        assert!(
+            finding.description.contains(" and 1 more are not yours"),
+            "{}",
+            finding.description
+        );
+        assert_eq!(
+            finding.details.as_ref().expect("details")[OTHER_INPUTS],
+            all,
+            "{finding:?}"
+        );
+    }
+}
+
+// ── CoinJoin rounds first ──────────────────────────────────────────────────
+
+/// Three 100,000-sat outputs to others, and the user, adding 3,000 sats at `wpkh(1)`, takes
+/// 9,000 sats at `wpkh(12)` (output 3), more than they put in plus the 4,000-sat fee, and
+/// later spends it with a 50,000-sat coin at `wpkh(3)`. `strangers` coins of 400,000 sats
+/// in all come from as many other addresses.
+fn more_out_than_in(strangers: u8) -> TxGraph {
+    let mut c = wallet(&[&wpkh(1), &wpkh(3), &wpkh(12)]);
+    let each = 400_000 / u64::from(strangers);
+    let mut inputs = vec![(wpkh(1), 3_000)];
+    inputs.extend((201..201 + strangers).map(|s| (wpkh(s), each)));
+    let tx = c.round(
+        &inputs.iter().map(|(a, s)| (a, *s)).collect::<Vec<_>>(),
+        &[
+            (&wpkh(211), 100_000),
+            (&wpkh(212), 100_000),
+            (&wpkh(213), 100_000),
+            (&wpkh(12), 9_000),
+            (&wpkh(221), 90_000),
+        ],
+    );
+    let big = c.coin(&wpkh(3), 50_000);
+    c.spend(&[(tx, 3), big], &[(&wpkh(240), 58_000)]);
+    c.graph(false)
+}
+
+#[test]
+fn a_coinjoin_round_follows_the_round_rules_even_when_the_user_gets_more_out() {
+    let graph = more_out_than_in(2);
+    let change = run(&graph, VulnerabilityType::ChangeDetection);
+    assert_eq!(change.len(), 1, "{change:?}");
+    assert!(
+        change[0].description.contains("is a CoinJoin round"),
+        "{}",
+        change[0].description
+    );
+    assert!(reasons(&change[0])[0].contains("output 3"), "{change:?}");
+    let toxic = run(&graph, VulnerabilityType::ToxicChange);
+    assert_eq!(toxic.len(), 1, "{toxic:?}");
+    assert!(!toxic[0].description.contains("PayJoin"), "{toxic:?}");
+}
+
+#[test]
+fn the_same_tx_with_one_stranger_is_no_round_and_may_be_a_payjoin_received() {
+    let graph = more_out_than_in(1);
+    let change = run(&graph, VulnerabilityType::ChangeDetection);
+    assert_eq!(change.len(), 1, "{change:?}");
+    assert!(!change[0].description.contains("CoinJoin"), "{change:?}");
+    assert_eq!(
+        reasons(&change[0]).last().cloned().unwrap_or_default(),
+        payjoin_reason(1)
+    );
+    let toxic = run(&graph, VulnerabilityType::ToxicChange);
+    assert_eq!(toxic.len(), 1, "{toxic:?}");
+    assert!(toxic[0].description.contains("PayJoin"), "{toxic:?}");
 }
 
 // ── what is no receive ─────────────────────────────────────────────────────

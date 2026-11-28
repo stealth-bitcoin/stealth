@@ -116,7 +116,7 @@ Stealth currently runs **16 detectors** in `stealth-engine`.
 | 13  | `PEEL_CHAIN`             | HIGH - CRITICAL  | Repeated peeling flow across hops                      |
 | 14  | `DETERMINISTIC_LINK`     | HIGH             | Deterministic input-output mapping                     |
 | 15  | `UNNECESSARY_INPUT`      | MEDIUM           | Extra inputs increasing CIOH exposure                  |
-| 16  | `TOXIC_CHANGE`           | MEDIUM - HIGH (MEDIUM only for possible ties in partial scans) | Toxic change consolidation patterns |
+| 16  | `TOXIC_CHANGE`           | LOW - HIGH (LOW only for a possible PayJoin received; MEDIUM only for possible ties in partial scans) | Toxic change consolidation patterns |
 
 A CoinJoin round is recognised by its shape: at least three outputs of one value, at least
 as many distinct input addresses as those equal outputs (every party brings a coin; a batch

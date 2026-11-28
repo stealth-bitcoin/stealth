@@ -53,6 +53,14 @@ impl Received {
             _ => format!("the inputs at {} are", list_addresses(&self.addresses)),
         }
     }
+
+    /// "if the input at A is not yours, TX `txid` is a PayJoin you received".
+    pub(super) fn condition(&self, txid: &Txid) -> String {
+        format!(
+            "if {} not yours, TX {txid} is a PayJoin you received",
+            self.inputs_phrase()
+        )
+    }
 }
 
 impl TxGraph {

@@ -30,7 +30,7 @@ Primary public scanning API: `TxGraph::detect_all(...)`.
 | 14  | Peel chain                              | HIGH – CRITICAL  |
 | 15  | Deterministic input-output link         | HIGH             |
 | 16  | Unnecessary input                       | MEDIUM           |
-| 17  | Toxic change                            | MEDIUM – HIGH (MEDIUM only for possible ties in partial scans) |
+| 17  | Toxic change                            | LOW – HIGH (LOW only for a possible PayJoin received; MEDIUM only for possible ties in partial scans) |
 
 ## Prerequisites
 

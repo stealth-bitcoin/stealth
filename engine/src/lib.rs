@@ -34,7 +34,7 @@
 //! | 13 | Peel chain detection | HIGH – CRITICAL |
 //! | 14 | Deterministic input→output links | HIGH |
 //! | 15 | Unnecessary input (excess CIOH exposure) | MEDIUM |
-//! | 16 | Toxic change consolidation | MEDIUM – HIGH (MEDIUM only for possible ties in partial scans) |
+//! | 16 | Toxic change consolidation | LOW – HIGH (LOW only for a possible PayJoin received; MEDIUM only for possible ties in partial scans) |
 //!
 //! Dust-attack patterns are detected as part of dust analysis (3): when the
 //! parent transaction matches the attack signature, the finding is escalated
