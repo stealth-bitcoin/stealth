@@ -176,7 +176,7 @@ detector requires many distinct recipients.
 
 With `STEALTH_REPORT_DIR` set, a failed tier run writes `<dir>/<date>-regtest.md`
 (`STEALTH_REPORT_DATE` names it; today's date by default) and prints the same text
-without it. The report has the tier, the seed, the number of random stories and one
+without it. The report has the tier, the seed, the number of cases asked for and one
 `## Failure n` section per failing story: the pieces in order, the shrunk story, the
 findings the pieces planted, the findings the engine reported, the oracle's problems
 and, under `### Replay`, the command that reruns the shrunk story. It ends with two

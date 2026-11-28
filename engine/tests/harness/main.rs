@@ -1112,6 +1112,176 @@ fn regtest_story_pieces() -> impl Strategy<Value = Vec<Piece>> {
     prop::collection::vec(piece, 1..=12)
 }
 
+/// How many draws the tier makes, at most, for each random story asked for.
+const DRAWS_PER_CASE: usize = 50;
+
+/// The stories a run realises and how drawing them went.
+struct Selection<T> {
+    stories: Vec<T>,
+    /// How many of `stories` were drawn: the ones after the fixed stories.
+    random: usize,
+    /// Fixed or drawn stories left out as duplicates.
+    skipped: usize,
+    draws: usize,
+}
+
+/// The stories a run realises: `fixed` first, then up to `cases` drawn stories, each
+/// story (its pieces in order) at most once. Drawing stops after `DRAWS_PER_CASE` draws
+/// for each story asked for, so a space with fewer stories than asked for still ends.
+fn unique_stories<T: PartialEq>(
+    fixed: Vec<T>,
+    mut draw: impl FnMut() -> T,
+    cases: usize,
+) -> Selection<T> {
+    let mut stories: Vec<T> = Vec::with_capacity(fixed.len() + cases);
+    let mut skipped = 0;
+    for story in fixed {
+        if stories.contains(&story) {
+            skipped += 1;
+        } else {
+            stories.push(story);
+        }
+    }
+    let fixed_count = stories.len();
+    let max_draws = cases.saturating_mul(DRAWS_PER_CASE);
+    let mut draws = 0;
+    while stories.len() < fixed_count + cases && draws < max_draws {
+        draws += 1;
+        let story = draw();
+        if stories.contains(&story) {
+            skipped += 1;
+        } else {
+            stories.push(story);
+        }
+    }
+    Selection {
+        random: stories.len() - fixed_count,
+        stories,
+        skipped,
+        draws,
+    }
+}
+
+impl<T> Selection<T> {
+    /// What the tier prints before its first story: a note when the draw found fewer
+    /// random stories than the `cases` asked for, then the header line.
+    fn header(&self, seed: u64, cases: usize) -> Vec<String> {
+        let mut lines = Vec::new();
+        if self.random < cases {
+            lines.push(format!(
+                "only {} unique random stories found in {} draws; running those",
+                self.random, self.draws
+            ));
+        }
+        lines.push(format!(
+            "regtest tier: seed {seed}, {} stories ({} random, {} duplicates skipped)",
+            self.stories.len(),
+            self.random,
+            self.skipped
+        ));
+        lines
+    }
+}
+
+/// A draw that walks through `sequence` in order, then repeats its last story.
+fn scripted(sequence: Vec<Vec<u8>>) -> impl FnMut() -> Vec<u8> {
+    let mut next = 0;
+    move || {
+        let story = sequence[next.min(sequence.len() - 1)].clone();
+        next += 1;
+        story
+    }
+}
+
+fn has_no_duplicate(stories: &[Vec<u8>]) -> bool {
+    stories
+        .iter()
+        .enumerate()
+        .all(|(i, story)| !stories[..i].contains(story))
+}
+
+#[test]
+fn a_drawn_story_equal_to_a_fixed_or_earlier_one_is_skipped() {
+    let fixed = vec![vec![1], vec![2], vec![1, 2]];
+    let draw = scripted(vec![
+        vec![1],
+        vec![3],
+        vec![3],
+        vec![1, 2],
+        vec![2, 1],
+        vec![4],
+    ]);
+    let selection = unique_stories(fixed.clone(), draw, 3);
+    let stories = &selection.stories;
+    assert!(has_no_duplicate(stories), "{stories:?}");
+    assert_eq!(&stories[..3], &fixed[..]);
+    assert_eq!(&stories[3..], &[vec![3], vec![2, 1], vec![4]]);
+    assert_eq!(selection.skipped, 3);
+}
+
+#[test]
+fn a_repeated_fixed_story_is_kept_once() {
+    let draw = scripted(vec![vec![5]]);
+    let selection = unique_stories(vec![vec![1], vec![1]], draw, 1);
+    assert_eq!(selection.stories, vec![vec![1], vec![5]]);
+    assert_eq!(
+        selection.header(7, 1),
+        ["regtest tier: seed 7, 2 stories (1 random, 1 duplicates skipped)"]
+    );
+}
+
+#[test]
+fn the_requested_count_is_reached_when_the_space_allows() {
+    let mut n = 0u8;
+    let draw = move || {
+        n = n.wrapping_add(1);
+        vec![n % 7]
+    };
+    let selection = unique_stories(vec![vec![0]], draw, 6);
+    assert_eq!(selection.stories.len(), 7);
+    assert!(has_no_duplicate(&selection.stories));
+}
+
+#[test]
+fn drawing_stops_at_the_bound_when_the_space_is_tiny() {
+    let mut draws = 0usize;
+    let draw = || {
+        draws += 1;
+        vec![draws as u8 % 2]
+    };
+    let selection = unique_stories(Vec::new(), draw, 10);
+    assert_eq!(selection.stories, vec![vec![1], vec![0]]);
+    assert_eq!(draws, 500);
+    assert_eq!(
+        selection.header(7, 10),
+        [
+            "only 2 unique random stories found in 500 draws; running those",
+            "regtest tier: seed 7, 2 stories (2 random, 498 duplicates skipped)",
+        ]
+    );
+}
+
+#[test]
+fn one_seed_draws_one_list_of_regtest_stories() {
+    use proptest::strategy::ValueTree;
+    use proptest::test_runner::{RngAlgorithm, TestRng, TestRunner};
+    let list = |seed: u8| {
+        let mut runner = TestRunner::new_with_rng(
+            ProptestConfig::default(),
+            TestRng::from_seed(RngAlgorithm::ChaCha, &[seed; 32]),
+        );
+        let draw = || {
+            regtest_story_pieces()
+                .new_tree(&mut runner)
+                .expect("a story is drawn")
+                .current()
+        };
+        unique_stories(Vec::new(), draw, 30).stories
+    };
+    assert_eq!(list(7), list(7));
+    assert_ne!(list(7), list(8));
+}
+
 /// What a failure is about: its problems without their ids, which every realisation of a
 /// story draws anew. Two stories with one signature share a shrunk case, so a defect the
 /// run meets again is not shrunk again.
@@ -1175,18 +1345,19 @@ fn regtest_tier() {
             println!("skipping {piece}: {why}");
         }
     }
-    let mut stories: Vec<Vec<Piece>> = regtest_pieces().into_iter().map(|p| vec![p]).collect();
-    stories.push(regtest_pieces());
-    for _ in 0..cases {
-        let tree = regtest_story_pieces()
+    let mut fixed: Vec<Vec<Piece>> = regtest_pieces().into_iter().map(|p| vec![p]).collect();
+    fixed.push(regtest_pieces());
+    let draw = || {
+        regtest_story_pieces()
             .new_tree(&mut runner)
-            .expect("a story is drawn");
-        stories.push(tree.current());
+            .expect("a story is drawn")
+            .current()
+    };
+    let selection = unique_stories(fixed, draw, cases);
+    for line in selection.header(seed, cases) {
+        println!("{line}");
     }
-    println!(
-        "regtest tier: seed {seed}, {} stories ({cases} random)",
-        stories.len()
-    );
+    let stories = selection.stories;
 
     let started = std::time::Instant::now();
     let mut stage = regtest::Stage::start();
