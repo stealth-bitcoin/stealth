@@ -200,6 +200,19 @@ dies some other way leaves nothing behind for longer than the next start; elsewh
 cannot tell that node from a process that took its pid, and leaves a directory whose pid
 file names a live process.
 
+The harness also carries the intended behaviour of four detectors, in five cases, as
+tests that stay ignored until the detector catches up (`tests/harness/intended.rs`:
+the age spread judged on the coins a spend merges, dormant coins reported when every
+coin is old, a dust attack as its own finding, one fingerprint finding per signal, and
+an address paid twice by one transaction counted as a reuse). Each has a guard
+that holds today's behaviour and fails the day the detector changes, naming the test
+to un-ignore and the piece to revisit, or to add where no piece plants the case yet.
+The guards run under `cargo test`; the intended tests fail today and are run on purpose:
+
+```bash
+cargo test -p stealth-engine --test harness intended:: -- --ignored
+```
+
 To add a piece: add a variant to `Piece` in `tests/harness/pieces.rs`, list it in
 `Piece::all()` and `name()`, and write its arm in `plant()`: build the transactions
 with the `Builder` (`own`, `receive`, `spend`, `external_tx`, ...) and call
