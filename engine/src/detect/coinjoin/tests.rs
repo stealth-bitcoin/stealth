@@ -841,3 +841,42 @@ fn real_rounds_the_user_joined_still_pass_in_a_partial_scan() {
     assert!(graph.coinjoin_shaped(&whirlpool));
     assert!(graph.coinjoin_shaped(&joinmarket));
 }
+
+/// Tainted-merge findings of a Whirlpool round whose input funded by `risky` is tainted;
+/// the user's coin is funded by `txid(1)`, the strangers' by `txid(2)` to `txid(5)`.
+fn tainted_round(risky: u32) -> Vec<Finding> {
+    let mut c = chain_of(&own());
+    whirlpool(&mut c);
+    let risky = HashSet::from([txid(risky)]);
+    c.graph(false)
+        .detect_all(&DetectorThresholds::default(), Some(&risky), None)
+        .findings
+        .into_iter()
+        .filter(|f| f.vulnerability_type == VulnerabilityType::TaintedUtxoMerge)
+        .collect()
+}
+
+#[test]
+fn a_tainted_coin_of_the_user_put_into_a_round_is_reported_as_such() {
+    let findings = tainted_round(1);
+    assert_eq!(findings.len(), 1, "{findings:?}");
+    let f = &findings[0];
+    assert_eq!(f.severity, crate::types::Severity::High);
+    assert!(
+        f.description
+            .ends_with("puts 1 tainted coin of yours into a CoinJoin round"),
+        "{}",
+        f.description
+    );
+    let details = f.details.as_ref().expect("details");
+    assert_eq!(details["tainted_inputs"].as_array().map(Vec::len), Some(1));
+    assert!(details.get("clean_inputs").is_none(), "{details}");
+    let correction = f.correction.as_deref().unwrap_or_default();
+    assert!(!correction.contains("merge"), "{correction}");
+}
+
+#[test]
+fn a_strangers_tainted_coin_in_a_round_is_not_the_users_merge() {
+    let findings = tainted_round(2);
+    assert!(findings.is_empty(), "{findings:?}");
+}

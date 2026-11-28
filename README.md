@@ -132,7 +132,8 @@ address, say) is not recognised, since it needs two input addresses that are not
 Some exchange batches can still pass, and then lose `EXCHANGE_ORIGIN`, unless you label the tx as an exchange withdrawal: the label wins over the shape.
 A round's inputs belong to different people, so `CIOH`, `CLUSTER_MERGE`, `CONSOLIDATION`,
 `SCRIPT_TYPE_MIXING`, `UNNECESSARY_INPUT`, `DUST_SPENDING`, `EXCHANGE_ORIGIN` and
-`BEHAVIORAL_FINGERPRINT` leave it out.
+`BEHAVIORAL_FINGERPRINT` leave it out. `TAINTED_UTXO_MERGE` reports only a tainted coin of
+yours put into the round, never other people's coins as your clean inputs.
 
 ### Warning types
 
