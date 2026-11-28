@@ -155,9 +155,9 @@ bitcoin-cli -datadir=.bitcoin-regtest -conf="$PWD/bitcoin.conf" -regtest stop
 - Borrow instead of `.clone()` when you only read, and prefer generics over `dyn` when the
   type is known at compile time.
 - Keep thresholds in `DetectorThresholds`, not hardcoded.
-- Frontend: plain JavaScript and React. Global styles stay in `frontend/src/App.css`;
-  components use CSS Modules (`*.module.css`). No TypeScript and no Tailwind. Use `yarn`, not
-  npm.
+- Frontend: plain JavaScript and React. Global styles stay in `frontend/src/App.css` and
+  `frontend/src/fonts.css`; components use CSS Modules (`*.module.css`). No TypeScript and no
+  Tailwind. Use `yarn`, not npm.
 
 ## Testing
 
