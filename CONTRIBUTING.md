@@ -182,6 +182,11 @@ go through `common::isolated` or `common::command_in`, so a test never reads the
 only. The one exception is a `bitcoind` started with its own `-datadir=`, which is also the only
 process an engine test may start.
 
+Debug and test builds carry line tables only (`[profile.dev]` in the root `Cargo.toml`), which
+keeps backtraces readable and the test binaries small. For a debugger session,
+`CARGO_PROFILE_DEV_DEBUG=2 cargo test --no-run` rebuilds with full debug info into a separate
+set of artifacts.
+
 Each commit must build and pass on its own. `scripts/test-each-commit.sh` checks out every
 commit your branch adds, oldest first, and runs fmt, clippy and `cargo test --workspace` at
 each, plus the frontend's tests and build where the commit touches `frontend/`. It hides

@@ -21,6 +21,9 @@ license = "MIT"
 repository = "https://github.com/stealth-bitcoin/stealth"
 rust-version = "1.93.1"
 
+# Line tables only: backtraces keep file and line; full debuginfo: CARGO_PROFILE_DEV_DEBUG=2.
+[profile.dev]
+debug = "line-tables-only"
 
 [workspace.dependencies]
 bitcoin = { version = "0.32.0", default-features = false, features = ["serde", "base64", "secp-recovery"] }
