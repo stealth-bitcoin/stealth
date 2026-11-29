@@ -15,5 +15,4 @@ ini = { package = "rust-ini", version = "0.21" }
 serde = { workspace = true }
 serde_json = { workspace = true }
 stealth-model = { workspace = true }
-thiserror = { workspace = true }
 urlencoding = "2.1"
