@@ -132,6 +132,18 @@ impl BitcoinCoreRpc {
     }
 }
 
+/// Converts a `getrawtransaction` verbose reply as a scan does; `None` when the
+/// bytes are not such a reply. Only built with the `fuzzing` feature, which is
+/// unstable and outside semver: not part of the crate's API.
+#[cfg(feature = "fuzzing")]
+#[doc(hidden)]
+pub fn convert_raw_transaction_json(
+    json: &[u8],
+) -> Option<Result<DecodedTransaction, AnalysisError>> {
+    let raw: RawTransaction = serde_json::from_slice(json).ok()?;
+    Some(BitcoinCoreRpc::convert_raw_transaction(raw))
+}
+
 pub(crate) fn parse_address(
     method: &str,
     s: &str,
@@ -473,5 +485,21 @@ mod tests {
                 "{message}"
             );
         }
+    }
+
+    #[cfg(feature = "fuzzing")]
+    #[test]
+    fn the_fuzzing_export_converts_a_reply_and_passes_over_other_bytes() {
+        let reply = json!({
+            "txid": TXID,
+            "vin": [],
+            "vout": [{ "value": 0.0001, "n": 0, "scriptPubKey": { "address": ADDR } }],
+        });
+        let tx = crate::convert_raw_transaction_json(reply.to_string().as_bytes())
+            .expect("a getrawtransaction reply")
+            .expect("it converts");
+        assert_eq!(tx.txid.to_string(), TXID);
+        assert_eq!(tx.vout[0].value, Amount::from_sat(10_000));
+        assert!(crate::convert_raw_transaction_json(b"not a reply").is_none());
     }
 }

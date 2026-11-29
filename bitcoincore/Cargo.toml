@@ -14,6 +14,12 @@ categories = ["cryptography::cryptocurrencies", "api-bindings"]
 # Source, readme and licence only: nothing else in the directory ships.
 include = ["/src", "/README.md", "/LICENSE"]
 
+[features]
+# Exposes the reply converter and the hardened-marker rewrite to a fuzz crate;
+# off by default. Unstable: what it exports may change or go in any release,
+# outside semver.
+fuzzing = []
+
 [dependencies]
 bitcoin = { workspace = true }
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
