@@ -35,7 +35,7 @@ Primary public scanning API: `TxGraph::detect_all(...)`.
 ## Prerequisites
 
 - **Rust** >= 1.93.1
-- **Bitcoin Core** (`bitcoind`) >= 0.29.0 — must be on your `PATH`
+- **Bitcoin Core** (`bitcoind`) 29.0 for the tests, on your `PATH` or named by `BITCOIND_EXE`
 
 ### Installing Bitcoin Core
 
