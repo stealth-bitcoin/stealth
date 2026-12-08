@@ -64,6 +64,8 @@ remote-tracking branch has yet:
 git config core.hooksPath scripts/hooks
 ```
 
+CI runs the same check on the commits of every pull request.
+
 ## Review changes and squashing
 
 The branch always shows the final history: no "address review" or `fixup!` commits are left

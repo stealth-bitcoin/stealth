@@ -48,6 +48,22 @@ jobs:
 
       - run: cargo test --workspace
 
+  commits:
+    name: commit messages
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - run: scripts/lint-commits-test.sh
+      # Only the commits the pull request adds, never older history. The areas come from
+      # the checked-out merge commit, which lists the base's areas and any the PR adds.
+      - env:
+          BASE_REF: ${{ github.base_ref }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: scripts/lint-commits.sh --areas-from HEAD "origin/$BASE_REF..$HEAD_SHA"
+
   frontend:
     name: frontend
     runs-on: ubuntu-latest
