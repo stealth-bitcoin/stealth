@@ -135,5 +135,101 @@ if ! "$LINT" "$BASE..HEAD" >"$WORK/out" 2>&1; then
   FAILED=1
 fi
 
+# The pre-push hook checks what a push adds that no remote-tracking branch has.
+git init -q --bare -b main "$WORK/remote.git"
+git checkout -q main
+git push -q "$WORK/remote.git" main
+git clone -q "$WORK/remote.git" "$WORK/clone"
+cd "$WORK/clone"
+git config user.name test
+git config user.email test@example.com
+git config commit.gpgsign false
+git config core.hooksPath "$REPO_DIR/scripts/hooks"
+
+# push_check <ok|fail> <what> <git push arguments>
+push_check() {
+  local want=$1 what=$2 got
+  shift 2
+  if git push -q origin "$@" >"$WORK/out" 2>&1; then got=ok; else got=fail; fi
+  if [[ $got != "$want" ]]; then
+    echo "FAIL: pre-push, want $want, got $got: $what"
+    sed 's/^/  /' "$WORK/out"
+    FAILED=1
+  fi
+}
+
+git checkout -q -b good origin/main
+git commit -q --allow-empty -m 'engine: add a detector'
+push_check ok 'a new branch with good commits' good
+
+git checkout -q -b bad origin/main
+git commit -q --allow-empty -m 'Engine: add a detector'
+push_check fail 'a new branch with a bad commit' bad
+
+git checkout -q good
+git commit -q --allow-empty -m 'fixup! engine: add a detector'
+push_check fail 'a fixup commit on a pushed branch' good
+git reset -q --hard HEAD~1
+git commit -q --allow-empty --amend -m 'engine: add a better detector'
+push_check ok 'a force-push of the squashed branch' --force good
+
+push_check ok 'deleting a branch' --delete good
+
+git checkout -q -b old origin/main
+git commit -q --allow-empty -m 'feat(engine): add a detector in the old style'
+git push -q --no-verify origin old
+git commit -q --allow-empty -m 'engine: build on the old commit'
+push_check ok 'only the commits the remote does not have' old
+
+git checkout -q -b two-good origin/main
+git commit -q --allow-empty -m 'engine: add a detector'
+git checkout -q -b two-bad origin/main
+git commit -q --allow-empty -m 'Engine: add a detector'
+push_check fail 'two refs, the second one bad' two-good two-bad
+
+git checkout -q -b no-areas origin/main
+git rm -q CONTRIBUTING.md
+git commit -q -m 'engine: add a detector'
+push_check fail 'a branch whose CONTRIBUTING.md lists no areas' no-areas
+if grep -q 'fix the messages' "$WORK/out"; then
+  echo "FAIL: pre-push asks to fix the messages when the list of areas is missing"
+  sed 's/^/  /' "$WORK/out"
+  FAILED=1
+fi
+git commit -q --allow-empty -m 'engine: add a commit only this clone and the remote have'
+git push -q --no-verify origin HEAD:refs/heads/moved
+
+# Without remote-tracking branches the hook checks what a push adds over the remote's old
+# tip when this clone has that tip, and otherwise lets the push through with a notice.
+cd "$WORK/repo"
+git config core.hooksPath "$REPO_DIR/scripts/hooks"
+git checkout -q main
+git commit -q --allow-empty -m 'Engine: add a detector'
+if git push -q "$WORK/remote.git" main >"$WORK/out" 2>&1; then
+  echo "FAIL: pre-push, a bad commit pushed to a URL passed"
+  FAILED=1
+fi
+git commit -q --allow-empty --amend -m 'engine: add a detector'
+if ! git push -q --force "$WORK/remote.git" main >"$WORK/out" 2>&1; then
+  echo "FAIL: pre-push, a good commit pushed to a URL failed"
+  sed 's/^/  /' "$WORK/out"
+  FAILED=1
+fi
+git checkout -q -b url-new
+git commit -q --allow-empty -m 'Engine: add a detector'
+if ! git push -q "$WORK/remote.git" url-new >"$WORK/out" 2>&1 \
+  || ! grep -q 'cannot tell' "$WORK/out"; then
+  echo "FAIL: pre-push, a new branch pushed to a URL was not let through with a notice"
+  sed 's/^/  /' "$WORK/out"
+  FAILED=1
+fi
+git checkout -q main
+if ! git push -q --force "$WORK/remote.git" main:moved >"$WORK/out" 2>&1 \
+  || ! grep -q 'cannot tell' "$WORK/out"; then
+  echo "FAIL: pre-push, a force-push over a remote tip this clone lacks was not let through"
+  sed 's/^/  /' "$WORK/out"
+  FAILED=1
+fi
+
 if [[ $FAILED == 0 ]]; then echo "lint-commits: all cases pass"; fi
 exit $FAILED

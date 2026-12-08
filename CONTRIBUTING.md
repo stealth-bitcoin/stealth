@@ -56,6 +56,14 @@ run past 72 columns only for a URL, indented code or a trailer such as `Co-autho
 ./scripts/lint-commits.sh upstream/main..HEAD
 ```
 
+To run it on every push, enable the repository's `pre-push` hook once in your clone (it then
+takes the place of the hooks in `.git/hooks`). It checks the commits being pushed that no
+remote-tracking branch has yet:
+
+```bash
+git config core.hooksPath scripts/hooks
+```
+
 ## Review changes and squashing
 
 The branch always shows the final history: no "address review" or `fixup!` commits are left
