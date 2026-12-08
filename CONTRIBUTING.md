@@ -48,6 +48,14 @@ A coinbase input has no previous output, so the change heuristic read
 its value as zero and flagged the real change as a round payment.
 ```
 
+`scripts/lint-commits.sh` checks these rules on the commits your branch adds, never on older
+history (`upstream` is the main repository, added as in the next section). A body line may
+run past 72 columns only for a URL, indented code or a trailer such as `Co-authored-by:`.
+
+```bash
+./scripts/lint-commits.sh upstream/main..HEAD
+```
+
 ## Review changes and squashing
 
 The branch always shows the final history: no "address review" or `fixup!` commits are left
