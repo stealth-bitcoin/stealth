@@ -170,16 +170,20 @@ Related work: [verso](https://github.com/aljazceru/verso), a wallet privacy tool
 
 ### Prerequisites
 
-| Dependency     | Version | Purpose           |
-| -------------- | ------- | ----------------- |
-| Bitcoin Core   | ≥ 26    | Local node        |
-| Rust toolchain | ≥ 1.56  | CLI + engine      |
-| Node.js + yarn | ≥ 18    | Frontend          |
+| Dependency     | Version                          | Purpose           |
+| -------------- | -------------------------------- | ----------------- |
+| Bitcoin Core   | ≥ 28 recommended; 29.0 for tests | Local node, tests |
+| Rust toolchain | ≥ 1.93.1                         | CLI + engine      |
+| Node.js + Yarn | 24 + 4                           | Frontend          |
 
-Bitcoin Core 28 or later is recommended: from 28.0 on, `listtransactions`
-reports `mempoolconflicts`, which lets Stealth tell a transaction replaced in
-the mempool (an unmined fee bump, a double spend) from one the node merely does
-not have. On older nodes such a transaction is listed as unavailable instead.
+See [CONTRIBUTING.md](CONTRIBUTING.md) for the development setup.
+
+Bitcoin Core 28 or later is recommended for running Stealth: from 28.0 on,
+`listtransactions` reports `mempoolconflicts`, which lets Stealth tell a
+transaction replaced in the mempool (an unmined fee bump, a double spend) from
+one the node merely does not have; on an older node such a transaction is
+listed as unavailable instead. No minimum is enforced below 28, and older
+versions are untested. The integration tests and CI use 29.0.
 
 ### 1. Clone the repository
 
@@ -199,17 +203,26 @@ cp bitcoin.conf.example bitcoin.conf
 
 ### 3. Set up regtest (starts node, creates wallet, mines blocks)
 
+It needs both `bitcoind` and `bitcoin-cli` on your `PATH`.
+
 ```bash
 ./scripts/setup.sh
 ```
 
-Use `./scripts/setup.sh --fresh` to wipe the chain and start from genesis.
+Use `./scripts/setup.sh --fresh` to wipe the chain and start from genesis. When you are done,
+stop the node it started:
+
+```bash
+bitcoin-cli -datadir=.bitcoin-regtest -conf="$PWD/bitcoin.conf" -regtest stop
+```
 
 ### 4. Start the API
 
 ```bash
 cargo run --bin stealth-api
 ```
+
+It listens on `127.0.0.1:20899` by default; `STEALTH_API_BIND` changes the address.
 
 `stealth-api` auto-detects common local RPC ports and can use credentials from `bitcoin.conf`, cookie file, or env vars.
 
@@ -233,11 +246,19 @@ cargo run --bin stealth-cli -- scan \
 
 ### 7. Start frontend
 
+The frontend needs Yarn 4 (see [CONTRIBUTING.md](CONTRIBUTING.md#setup)). With a
+system-wide Node, `corepack enable` may need `sudo`; with nvm, or to choose where its shims
+go, use `corepack enable --install-directory <a directory on your PATH>`.
+
 ```bash
+corepack enable && corepack prepare yarn@4.9.1 --activate
 cd frontend
 yarn install
 yarn dev
 ```
+
+Vite picks its own port and proxies `/api` to `http://localhost:20899`
+(`frontend/vite.config.js`); an API on another port needs that target changed too.
 
 ## Analyzing a real (mainnet) wallet
 
