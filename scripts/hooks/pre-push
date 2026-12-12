@@ -1,0 +1,41 @@
+#!/usr/bin/env bash
+# pre-push hook: checks the messages of the commits being pushed with
+# scripts/lint-commits.sh. Enable it with:
+#   git config core.hooksPath scripts/hooks
+set -euo pipefail
+
+LINT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/lint-commits.sh"
+BAD=0
+BROKEN=0
+
+# git gives one line per ref being pushed: <local ref> <local sha> <remote ref> <remote sha>
+while read -r local_ref local_sha _remote_ref remote_sha; do
+  if [[ $local_sha =~ ^0+$ ]]; then
+    continue # a branch being deleted
+  fi
+  if [[ -n $(git for-each-ref --count=1 refs/remotes) ]]; then
+    # Only the commits that no remote-tracking branch has yet.
+    range=("$local_sha" --not --remotes)
+  elif ! [[ $remote_sha =~ ^0+$ ]] && git cat-file -e "$remote_sha^{commit}" 2>/dev/null; then
+    range=("$remote_sha..$local_sha")
+  else
+    echo "pre-push: cannot tell $local_ref's own commits from older history without a" \
+      "remote-tracking branch; run scripts/lint-commits.sh <base>..$local_ref" >&2
+    continue
+  fi
+  status=0
+  "$LINT" "${range[@]}" </dev/null || status=$?
+  case $status in
+    0) ;;
+    1) BAD=1 ;;
+    *) BROKEN=1 ;;
+  esac
+done
+
+if [[ $BAD != 0 ]]; then
+  echo "pre-push: fix the messages above (git rebase -i), or push with --no-verify" >&2
+fi
+if [[ $BROKEN != 0 ]]; then
+  echo "pre-push: the messages could not be checked (see above), or push with --no-verify" >&2
+fi
+if [[ $BAD != 0 || $BROKEN != 0 ]]; then exit 1; fi
