@@ -176,6 +176,16 @@ once:
 cargo test --workspace -- --test-threads=2
 ```
 
+Each commit must build and pass on its own. `scripts/test-each-commit.sh` checks out every
+commit your branch adds, oldest first, and runs fmt, clippy and `cargo test --workspace` at
+each, plus the frontend's tests and build where the commit touches `frontend/`. It hides
+`bitcoind` from the tests, so the ones that need a node stop at once and are left to the full
+run on the head; every other test runs at each commit. It needs a clean work tree:
+
+```bash
+./scripts/test-each-commit.sh upstream/main
+```
+
 ## Signed commits
 
 Signing your commits with GPG or SSH is recommended. The maintainer signs every commit;

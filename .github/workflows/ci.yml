@@ -64,6 +64,29 @@ jobs:
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: scripts/lint-commits.sh --areas-from HEAD "origin/$BASE_REF..$HEAD_SHA"
 
+  each-commit:
+    name: test each commit
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          ref: ${{ github.event.pull_request.head.sha }}
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: corepack enable && corepack prepare yarn@4.9.1 --activate
+      - run: scripts/test-each-commit-test.sh
+      # No bitcoind here: the tests that need a node run on the head, in the test job.
+      - env:
+          BASE_REF: ${{ github.base_ref }}
+        run: scripts/test-each-commit.sh "origin/$BASE_REF"
+
   frontend:
     name: frontend
     runs-on: ubuntu-latest
