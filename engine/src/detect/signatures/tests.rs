@@ -5,14 +5,18 @@ use std::collections::{HashMap, HashSet};
 use bitcoin::address::NetworkUnchecked;
 use bitcoin::hashes::Hash;
 use bitcoin::{
-    Address, Amount, Network, ScriptBuf, Txid, WPubkeyHash, WitnessProgram, WitnessVersion,
+    Address, Amount, Network, PubkeyHash, ScriptBuf, ScriptHash, Txid, WPubkeyHash, WitnessProgram,
+    WitnessVersion,
 };
+use serde_json::json;
 
+use crate::config::DetectorThresholds;
 use crate::gateway::{
     DecodedTransaction, DescriptorType, TxInputRef, TxOutput, Utxo, WalletHistory,
     WalletTxCategory, WalletTxEntry,
 };
 use crate::graph::TxGraph;
+use crate::types::{Finding, Severity, VulnerabilityType};
 
 pub(in crate::detect) type Addr = Address<NetworkUnchecked>;
 
@@ -86,9 +90,16 @@ pub(in crate::detect) fn spend_txid(i: u32) -> Txid {
 /// A wallet whose `address` received `count` coins, each in its own coinbase, and spent each
 /// alone to a stranger.
 pub(crate) fn spent_from(address: &Addr, count: u32) -> WalletHistory {
+    spent_from_coins(&[(address, 0..count)])
+}
+
+/// [`spent_from`] for several addresses, each with its coins numbered apart from the others.
+fn spent_from_coins(coins: &[(&Addr, std::ops::Range<u32>)]) -> WalletHistory {
     let stranger = wpkh(200);
-    let (wallet_txs, transactions): (Vec<_>, Vec<_>) = (0..count)
-        .map(|i| {
+    let (wallet_txs, transactions): (Vec<_>, Vec<_>) = coins
+        .iter()
+        .flat_map(|(address, numbers)| numbers.clone().map(move |i| (*address, i)))
+        .map(|(address, i)| {
             let (fund, spend) = (txid(1 + i), spend_txid(i));
             (
                 [
@@ -110,7 +121,7 @@ pub(crate) fn spent_from(address: &Addr, count: u32) -> WalletHistory {
             .flatten()
             .collect::<HashMap<_, _>>(),
         internal_addresses: HashSet::new(),
-        derived_addresses: HashSet::from([address.clone()]),
+        derived_addresses: coins.iter().map(|(a, _)| (*a).clone()).collect(),
         ranged_addresses: HashSet::new(),
         left_out: Default::default(),
         used_past_derived_range: false,
@@ -395,6 +406,21 @@ fn a_wallet_used_past_the_derived_range_makes_every_count_a_floor() {
     };
     assert!(graph(spent_from(&a, 3), true).signed_inputs_exact());
     assert!(!graph(past(spent_from(&a, 3)), true).signed_inputs_exact());
+    // The cuts still raise, each as a floor.
+    for (coins, severity) in [(32, Severity::Medium), (43, Severity::High)] {
+        let (findings, warnings) = many_signed(&graph(past(spent_from(&a, coins)), true));
+        let all: Vec<&Finding> = findings.iter().chain(&warnings).collect();
+        assert_eq!(all.len(), 1, "{coins}: {all:?}");
+        assert_eq!(all[0].severity, severity, "{coins}");
+        assert!(
+            all[0]
+                .description
+                .contains(&format!(" has at least {coins} coins ")),
+            "{all:?}"
+        );
+        let details = all[0].details.as_ref().expect("details");
+        assert_eq!(details["signed_inputs_at_least"], true, "{details}");
+    }
 }
 
 #[test]
@@ -443,4 +469,293 @@ fn only_the_wallets_addresses_count_and_each_coin_once() {
         .map(|(address, signed)| (address.clone(), signed.count()))
         .collect();
     assert_eq!(counts, vec![(a, 5)]);
+}
+
+fn pkh(seed: u8) -> Addr {
+    parse(ScriptBuf::new_p2pkh(&PubkeyHash::from_byte_array(
+        [seed; 20],
+    )))
+}
+
+fn sh(seed: u8) -> Addr {
+    parse(ScriptBuf::new_p2sh(&ScriptHash::from_byte_array(
+        [seed; 20],
+    )))
+}
+
+/// Why it matters, as the description ends.
+const WHY: &str = ": each signature is one more sample for anyone trying to recover a key from a \
+     flaw in the device or app that signed";
+
+/// What the count measures, as every correction opens.
+const MEASURE: &str = "Each coin spent from this address was normally signed, and each signature \
+     made under one key is one more sample for anyone trying to recover that key from a flaw in \
+     the device or app that signed. If the signer gives away 8 bits of the secret number each \
+     signature uses, 32 signatures are enough in theory; if 6 bits, 43. Published attacks on a \
+     6-bit flaw recovered keys from about 52, and a worse flaw needs fewer.";
+
+const DEFAULT_CUTS: &str = "Stealth's cuts, a warning from 32 coins spent and a finding from 43, \
+     are its own choice, taken from those counts: 256 divided by the bits given away.";
+
+/// Why the user cannot rule it out, what the count does not show, and what follows.
+const RULE_OUT: &str = "A sound signer gives away nothing at any count, but such flaws have come \
+     to light only after the signatures were on the chain, sometimes years later, and Stealth \
+     cannot tell which device or app signed. This count alone does not show that a key has \
+     leaked. The fewer signatures a key has made, the less any flaw, known or not yet found, can \
+     cost; an address used once is never in this position.";
+
+const MOVE: &str = "move every coin of the account this address belongs to, not only those at \
+     it, to addresses whose keys have not signed before: a wallet with a new seed if you can, or at \
+     least another account of the same seed, as a leaked key can expose the other addresses of its \
+     account. A different script type alone is not enough when it comes from the same key.";
+
+const RECEIVE_STOP: &str = "stop receiving at it, and if your wallet sends change back to it, set \
+     it to send change to a fresh address.";
+
+const CHANGE_STOP: &str = "it is one of your wallet's change addresses, so if your wallet sends \
+     change to it again and again, use a wallet or setting that sends each change output to a \
+     fresh address.";
+
+const UPDATE: &str = "If the device or app that signed has a known signing flaw, update it";
+
+/// At the warning level the cheap step leads, and the move is for a flawed signer.
+fn warning_correction(stop: &str) -> String {
+    format!(
+        "Stop reusing this address: {stop} {UPDATE} before signing again. If it has, or later \
+         turns out to have, such a flaw, {MOVE}"
+    )
+}
+
+/// At the finding level the move comes first.
+fn finding_correction(stop: &str) -> String {
+    format!(
+        "First, {MOVE} {UPDATE} before signing that move. Then stop reusing this address: {stop}"
+    )
+}
+
+#[test]
+fn the_warning_leads_with_stopping_the_reuse_and_the_finding_with_the_move() {
+    let a = wpkh(1);
+    let internal = |history: WalletHistory| WalletHistory {
+        internal_addresses: HashSet::from([a.clone()]),
+        ..history
+    };
+    for (history, expected) in [
+        (spent_from(&a, 32), warning_correction(RECEIVE_STOP)),
+        (
+            internal(spent_from(&a, 32)),
+            warning_correction(CHANGE_STOP),
+        ),
+        (spent_from(&a, 43), finding_correction(RECEIVE_STOP)),
+        (
+            internal(spent_from(&a, 43)),
+            finding_correction(CHANGE_STOP),
+        ),
+    ] {
+        let (findings, warnings) = many_signed(&graph(history, true));
+        let all: Vec<&Finding> = findings.iter().chain(&warnings).collect();
+        assert_eq!(all.len(), 1, "{all:?}");
+        assert_eq!(
+            all[0].correction.as_deref(),
+            Some(format!("{MEASURE} {DEFAULT_CUTS} {RULE_OUT} {expected}").as_str())
+        );
+    }
+}
+
+/// The findings and the warnings about many signed inputs in a run over `graph`.
+fn many_signed(graph: &TxGraph) -> (Vec<Finding>, Vec<Finding>) {
+    let report = graph.detect_all(&DetectorThresholds::default(), None, None);
+    let of_type = |list: Vec<Finding>| -> Vec<Finding> {
+        list.into_iter()
+            .filter(|f| f.vulnerability_type == VulnerabilityType::ManySignedInputs)
+            .collect()
+    };
+    (of_type(report.findings), of_type(report.warnings))
+}
+
+#[test]
+fn the_warning_and_the_finding_start_at_their_cuts_and_say_a_floor() {
+    let a = wpkh(1);
+    let shown = a.assume_checked_ref().to_string();
+    let one_key = "each one signed under the same key";
+    // (coins, complete, severity and whether a finding, the count as the description says it)
+    let cases = [
+        (31, true, None, ""),
+        (32, true, Some((Severity::Medium, false)), "32"),
+        (42, true, Some((Severity::Medium, false)), "42"),
+        (43, true, Some((Severity::High, true)), "43"),
+        (31, false, None, ""),
+        (32, false, Some((Severity::Medium, false)), "at least 32"),
+        (42, false, Some((Severity::Medium, false)), "at least 42"),
+        (43, false, Some((Severity::High, true)), "at least 43"),
+    ];
+    for (coins, complete, raised, count) in cases {
+        let (findings, warnings) = many_signed(&graph(spent_from(&a, coins), complete));
+        let all: Vec<&Finding> = findings.iter().chain(&warnings).collect();
+        let Some((severity, found)) = raised else {
+            assert!(all.is_empty(), "{coins}: {all:?}");
+            continue;
+        };
+        assert_eq!(all.len(), 1, "{coins}: {all:?}");
+        assert_eq!(findings.len(), usize::from(found), "{coins}: {all:?}");
+        assert_eq!(all[0].severity, severity, "{coins}");
+        assert_eq!(
+            all[0].description,
+            format!("Address {shown} (receive) has {count} coins spent from it, {one_key}{WHY}")
+        );
+        let details = all[0].details.as_ref().expect("details");
+        assert_eq!(details["signed_inputs"], coins, "{details}");
+        assert_eq!(details["signed_inputs_at_least"], !complete, "{details}");
+    }
+    // A floor of 43 in a history that lacks the parent of a payment to the address.
+    let lacking = with_unloaded_parent(spent_from(&a, 43), &a);
+    let (findings, _) = many_signed(&graph(lacking, true));
+    assert!(
+        findings[0].description.contains(" has at least 43 coins "),
+        "{findings:?}"
+    );
+    // A floor of 32 in a history that lacks the spend of a coin paid to the address.
+    let gone = coinbase_to(60_000, &a, 200);
+    let short = with_listed(
+        spent_from(&a, 32),
+        &[(gone, WalletTxCategory::Receive)],
+        &[],
+    );
+    let (_, warnings) = many_signed(&graph(short, true));
+    assert!(
+        warnings[0].description.contains(" has at least 32 coins "),
+        "{warnings:?}"
+    );
+}
+
+#[test]
+fn the_finding_names_the_address_its_spends_and_the_cuts() {
+    let spends: Vec<Txid> = (0..43).map(spend_txid).collect();
+    let one_key = "each one signed under the same key";
+    let several = "each spend normally signed with the address's key or keys";
+    // One key is claimed only for a key hash address.
+    for (address, script_type, keys) in [
+        (wpkh(1), "p2wpkh", one_key),
+        (pkh(1), "p2pkh", one_key),
+        (sh(1), "p2sh", several),
+        (tr(1), "p2tr", several),
+    ] {
+        let (findings, _) = many_signed(&graph(spent_from(&address, 43), true));
+        let shown = address.assume_checked_ref().to_string();
+        assert_eq!(
+            findings[0].description,
+            format!("Address {shown} (receive) has 43 coins spent from it, {keys}{WHY}")
+        );
+        assert_eq!(
+            findings[0].details,
+            Some(json!({
+                "address": shown,
+                "role": "receive",
+                "script_type": script_type,
+                "one_key": keys == one_key,
+                "signed_inputs": 43,
+                "signed_inputs_at_least": false,
+                "spend_txids": spends,
+                "warning_from": 32,
+                "finding_from": 43,
+            }))
+        );
+        assert_eq!(
+            findings[0].correction.as_deref(),
+            Some(
+                format!(
+                    "{MEASURE} {DEFAULT_CUTS} {RULE_OUT} {}",
+                    finding_correction(RECEIVE_STOP)
+                )
+                .as_str()
+            )
+        );
+    }
+    // A change address says so.
+    let a = wpkh(1);
+    let internal = WalletHistory {
+        internal_addresses: HashSet::from([a.clone()]),
+        ..spent_from(&a, 43)
+    };
+    let (findings, _) = many_signed(&graph(internal, true));
+    assert!(
+        findings[0].description.contains(" (change) has 43 coins "),
+        "{findings:?}"
+    );
+    let details = findings[0].details.as_ref().expect("details");
+    assert_eq!(details["role"], "change", "{details}");
+    // The user does not choose a change address, and coins from others may have reached it.
+    assert_eq!(
+        findings[0].correction.as_deref(),
+        Some(
+            format!(
+                "{MEASURE} {DEFAULT_CUTS} {RULE_OUT} {}",
+                finding_correction(CHANGE_STOP)
+            )
+            .as_str()
+        )
+    );
+}
+
+#[test]
+fn each_address_gets_its_own_warning_or_finding_in_address_order() {
+    let (a, b, c) = (wpkh(1), wpkh(2), wpkh(3));
+    let history = spent_from_coins(&[(&a, 0..43), (&b, 100..132), (&c, 200..260)]);
+    let (findings, warnings) = many_signed(&graph(history, true));
+    let addresses = |list: &[Finding]| -> Vec<String> {
+        list.iter()
+            .map(|f| f.details.as_ref().expect("details")["address"].to_string())
+            .collect()
+    };
+    let shown = |x: &Addr| format!("{:?}", x.assume_checked_ref().to_string());
+    let mut expected = vec![shown(&a), shown(&c)];
+    expected.sort();
+    assert_eq!(addresses(&findings), expected);
+    assert_eq!(addresses(&warnings), vec![shown(&b)]);
+}
+
+#[test]
+fn the_detector_reads_its_cuts_from_the_thresholds() {
+    let a = wpkh(1);
+    let thresholds = DetectorThresholds {
+        many_signed_warning_min: 2,
+        many_signed_finding_min: 4,
+        ..DetectorThresholds::default()
+    };
+    // (coins, severity and whether a finding)
+    for (coins, raised) in [
+        (1, None),
+        (2, Some((Severity::Medium, false))),
+        (3, Some((Severity::Medium, false))),
+        (4, Some((Severity::High, true))),
+    ] {
+        let report = graph(spent_from(&a, coins), true).detect_all(&thresholds, None, None);
+        let of_type = |list: &[Finding]| -> Vec<Finding> {
+            list.iter()
+                .filter(|f| f.vulnerability_type == VulnerabilityType::ManySignedInputs)
+                .cloned()
+                .collect()
+        };
+        let (findings, warnings) = (of_type(&report.findings), of_type(&report.warnings));
+        let all: Vec<&Finding> = findings.iter().chain(&warnings).collect();
+        let Some((severity, found)) = raised else {
+            assert!(all.is_empty(), "{coins}: {all:?}");
+            continue;
+        };
+        assert_eq!(all.len(), 1, "{coins}: {all:?}");
+        assert_eq!(findings.len(), usize::from(found), "{coins}: {all:?}");
+        assert_eq!(all[0].severity, severity, "{coins}");
+        let details = all[0].details.as_ref().expect("details");
+        assert_eq!(details["warning_from"], 2, "{details}");
+        assert_eq!(details["finding_from"], 4, "{details}");
+        // Other cuts are not Stealth's, and the reason for its own does not hold for them.
+        let correction = all[0].correction.as_deref().unwrap_or_default();
+        assert!(
+            correction.starts_with(&format!(
+                "{MEASURE} The cuts here are a warning from 2 coins spent and a finding from 4. \
+                 {RULE_OUT} "
+            )),
+            "{correction}"
+        );
+    }
 }

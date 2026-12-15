@@ -134,4 +134,11 @@ mod tests {
             assert_eq!(ApiError::from(error).status_code(), StatusCode::BAD_GATEWAY);
         }
     }
+
+    #[test]
+    fn invalid_thresholds_are_the_servers_fault_as_no_request_sets_them() {
+        let error = ApiError::from(AnalysisError::InvalidThresholds("43 >= 43".into()));
+        assert_eq!(error.status_code(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(error.error_code(), "scan_failed");
+    }
 }

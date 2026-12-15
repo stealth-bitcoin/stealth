@@ -37,6 +37,8 @@ pub enum AnalysisError {
         tx_count: u64,
         limit: u64,
     },
+    #[error("invalid detector thresholds: {0}")]
+    InvalidThresholds(String),
     #[error("analysis execution failed: {0}")]
     Execution(String),
 }

@@ -52,6 +52,7 @@ impl<'a, G: BlockchainGateway + ?Sized> AnalysisEngine<'a, G> {
 
     /// Run a full privacy scan for the given target.
     pub fn analyze(&self, target: ScanTarget) -> Result<Report, AnalysisError> {
+        self.settings.config.thresholds.validate()?;
         if let Some(sink) = &self.settings.progress {
             self.gateway.set_progress_sink(sink.clone());
         }

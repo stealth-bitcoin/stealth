@@ -131,7 +131,7 @@ Accepts one mutually-exclusive source:
 
 **Descriptor scan flow:** creates a blank watch-only wallet, imports the
 descriptor(s) with a full blockchain rescan, builds a `TxGraph`, runs all
-17 detectors, then unloads the temporary wallet. With `cache_wallet` the
+18 detectors, then unloads the temporary wallet. With `cache_wallet` the
 wallet is kept instead; a cached wallet whose build failed or was cancelled
 is built again on the next scan rather than trusted.
 

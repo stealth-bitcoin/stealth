@@ -43,6 +43,9 @@ impl TxGraph {
     /// Optionally pass sets of known-risky and known-exchange transaction IDs
     /// to enable taint analysis (detector 11) and exchange-origin detection
     /// (detector 10).
+    ///
+    /// `thresholds` are not validated here: [`crate::engine::AnalysisEngine::analyze`] calls
+    /// [`DetectorThresholds::validate`] before a scan, and a direct caller should too.
     pub fn detect_all(
         &self,
         thresholds: &DetectorThresholds,
@@ -73,6 +76,7 @@ impl TxGraph {
         self.detect_deterministic_links(thresholds, &mut findings, &mut warnings);
         self.detect_unnecessary_input(&mut findings);
         self.detect_toxic_change(thresholds, &mut findings);
+        self.detect_many_signed_inputs(&signed, exact, thresholds, &mut findings, &mut warnings);
 
         for list in [&mut findings, &mut warnings] {
             list.sort_by(|a, b| {

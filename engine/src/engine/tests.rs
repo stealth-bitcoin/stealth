@@ -1174,3 +1174,25 @@ fn a_descriptor_scan_counts_the_coins_spent_and_a_utxo_scan_gives_a_floor() {
         reuse.description
     );
 }
+
+#[test]
+fn a_scan_with_cuts_out_of_order_fails_before_it_starts() {
+    let gateway = FakeGateway::new(Ok(spent_history(3)));
+    let settings = EngineSettings {
+        config: crate::config::AnalysisConfig {
+            thresholds: crate::config::DetectorThresholds {
+                many_signed_warning_min: 60,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let scanned = AnalysisEngine::new(&gateway, settings)
+        .analyze(ScanTarget::Descriptor(format!("addr({ADDR})")));
+    assert!(
+        matches!(scanned, Err(AnalysisError::InvalidThresholds(_))),
+        "{scanned:?}"
+    );
+    assert!(gateway.scanned.borrow().is_empty());
+}

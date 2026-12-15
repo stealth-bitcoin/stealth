@@ -35,6 +35,7 @@
 //! | 14 | Deterministic input→output links | HIGH |
 //! | 15 | Unnecessary input (excess CIOH exposure) | MEDIUM |
 //! | 16 | Toxic change consolidation | LOW – HIGH (LOW only for a possible PayJoin received; MEDIUM only for possible ties in partial scans) |
+//! | 17 | Many coins spent from one address: each signature is one more sample for recovering the key from a flawed signer; the count alone does not show a leak | HIGH; a MEDIUM warning below the finding cut |
 //!
 //! Dust-attack patterns are detected as part of dust analysis (3): when the
 //! parent transaction matches the attack signature, the finding is escalated
