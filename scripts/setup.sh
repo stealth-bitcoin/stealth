@@ -18,6 +18,7 @@ CONF="$REPO_DIR/bitcoin.conf"
 DATADIR="$REPO_DIR/.bitcoin-regtest"
 WALLET="scanwallet_cli"
 INITIAL_BLOCKS=101
+ADDR=""
 
 # ─── Parse args ───────────────────────────────────────────────────────────────
 FRESH=0
@@ -77,24 +78,71 @@ if [[ $BLOCKS -lt $INITIAL_BLOCKS ]]; then
 fi
 
 # ─── Print descriptor for stealth-cli ─────────────────────────────────────────
-DESC=$(bcli -rpcwallet="$WALLET" listdescriptors \
-  | grep -o '"desc":"[^"]*"' \
-  | grep '/0/\*' \
-  | grep -v 'internal' \
-  | head -1 \
-  | sed 's/"desc":"//;s/"$//')
+# Core names the descriptor an address comes from in getaddressinfo's
+# parent_desc. A new bech32 address comes from the active external wpkh
+# descriptor, the one that holds the coins mined above. bitcoin-cli
+# pretty-prints `"key": "value"`, so any spacing around the colon is allowed.
+[[ -n "$ADDR" ]] || ADDR=$(bcli -rpcwallet="$WALLET" getnewaddress "" bech32)
+INFO=$(bcli -rpcwallet="$WALLET" getaddressinfo "$ADDR")
+DESC=$(printf '%s\n' "$INFO" \
+  | grep -oE '"parent_desc"[[:space:]]*:[[:space:]]*"[^"]*"' \
+  | sed -E 's/^"parent_desc"[[:space:]]*:[[:space:]]*"//;s/"$//') || true
+if [[ "$DESC" != wpkh\(*/0/\*\)* ]]; then
+  echo "error: no active external wpkh descriptor in wallet $WALLET" >&2
+  exit 1
+fi
 
-COOKIE="$DATADIR/regtest/.cookie"
+# The CLI reads no bitcoin.conf. With an rpcpassword for regtest, Core writes
+# no cookie, so the CLI needs the same user and password; otherwise it reads
+# the cookie. A value applies to regtest at the top of the file, under
+# [regtest] or as regtest.<key>, the section first; '#' starts a comment.
+conf_value() {
+  awk -v key="$1" '
+    { sub(/#.*/, ""); gsub(/^[ \t]+|[ \t\r]+$/, "") }
+    /^\[.*\]$/ { section = substr($0, 2, length($0) - 2); next }
+    {
+      eq = index($0, "=")
+      if (eq == 0) next
+      k = substr($0, 1, eq - 1); v = substr($0, eq + 1)
+      gsub(/[ \t]+$/, "", k); gsub(/^[ \t]+/, "", v)
+      net = section
+      if (section == "" && k == "regtest." key) { net = "regtest"; k = key }
+      if (k != key) next
+      if (net == "regtest" && !in_net) { net_v = v; in_net = 1 }
+      if (net == "" && !in_top) { top_v = v; in_top = 1 }
+    }
+    END { if (in_net) print net_v; else if (in_top) print top_v }
+  ' "$CONF"
+}
+RPC_USER=$(conf_value rpcuser)
+RPC_PASS=$(conf_value rpcpassword)
 
 echo ""
 echo "Regtest ready."
 echo ""
+# Single-quoted for the shell, so a descriptor with ' hardened markers pastes.
+shell_quote() { printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"; }
+
 echo "Descriptor:"
 echo "  $DESC"
 echo ""
-echo "Run:"
+# Core writes no cookie whenever rpcpassword is set, so the password decides.
+if [[ -n "$RPC_PASS" ]]; then
+  echo "Run (type the rpcpassword from bitcoin.conf at the prompt; it is not shown):"
+  if [[ -n "$RPC_USER" ]]; then
+    CLI_AUTH="--rpc-user $(shell_quote "$RPC_USER")"
+  else
+    echo "  # bitcoin.conf has no rpcuser for regtest. To give the CLI one,"
+    echo "  # add rpcuser=<name> next to rpcpassword, restart the node, put it below."
+    CLI_AUTH="--rpc-user '<rpcuser>'"
+  fi
+  echo "  printf 'rpcpassword: '; IFS= read -rs STEALTH_RPC_PASS; echo; export STEALTH_RPC_PASS"
+else
+  echo "Run:"
+  CLI_AUTH="--rpc-cookie $(shell_quote "$DATADIR/regtest/.cookie")"
+fi
 echo "  cargo run --bin stealth-cli -- scan \\"
-echo "    --descriptor '$DESC' \\"
+echo "    --descriptor $(shell_quote "$DESC") \\"
 echo "    --rpc-url http://127.0.0.1:18443 \\"
-echo "    --rpc-cookie '$COOKIE' \\"
+echo "    $CLI_AUTH \\"
 echo "    --format text"

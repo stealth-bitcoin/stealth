@@ -237,12 +237,15 @@ curl -s 'http://localhost:20899/api/wallet/scan' \
 ### 6. Alternative: CLI scan
 
 ```bash
+printf 'rpcpassword: '; IFS= read -rs STEALTH_RPC_PASS; echo; export STEALTH_RPC_PASS
 cargo run --bin stealth-cli -- scan \
   --descriptor '<descriptor from setup.sh output>' \
   --rpc-url http://127.0.0.1:18443 \
-  --rpc-cookie .bitcoin-regtest/regtest/.cookie \
+  --rpc-user '<rpcuser from bitcoin.conf>' \
   --format text
 ```
+
+The first line reads the `rpcpassword` from `bitcoin.conf` without showing it or keeping it in the shell history; `bitcoin.conf.example` sets the user `localuser` and the password `localpass`. Without an `rpcpassword` for regtest, Core writes a cookie instead, and `./scripts/setup.sh` prints the command with `--rpc-cookie`.
 
 ### 7. Start frontend
 
