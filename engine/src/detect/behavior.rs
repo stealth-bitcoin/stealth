@@ -17,7 +17,8 @@ impl TxGraph {
         let txids = self.ordered_txids();
         for txid in &txids {
             let input_addrs = self.get_input_addresses(txid);
-            if input_addrs.len() < 2 {
+            // The other script types of a CoinJoin round are other people's coins.
+            if input_addrs.len() < 2 || self.coinjoin_shaped(txid) {
                 continue;
             }
             let our_in: Vec<_> = input_addrs
@@ -149,6 +150,10 @@ impl TxGraph {
             .collect();
         let mut send_txids = Vec::new();
         for txid in &txids {
+            // A CoinJoin coordinator, not the wallet, shapes the round.
+            if self.coinjoin_shaped(txid) {
+                continue;
+            }
             let input_addrs = self.get_input_addresses(txid);
             let has_our_input = input_addrs.iter().any(|ia| self.is_ours(&ia.address));
             if has_our_input || send_labeled_txids.contains(txid) {

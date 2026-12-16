@@ -13,6 +13,7 @@ mod common;
 mod address_reuse;
 mod behavior;
 mod change;
+mod coinjoin;
 mod conflicted;
 mod dust;
 mod gateway;

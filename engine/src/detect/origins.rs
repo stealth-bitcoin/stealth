@@ -30,7 +30,7 @@ impl TxGraph {
             };
             let n_in = parent.vin.len();
             let n_out = parent.vout.len();
-            if n_in < min_inputs || n_out > max_outputs {
+            if n_in < min_inputs || n_out > max_outputs || self.coinjoin_shaped(&utxo.txid) {
                 continue;
             }
 
@@ -144,7 +144,9 @@ impl TxGraph {
             let input_addrs = self.get_input_addresses(txid);
             let recipients = self.recipient_outputs(txid);
             let n_out = recipients.len();
-            if n_out < batch_threshold {
+            let labelled = known_exchange_txids.is_some_and(|t| t.contains(txid));
+            // A CoinJoin round fans out to many equal outputs too; the user's label wins.
+            if n_out < batch_threshold || (!labelled && self.coinjoin_shaped(txid)) {
                 continue;
             }
 
@@ -228,6 +230,44 @@ impl TxGraph {
         }
     }
 
+    /// The user's coins from known risky sources among `our_in`, put into the CoinJoin
+    /// round `txid`.
+    fn tainted_into_round(
+        &self,
+        txid: &Txid,
+        our_in: &[&InputInfo],
+        risky_txids: &HashSet<Txid>,
+    ) -> Option<Finding> {
+        let tainted: Vec<_> = our_in
+            .iter()
+            .filter(|ia| risky_txids.contains(&ia.funding_txid))
+            .collect();
+        if tainted.is_empty() {
+            return None;
+        }
+        Some(Finding {
+            vulnerability_type: VulnerabilityType::TaintedUtxoMerge,
+            severity: Severity::High,
+            description: format!(
+                "TX {} puts {} tainted coin{} of yours into a CoinJoin round",
+                txid,
+                tainted.len(),
+                if tainted.len() == 1 { "" } else { "s" }
+            ),
+            details: Some(json!({
+                "txid": txid,
+                "tainted_inputs": tainted.iter().map(|t| {
+                    json!({"address": t.address.assume_checked_ref().to_string(), "sats": t.value.to_sat(), "source_txid": t.funding_txid})
+                }).collect::<Vec<_>>(),
+            })),
+            correction: Some(
+                "A CoinJoin round does not erase where a tainted coin came from, and some \
+                 coordinators refuse such coins. Freeze tainted coins instead of mixing them."
+                    .into(),
+            ),
+        })
+    }
+
     // ── 11. Tainted UTXOs ──────────────────────────────────────────────────
 
     pub(super) fn detect_tainted_utxos(
@@ -250,6 +290,11 @@ impl TxGraph {
                 .filter(|ia| self.is_ours(&ia.address))
                 .collect();
             if our_in.is_empty() || input_addrs.len() < 2 {
+                continue;
+            }
+            // The other coins of a CoinJoin round are not the user's to merge.
+            if self.coinjoin_shaped(txid) {
+                findings.extend(self.tainted_into_round(txid, &our_in, risky_txids));
                 continue;
             }
 

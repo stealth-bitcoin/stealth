@@ -26,7 +26,8 @@ const GROUP_SUMMARIES = {
   SCRIPT_TYPE_MIXING: (n) => `${n} transactions mix input script types`,
   CLUSTER_MERGE: (n) => `${n} transactions merge separate funding chains`,
   EXCHANGE_ORIGIN: (n) => `${n} transactions look like exchange batch withdrawals`,
-  TAINTED_UTXO_MERGE: (n) => `${n} transactions merge tainted and clean inputs`,
+  // Also a tainted coin of yours put into a CoinJoin round, among other people's coins.
+  TAINTED_UTXO_MERGE: (n) => `${n} transactions spend tainted coins alongside other inputs`,
   DIRECT_TAINT: (n) => `${n} transactions come directly from a risky source`,
   // One chain emits a finding per qualifying hop, so this counts findings.
   PEEL_CHAIN: (n) => `${n} peel-chain findings`,

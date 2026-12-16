@@ -20,7 +20,8 @@ impl TxGraph {
                 Some(t) => t,
                 None => continue,
             };
-            if tx.vin.len() < 2 {
+            // A CoinJoin round's inputs belong to different people.
+            if tx.vin.len() < 2 || self.coinjoin_shaped(txid) {
                 continue;
             }
 
@@ -83,7 +84,7 @@ impl TxGraph {
         let txids = self.ordered_txids();
         for txid in &txids {
             let input_addrs = self.get_input_addresses(txid);
-            if input_addrs.len() < 2 {
+            if input_addrs.len() < 2 || self.coinjoin_shaped(txid) {
                 continue;
             }
             let our_in: Vec<_> = input_addrs
@@ -338,7 +339,7 @@ impl TxGraph {
         let txids = self.ordered_txids();
         for txid in txids {
             let input_addrs = self.get_input_addresses(&txid);
-            if input_addrs.len() < 2 {
+            if input_addrs.len() < 2 || self.coinjoin_shaped(&txid) {
                 continue;
             }
             let our_in: Vec<_> = input_addrs

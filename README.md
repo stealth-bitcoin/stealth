@@ -103,7 +103,7 @@ Stealth currently runs **16 detectors** in `stealth-engine`.
 | --- | ------------------------ | ---------------- | ------------------------------------------------------ |
 | 1   | `ADDRESS_REUSE`          | HIGH             | Same receive address used across multiple transactions |
 | 2   | `CIOH`                   | HIGH - CRITICAL  | Multi-input ownership linkage                          |
-| 3   | `DUST`                   | LOW - CRITICAL   | Dust outputs received/spent (escalated to CRITICAL when the parent matches a dust-attack pattern; LOW when the parent spends a non-dust coin the scan knows is yours, so the coin is your small change; dust moved on its own keeps the origin of the dust it came from; a CoinJoin-shaped parent's small output stays received dust) |
+| 3   | `DUST`                   | LOW - CRITICAL   | Dust outputs received/spent (escalated to CRITICAL when the parent matches a dust-attack pattern; LOW when the parent spends a non-dust coin the scan knows is yours, so the coin is your small change; dust moved on its own keeps the origin of the dust it came from; a CoinJoin-shaped parent's small output stays received dust, unless it is your odd output of a round you put a normal coin into, which is your change) |
 | 4   | `DUST_SPENDING`          | MEDIUM - HIGH (MEDIUM only for possible ties in partial scans) | Dust merged with normal inputs |
 | 5   | `CHANGE_DETECTION`       | MEDIUM           | Identifiable change output patterns                    |
 | 6   | `CONSOLIDATION`          | MEDIUM           | Consolidation transactions linking clusters            |
@@ -117,6 +117,29 @@ Stealth currently runs **16 detectors** in `stealth-engine`.
 | 14  | `DETERMINISTIC_LINK`     | HIGH             | Deterministic input-output mapping                     |
 | 15  | `UNNECESSARY_INPUT`      | MEDIUM           | Extra inputs increasing CIOH exposure                  |
 | 16  | `TOXIC_CHANGE`           | MEDIUM - HIGH (MEDIUM only for possible ties in partial scans) | Toxic change consolidation patterns |
+
+A CoinJoin round is recognised by its shape: at least three outputs of one value, at least
+as many distinct input addresses as those equal outputs (every party brings a coin; a batch
+withdrawal pays many people from a few), and at least two input addresses not yours (three
+in a partial scan, where an unrecognised input may still be yours, so a partial scan misses
+the smallest JoinMarket round of a taker and two makers). When none of the inputs
+is yours, or in any partial scan, the outputs must look like a round's too: at least half of them at values two or
+more outputs share, and not the batch-withdrawal shape of a single shared value plus a
+single other output. A partial scan can still take your own payout from addresses it does
+not know for a round when its outputs have that shape, for example equal payouts with two or
+more change outputs. A round where most inputs are yours (several of your mixing clients with a single outside
+address, say) is not recognised, since it needs two input addresses that are not yours.
+Some exchange batches can still pass, and then lose `EXCHANGE_ORIGIN`, unless you label the tx as an exchange withdrawal: the label wins over the shape.
+A round's inputs belong to different people, so `CIOH`, `CLUSTER_MERGE`, `CONSOLIDATION`,
+`SCRIPT_TYPE_MIXING`, `UNNECESSARY_INPUT`, `DUST_SPENDING`, `EXCHANGE_ORIGIN` and
+`BEHAVIORAL_FINGERPRINT` leave it out. `TAINTED_UTXO_MERGE` reports only a tainted coin of
+yours put into the round, never other people's coins as your clean inputs. An output of yours is a mixed coin when someone else's output pays the same
+value; any other output of yours is change. `CHANGE_DETECTION` reports it when you have an
+input above the dust threshold in the round, and says which of your input addresses it ties
+together when you brought coins from two or more: together they paid for that change, so it
+links them even though `CIOH` is silent. `TOXIC_CHANGE` reports it, under the same input
+condition, once it is merged with a larger coin, if it is within the toxic change band (546
+to 10,000 sats by default).
 
 ### Warning types
 

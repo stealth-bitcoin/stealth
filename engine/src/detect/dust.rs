@@ -248,7 +248,8 @@ impl TxGraph {
                         thresholds,
                         &mut lineages,
                     );
-                    let (origin, attack) = self.dust_lineage(&utxo.txid, thresholds, &mut lineages);
+                    let (origin, attack) =
+                        self.dust_lineage(&utxo.txid, utxo.amount, thresholds, &mut lineages);
                     let note = match &attack {
                         Some(evidence) => attack_note(&utxo.txid, evidence),
                         None => origin.note(true),
@@ -350,14 +351,47 @@ impl TxGraph {
         })
     }
 
-    /// Where a dust coin of `parent` came from, with the dust-attack evidence that marks it.
+    /// Where a dust coin of `value` sats from `parent` came from, with the dust-attack
+    /// evidence that marks it.
     fn dust_lineage(
         &self,
         parent: &Txid,
+        value: Amount,
         thresholds: &DetectorThresholds,
         lineages: &mut Lineages,
     ) -> (Origin, Option<serde_json::Value>) {
+        if let Some(change) = self.round_change(parent, value, thresholds) {
+            return (change, None);
+        }
         self.dust_lineage_within(parent, thresholds, MAX_DUST_HOPS, lineages)
+    }
+
+    /// The user's own change of a CoinJoin round they spent a normal coin into: an output of
+    /// theirs at a value no one else's output pays. Their equal outputs are mixed coins.
+    fn round_change(
+        &self,
+        parent: &Txid,
+        value: Amount,
+        thresholds: &DetectorThresholds,
+    ) -> Option<Origin> {
+        if !self.coinjoin_shaped(parent) || self.coinjoin_denomination(parent, value) {
+            return None;
+        }
+        let inputs = self.get_input_addresses(parent);
+        let own: Vec<_> = inputs.iter().filter(|i| self.is_ours(&i.address)).collect();
+        if !own.iter().any(|i| i.value > thresholds.dust) {
+            return None;
+        }
+        let mut from = Vec::new();
+        for input in own {
+            add_once(&mut from, &input.address.assume_checked_ref().to_string());
+        }
+        Some(Origin::OwnChange(Spend {
+            txid: *parent,
+            linking: from.clone(),
+            from,
+            moved_by: None,
+        }))
     }
 
     /// As [`Self::dust_lineage`], walking back at most `hops` own spends of dust alone.
@@ -403,8 +437,8 @@ impl TxGraph {
             if self.is_ours(&input.address) {
                 if normal {
                     own_normal = true;
-                } else if !sources.contains(&input.funding_txid) {
-                    sources.push(input.funding_txid);
+                } else if !sources.contains(&(input.funding_txid, input.value)) {
+                    sources.push((input.funding_txid, input.value));
                 }
                 add_once(&mut own, &text);
             } else if *others_unattributed
@@ -446,9 +480,12 @@ impl TxGraph {
                 Origin::PossiblyMovedDust(found)
             });
             let mut lineage: Option<Origin> = None;
-            for source in &sources {
-                let (origin, evidence) =
-                    self.dust_lineage_within(source, thresholds, hops - 1, lineages);
+            for (source, value) in &sources {
+                // The round's change keeps its own origin, which the round's txid alone hides.
+                let (origin, evidence) = match self.round_change(source, *value, thresholds) {
+                    Some(change) => (change, None),
+                    None => self.dust_lineage_within(source, thresholds, hops - 1, lineages),
+                };
                 if evidence.is_some() {
                     return (Origin::Received, evidence);
                 }
@@ -544,7 +581,7 @@ impl TxGraph {
         } else {
             Severity::Medium
         };
-        let (origin, attack) = self.dust_lineage(txid, thresholds, lineages);
+        let (origin, attack) = self.dust_lineage(txid, amt, thresholds, lineages);
         let severity = match origin {
             _ if attack.is_some() => Severity::Critical,
             // Change of inputs the scan cannot attribute may still be someone else's dust.
@@ -618,7 +655,7 @@ impl TxGraph {
         thresholds: &DetectorThresholds,
         lineages: &mut Lineages,
     ) -> Finding {
-        let (origin, attack) = self.dust_lineage(txid, thresholds, lineages);
+        let (origin, attack) = self.dust_lineage(txid, amt, thresholds, lineages);
         let alone = self.spent_from_its_address_only(&(*txid, vout), address);
         let severity = if attack.is_some() && !alone {
             Severity::Critical
@@ -692,7 +729,7 @@ impl TxGraph {
         thresholds: &DetectorThresholds,
         lineages: &mut Lineages,
     ) -> Finding {
-        let (origin, attack) = self.dust_lineage(txid, thresholds, lineages);
+        let (origin, attack) = self.dust_lineage(txid, amt, thresholds, lineages);
         let severity = if attack.is_some() {
             Severity::Critical
         } else {
@@ -805,7 +842,8 @@ impl TxGraph {
         let txids = self.ordered_txids();
         for txid in &txids {
             let input_addrs = self.get_input_addresses(txid);
-            if input_addrs.len() < 2 {
+            // A CoinJoin round's inputs are not tied to each other.
+            if input_addrs.len() < 2 || self.coinjoin_shaped(txid) {
                 continue;
             }
 

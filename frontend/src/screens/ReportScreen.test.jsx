@@ -233,6 +233,25 @@ describe('ReportScreen — group summaries describe what the findings are', () =
     expect(screen.queryByText(/merge your inputs/i)).toBeNull()
   })
 
+  it('fits a tainted coin put into a CoinJoin round, not only a merge with clean inputs', () => {
+    render(
+      <ReportScreen
+        report={makeReport({
+          txs: 5,
+          findings: [
+            finding('TAINTED_UTXO_MERGE', 'TX aaa merges 1 tainted + 2 clean inputs (33% taint)', { severity: 'HIGH' }),
+            finding('TAINTED_UTXO_MERGE', 'TX bbb puts 1 tainted coin of yours into a CoinJoin round', { severity: 'HIGH' }),
+          ],
+        })}
+        descriptor="wpkh(x/0/*)"
+        kind="xpub"
+        onReset={() => {}}
+      />,
+    )
+    expect(screen.getByText('2 transactions spend tainted coins alongside other inputs')).toBeTruthy()
+    expect(screen.queryByText(/merge tainted and clean inputs/i)).toBeNull()
+  })
+
   it('counts peel-chain findings rather than claiming distinct chains', () => {
     render(
       <ReportScreen

@@ -129,7 +129,8 @@ fn spend_finding(payees: Vec<(Address<NetworkUnchecked>, u64)>, internal_change:
     };
 
     let mut findings = Vec::new();
-    TxGraph::from_wallet_history(history).detect_change_detection(&mut findings);
+    TxGraph::from_wallet_history(history)
+        .detect_change_detection(&DetectorThresholds::default(), &mut findings);
     let mut change_findings = findings
         .into_iter()
         .filter(|f| f.vulnerability_type == VulnerabilityType::ChangeDetection);
@@ -286,7 +287,7 @@ fn findings_for(
 ) -> Vec<Finding> {
     let mut findings = Vec::new();
     TxGraph::from_wallet_history(history_for(coins, vout, ours))
-        .detect_change_detection(&mut findings);
+        .detect_change_detection(&DetectorThresholds::default(), &mut findings);
     findings
 }
 
@@ -863,7 +864,7 @@ fn equal_outputs(n: u32) -> Vec<TxOutput> {
 #[test]
 fn change_in_a_coinjoin_shaped_round_ties_no_unattributed_address() {
     let a = wpkh(1);
-    let findings = toxic_run_partial(toxic_with_strangers(&a, 8, Some(equal_outputs(10))));
+    let findings = toxic_run_partial(toxic_with_strangers(&a, 8, Some(equal_outputs(9))));
     assert!(findings.is_empty(), "{findings:?}");
 }
 
@@ -881,7 +882,7 @@ fn a_coinjoin_shaped_round_lets_no_unattributed_coin_be_the_larger_one() {
     let strangers = (0..8).map(|i| coin(&wpkh(150 + i), 30_000)).collect();
     let mut history = toxic_history(600, 3_000, &a, &a, strangers, &[]);
     if let Some(spend) = history.transactions.get_mut(&txid(100)) {
-        spend.vout = equal_outputs(10);
+        spend.vout = equal_outputs(9);
     }
     let findings = toxic_run_partial(history);
     assert!(findings.is_empty(), "{findings:?}");
