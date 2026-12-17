@@ -62,6 +62,9 @@ function ScalarGroup({ data }) {
   )
 }
 
+// Read in the coins-spent row, never as rows of their own.
+const SPENT_FIELDS = ['signed_inputs', 'signed_inputs_at_least']
+
 function DetailsPanel({ details }) {
   if (!details || !Object.keys(details).length) return null
 
@@ -112,6 +115,15 @@ function DetailsPanel({ details }) {
       parts.push(<StringList key={f} label={f} items={details[f]} />)
       skip.add(f)
     }
+  }
+
+  if (typeof details.signed_inputs === 'number') {
+    const floor = details.signed_inputs_at_least ? 'at least ' : ''
+    // "at least 0" says nothing.
+    if (details.signed_inputs > 0 || !floor) {
+      parts.push(<ScalarGroup key="spent" data={{ coins_spent: `${floor}${details.signed_inputs}` }} />)
+    }
+    SPENT_FIELDS.forEach((f) => skip.add(f))
   }
 
   const rest = Object.fromEntries(Object.entries(details).filter(([k]) => !skip.has(k)))
