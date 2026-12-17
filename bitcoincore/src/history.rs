@@ -3,7 +3,8 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::atomic::Ordering;
 
-use bitcoin::Txid;
+use bitcoin::address::NetworkUnchecked;
+use bitcoin::{Address, Txid};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use stealth_model::descriptor::is_ranged;
@@ -18,9 +19,14 @@ use crate::decode::{depth, node_amount, parse_address, parse_txid};
 use crate::rpc::{BitcoinCoreRpc, JsonRpcError, RpcError, RPC_METHOD_NOT_FOUND};
 
 impl BitcoinCoreRpc {
+    /// The wallet's history. `own` are its addresses: past `max_ancestor_depth` the walk goes
+    /// on through the transactions that pay one, as a chain of transfers that pays only change
+    /// addresses is not listed, fetching at most `max_own_transfers` more (`None`: no cap).
     pub(crate) fn load_history_for_wallet(
         &self,
         wallet_name: &str,
+        own: &HashSet<Address<NetworkUnchecked>>,
+        max_own_transfers: Option<u64>,
     ) -> Result<WalletHistory, AnalysisError> {
         let (mut wallet_txs, mut left_out) = self.list_transactions(wallet_name)?;
         let (mut utxos, conflicted_utxos) = self.list_unspent(wallet_name)?;
@@ -37,14 +43,27 @@ impl BitcoinCoreRpc {
             .collect::<HashSet<_>>();
         txids.extend(utxos.iter().map(|utxo| utxo.txid));
 
-        // Level-order, batched, bounded by max_ancestor_depth (depth 0 is
-        // the wallet's own transactions; those must resolve, ancestors the
-        // node cannot find are skipped).
+        // Level-order, batched, every ancestor up to max_ancestor_depth, then only the
+        // parents of transactions paying `own`, at most max_own_transfers of them (depth 0
+        // is the wallet's own transactions; those must resolve, ancestors the node cannot
+        // find are skipped).
         let mut transactions = HashMap::new();
         let mut frontier: Vec<Txid> = txids.into_iter().collect();
         let mut depth = 0u32;
+        let mut own_fetched = 0usize;
+        let mut cut = false;
         loop {
             frontier.retain(|txid| !transactions.contains_key(txid));
+            if depth > self.max_ancestor_depth {
+                // The cap counts every transaction fetched past the depth, failed fetches too.
+                let room = max_own_transfers
+                    .map_or(usize::MAX, |cap| usize::try_from(cap).unwrap_or(usize::MAX))
+                    .saturating_sub(own_fetched);
+                cut |= frontier.len() > room;
+                frontier.sort_unstable();
+                frontier.truncate(room);
+                own_fetched += frontier.len();
+            }
             if frontier.is_empty() {
                 break;
             }
@@ -66,18 +85,32 @@ impl BitcoinCoreRpc {
                     Err(error) if depth == 0 => return Err(error),
                     Err(_) => continue,
                 };
-                if depth < self.max_ancestor_depth {
+                let pays_wallet = || {
+                    tx.vout
+                        .iter()
+                        .any(|o| o.address.as_ref().is_some_and(|a| own.contains(a)))
+                };
+                if depth < self.max_ancestor_depth || (depth > 0 && pays_wallet()) {
                     for input in tx.vin.iter().filter(|input| !input.coinbase) {
                         next.insert(input.previous_txid);
                     }
                 }
                 transactions.insert(txid, tx);
             }
-            if depth >= self.max_ancestor_depth {
-                break;
-            }
             frontier = next.into_iter().collect();
             depth += 1;
+        }
+        // A lifted cap never cuts.
+        match (cut, max_own_transfers) {
+            (true, Some(0)) => (self.warn)(
+                "the walk through the wallet's own transfers is off, so the history may lack \
+                 spends made before the transfers the node does not list",
+            ),
+            (true, Some(cap)) => (self.warn)(&format!(
+                "the walk through the wallet's own transfers stopped at its cap of {cap} \
+                 transactions, so the history may lack spends made before them"
+            )),
+            _ => {}
         }
         wallet_txs.retain(|entry| !left_out.unavailable.contains(&entry.txid));
         utxos.retain(|utxo| !left_out.unavailable.contains(&utxo.txid));
@@ -312,9 +345,8 @@ impl BitcoinCoreRpc {
         &self,
         wallet_name: &str,
         descriptors: &[ResolvedDescriptor],
+        max_own_transfers: Option<u64>,
     ) -> Result<WalletHistory, AnalysisError> {
-        let mut history = self.load_history_for_wallet(wallet_name)?;
-
         let mut internal_addresses = HashSet::new();
         let mut derived_addresses = HashSet::new();
         let mut ranged_addresses = HashSet::new();
@@ -328,11 +360,14 @@ impl BitcoinCoreRpc {
             }
             derived_addresses.extend(addrs);
         }
-        history.internal_addresses = internal_addresses;
-        history.derived_addresses = derived_addresses;
-        history.ranged_addresses = ranged_addresses;
-
-        Ok(history)
+        let history =
+            self.load_history_for_wallet(wallet_name, &derived_addresses, max_own_transfers)?;
+        Ok(WalletHistory {
+            internal_addresses,
+            derived_addresses,
+            ranged_addresses,
+            ..history
+        })
     }
 
     // A large history fetched grows Core's memory past what unloadwallet returns.
@@ -405,8 +440,8 @@ pub(crate) struct ListUnspentEntry {
 mod tests {
     use super::{BitcoinCoreRpc, ListTransactionEntry, ListUnspentEntry};
     use crate::test_support::{
-        answering_node, assert_names_call_and_txid, serve_node, tx_entry, unspent_entry, ADDR,
-        IN_MEMPOOL, ORIGINAL, REPLACEMENT, TXID,
+        answering_node, assert_names_call_and_txid, serve_node, serve_requests, tx_entry,
+        unspent_entry, ADDR, IN_MEMPOOL, ORIGINAL, REPLACEMENT, TXID,
     };
     use bitcoin::{Amount, Txid};
     use serde_json::{json, Value};
@@ -738,7 +773,9 @@ mod tests {
                 }]),
             ),
         ]);
-        let history = rpc.load_history_for_wallet("alice").unwrap();
+        let history = rpc
+            .load_history_for_wallet("alice", &Default::default(), Some(0))
+            .unwrap();
         assert!(history.utxos.is_empty());
         assert_eq!(
             history.left_out.conflicted.into_iter().collect::<Vec<_>>(),
@@ -788,7 +825,7 @@ mod tests {
     #[test]
     fn an_unconfirmed_wallet_tx_the_node_no_longer_has_is_left_out_and_named() {
         let history = node_failing_to_serve(0, not_found())
-            .load_history_for_wallet("bob")
+            .load_history_for_wallet("bob", &Default::default(), Some(0))
             .expect("an unconfirmed tx the node lacks must not fail the scan");
         assert!(history.wallet_txs.is_empty());
         assert_eq!(
@@ -805,7 +842,7 @@ mod tests {
             "confirmations": 0, "spendable": true, "solvable": true, "safe": false,
         }]);
         let history = node_failing_to_serve_with(0, not_found(), unspent)
-            .load_history_for_wallet("bob")
+            .load_history_for_wallet("bob", &Default::default(), Some(0))
             .expect("scan");
         assert!(history.utxos.is_empty());
         assert_eq!(history.left_out.unavailable.len(), 1);
@@ -834,7 +871,7 @@ mod tests {
             )
         });
         let error = rpc
-            .load_history_for_wallet("bob")
+            .load_history_for_wallet("bob", &Default::default(), Some(0))
             .expect_err("a mempool still loading cannot tell what is gone");
         assert!(
             error
@@ -887,7 +924,7 @@ mod tests {
     #[test]
     fn a_tx_the_mempool_served_once_it_finished_loading_is_kept() {
         let history = node_refetching(loaded(), true)
-            .load_history_for_wallet("bob")
+            .load_history_for_wallet("bob", &Default::default(), Some(0))
             .expect("scan");
         assert!(
             history.left_out.unavailable.is_empty(),
@@ -906,7 +943,7 @@ mod tests {
             "result": null, "error": { "code": -28, "message": "Loading block index..." },
         });
         let error = node_refetching(("500 Internal Server Error", warming_up.to_string()), true)
-            .load_history_for_wallet("bob")
+            .load_history_for_wallet("bob", &Default::default(), Some(0))
             .expect_err("a node that cannot answer is not a node that will not tell");
         assert!(error.to_string().contains("Loading block index"), "{error}");
     }
@@ -921,11 +958,11 @@ mod tests {
             (("200 OK", method_not_found.to_string()), "method not found"),
         ] {
             let served = node_refetching(mempool_info.clone(), true)
-                .load_history_for_wallet("bob")
+                .load_history_for_wallet("bob", &Default::default(), Some(0))
                 .unwrap_or_else(|error| panic!("{what}: {error}"));
             assert!(served.left_out.unavailable.is_empty(), "{what}");
             let missing = node_refetching(mempool_info, false)
-                .load_history_for_wallet("bob")
+                .load_history_for_wallet("bob", &Default::default(), Some(0))
                 .unwrap_or_else(|error| panic!("{what}: {error}"));
             assert_eq!(missing.left_out.unavailable.len(), 1, "{what}");
             assert!(missing.wallet_txs.is_empty(), "{what}");
@@ -965,7 +1002,9 @@ mod tests {
                 json!({ "result": result, "error": null }).to_string(),
             )
         });
-        let history = rpc.load_history_for_wallet("bob").expect("scan");
+        let history = rpc
+            .load_history_for_wallet("bob", &Default::default(), Some(0))
+            .expect("scan");
         assert_eq!(history.wallet_txs.len(), 1);
         assert_eq!(history.left_out, Default::default());
         assert_eq!(
@@ -973,6 +1012,166 @@ mod tests {
             2,
             "no second fetch of the parent"
         );
+    }
+
+    fn txid_of(n: u32) -> Txid {
+        format!("{n:064x}").parse().unwrap()
+    }
+
+    /// A wallet listing only `listed`, on a node that holds `txs`: each a txid, the txids
+    /// its inputs spend and whether it pays [`ADDR`]. The node lacks any other txid.
+    fn chain_node(listed: Txid, txs: Vec<(Txid, Vec<Txid>, bool)>) -> BitcoinCoreRpc {
+        let txs: std::collections::HashMap<String, Value> = txs
+            .into_iter()
+            .map(|(txid, inputs, pays)| {
+                let vin: Vec<Value> = inputs
+                    .iter()
+                    .map(|input| json!({ "txid": input.to_string(), "vout": 0 }))
+                    .collect();
+                let to = if pays {
+                    json!({ "address": ADDR })
+                } else {
+                    json!({})
+                };
+                let raw = json!({
+                    "txid": txid.to_string(), "confirmations": 3, "vin": vin,
+                    "vout": [{ "value": 0.001, "n": 0, "scriptPubKey": to }],
+                });
+                (txid.to_string(), raw)
+            })
+            .collect();
+        serve_requests(move |request| {
+            let Some(calls) = request.as_array() else {
+                let result = match request["method"].as_str().unwrap_or_default() {
+                    "getblockcount" => json!(112),
+                    "listunspent" => json!([]),
+                    "listtransactions" => json!([{
+                        "address": ADDR, "amount": 0.001, "category": "receive",
+                        "confirmations": 3, "blockheight": 110,
+                        "txid": listed.to_string(), "vout": 0,
+                    }]),
+                    other => panic!("unexpected call {other}"),
+                };
+                return (
+                    "200 OK",
+                    json!({ "result": result, "error": null }).to_string(),
+                );
+            };
+            let answers: Vec<Value> = calls
+                .iter()
+                .map(|call| match txs.get(call["params"][0].as_str().unwrap()) {
+                    Some(raw) => json!({ "id": call["id"], "error": null, "result": raw }),
+                    None => json!({ "id": call["id"], "result": null, "error": not_found() }),
+                })
+                .collect();
+            ("200 OK", Value::Array(answers).to_string())
+        })
+    }
+
+    fn own() -> std::collections::HashSet<bitcoin::Address<bitcoin::address::NetworkUnchecked>> {
+        std::collections::HashSet::from([ADDR.parse().unwrap()])
+    }
+
+    /// The txids of the history `rpc` loads with the walk capped at `cap` (`None` lifts it),
+    /// sorted, and the warnings it gave.
+    fn walk(rpc: BitcoinCoreRpc, cap: Option<u64>) -> (Vec<Txid>, Vec<String>) {
+        let warnings = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&warnings);
+        let rpc =
+            rpc.with_warning_sink(move |warning| seen.lock().unwrap().push(warning.to_owned()));
+        let history = rpc
+            .load_history_for_wallet("alice", &own(), cap)
+            .expect("scan");
+        let mut txids: Vec<Txid> = history.transactions.into_keys().collect();
+        txids.sort_unstable();
+        let warnings = warnings.lock().unwrap().clone();
+        (txids, warnings)
+    }
+
+    /// The listed transaction 1, then 2, 3 and 4, each the parent of the one before and
+    /// each paying the wallet; 4 spends a coin the node lacks.
+    fn own_chain() -> BitcoinCoreRpc {
+        let t = txid_of;
+        chain_node(
+            t(1),
+            vec![
+                (t(1), vec![t(2)], true),
+                (t(2), vec![t(3)], true),
+                (t(3), vec![t(4)], true),
+                (t(4), vec![t(5)], true),
+            ],
+        )
+    }
+
+    #[test]
+    fn the_walk_past_the_ancestor_depth_follows_the_wallets_own_transfers() {
+        let (txids, warnings) = walk(own_chain().with_max_ancestor_depth(1), Some(1000));
+        assert_eq!(txids, (1..=4).map(txid_of).collect::<Vec<_>>());
+        assert!(warnings.is_empty(), "{warnings:?}");
+    }
+
+    fn cut_at(cap: u64) -> String {
+        format!(
+            "the walk through the wallet's own transfers stopped at its cap of {cap} \
+             transactions, so the history may lack spends made before them"
+        )
+    }
+
+    const WALK_OFF: &str = "the walk through the wallet's own transfers is off, so the \
+        history may lack spends made before the transfers the node does not list";
+
+    #[test]
+    fn the_cap_counts_every_transaction_fetched_past_the_ancestor_depth() {
+        // Past depth 1 the walk fetches 3, 4 and the missing 5.
+        let cases: [(Option<u64>, u32, Option<String>); 5] = [
+            (Some(0), 2, Some(WALK_OFF.to_owned())),
+            (Some(2), 4, Some(cut_at(2))),
+            (Some(3), 4, None),
+            (Some(1000), 4, None),
+            (None, 4, None),
+        ];
+        for (cap, last, warning) in cases {
+            let (txids, warnings) = walk(own_chain().with_max_ancestor_depth(1), cap);
+            assert_eq!(
+                txids,
+                (1..=last).map(txid_of).collect::<Vec<_>>(),
+                "cap {cap:?}"
+            );
+            assert_eq!(warnings, Vec::from_iter(warning), "cap {cap:?}");
+        }
+    }
+
+    #[test]
+    fn the_cap_keeps_the_lowest_txids_of_a_level_and_warns() {
+        // 2 pays the wallet and spends 3 and 4, which pay it too.
+        let t = txid_of;
+        let node = || {
+            chain_node(
+                t(1),
+                vec![
+                    (t(1), vec![t(2)], true),
+                    (t(2), vec![t(4), t(3)], true),
+                    (t(3), vec![], true),
+                    (t(4), vec![], true),
+                ],
+            )
+            .with_max_ancestor_depth(1)
+        };
+        // A level comes out of a hash set, in a new order on every load: an unsorted level
+        // keeps the lower txid 12 times running once in 4096.
+        for _ in 0..12 {
+            let (txids, warnings) = walk(node(), Some(1));
+            assert_eq!(txids, vec![t(1), t(2), t(3)]);
+            // The cut is at depth 2; the empty level after it must not clear it.
+            assert_eq!(warnings, vec![cut_at(1)]);
+        }
+    }
+
+    #[test]
+    fn an_ancestor_depth_of_0_fetches_no_parent_even_of_a_transaction_paying_the_wallet() {
+        let (txids, warnings) = walk(own_chain().with_max_ancestor_depth(0), Some(1000));
+        assert_eq!(txids, vec![txid_of(1)]);
+        assert!(warnings.is_empty(), "{warnings:?}");
     }
 
     #[test]
@@ -999,7 +1198,7 @@ mod tests {
             )
         });
         let error = rpc
-            .load_history_for_wallet("bob")
+            .load_history_for_wallet("bob", &Default::default(), Some(0))
             .expect_err("a confirmed output the node cannot find is a real failure");
         assert!(
             matches!(error, AnalysisError::TransactionNotFound(_)),
@@ -1010,7 +1209,7 @@ mod tests {
     #[test]
     fn a_confirmed_wallet_tx_the_node_cannot_find_still_fails_the_scan() {
         let error = node_failing_to_serve(3, not_found())
-            .load_history_for_wallet("bob")
+            .load_history_for_wallet("bob", &Default::default(), Some(0))
             .expect_err("a confirmed tx the node cannot find is a real failure");
         assert!(
             matches!(error, AnalysisError::TransactionNotFound(_)),
@@ -1021,7 +1220,7 @@ mod tests {
     #[test]
     fn any_other_error_on_an_unconfirmed_wallet_tx_still_fails_the_scan() {
         let error = node_failing_to_serve(0, json!({ "code": -1, "message": "boom" }))
-            .load_history_for_wallet("bob")
+            .load_history_for_wallet("bob", &Default::default(), Some(0))
             .expect_err("only not found leaves a tx out");
         assert!(
             matches!(error, AnalysisError::EnvironmentUnavailable(_)),

@@ -422,3 +422,46 @@ pub fn pay_with_change_back_to_input(
     mine(node, 1, &da);
     funded
 }
+
+/// The only coin of `wallet`, as an input, and its value in sats.
+pub fn only_coin(wallet: &corepc_node::Client) -> (Input, u64) {
+    let coins = wallet.list_unspent().unwrap().0;
+    assert_eq!(coins.len(), 1, "{coins:?}");
+    let coin = &coins[0];
+    let input = Input {
+        txid: coin.txid.parse().unwrap(),
+        vout: coin.vout as u64,
+        sequence: None,
+    };
+    (input, (coin.amount * 1e8).round() as u64)
+}
+
+/// Alice receives three coins at one address and moves them through `transfers` chained
+/// transfers to her own change addresses, which Core leaves out of `listtransactions`, then
+/// pays the last coin to bob. Returns alice and the first transfer, the one that spent its
+/// coins.
+pub fn own_transfer_chain(node: &Node, transfers: usize) -> (corepc_node::Client, Txid) {
+    let da = node.client.new_address().unwrap();
+    mine(node, 110, &da);
+    let alice = node.create_wallet("alice").unwrap();
+    let bob = node.create_wallet("bob").unwrap();
+    let reused = alice.new_address().unwrap();
+    let inputs = fund_coins_at(node, &alice, vec![reused; 3], 1_000_000);
+    merge_into(node, &[&alice], &inputs, change_address(&alice), 3_000_000);
+    let first = only_coin(&alice).0.txid;
+    for _ in 1..transfers {
+        let (input, sats) = only_coin(&alice);
+        merge_into(node, &[&alice], &[input], change_address(&alice), sats);
+    }
+    let (input, sats) = only_coin(&alice);
+    merge_into(node, &[&alice], &[input], bob.new_address().unwrap(), sats);
+    (alice, first)
+}
+
+/// Alice's wpkh receive and change descriptors, as a scan of her account is given them.
+pub fn wpkh_account(alice: &corepc_node::Client) -> Vec<String> {
+    wallet_descriptors(alice)
+        .into_iter()
+        .filter(|d| d.starts_with("wpkh("))
+        .collect()
+}

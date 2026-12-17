@@ -20,7 +20,8 @@ use crate::types::Report;
 
 pub use stealth_model::progress::{ScanPhase, ScanProgress};
 pub use stealth_model::scan::{
-    AskToGoOn, EngineSettings, HistoryLimit, ScanTarget, UtxoInput, DEFAULT_MAX_WALLET_TXS,
+    AskToGoOn, EngineSettings, HistoryLimit, ScanTarget, UtxoInput, DEFAULT_MAX_OWN_TRANSFERS,
+    DEFAULT_MAX_WALLET_TXS,
 };
 
 type AddressSet = HashSet<bitcoin::Address<bitcoin::address::NetworkUnchecked>>;

@@ -117,7 +117,7 @@ impl BlockchainGateway for BitcoinCoreRpc {
                 self.unload_wallet(&wallet_name);
                 return Err(error);
             }
-            self.finish_descriptor_scan(&wallet_name, descriptors)
+            self.finish_descriptor_scan(&wallet_name, descriptors, limit.max_own_transfers)
         } else {
             let wallet_name = scan_wallet_name(
                 SystemTime::now()
@@ -137,7 +137,7 @@ impl BlockchainGateway for BitcoinCoreRpc {
 
             self.import_descriptors(&wallet_name, descriptors, &sink)?;
             self.check_history_size(&wallet_name, limit)?;
-            self.finish_descriptor_scan(&wallet_name, descriptors)
+            self.finish_descriptor_scan(&wallet_name, descriptors, limit.max_own_transfers)
         }
     }
 
@@ -166,7 +166,8 @@ impl BlockchainGateway for BitcoinCoreRpc {
     }
 
     fn scan_wallet(&self, wallet_name: &str) -> Result<WalletHistory, AnalysisError> {
-        let mut history = self.load_history_for_wallet(wallet_name)?;
+        // An empty set: no walk past the ancestor depth.
+        let mut history = self.load_history_for_wallet(wallet_name, &HashSet::new(), Some(0))?;
 
         // Derive ALL addresses from every descriptor (both external and
         // internal chains) so that `is_ours()` in TxGraph recognises

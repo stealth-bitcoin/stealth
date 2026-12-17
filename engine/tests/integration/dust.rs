@@ -1,5 +1,7 @@
 use crate::common::*;
 
+use stealth_engine::engine::{HistoryLimit, DEFAULT_MAX_OWN_TRANSFERS};
+
 // ─── 3. Dust UTXO Detection ────────────────────────────────────────────────
 
 #[test]
@@ -994,4 +996,123 @@ fn dust_attack_fires_at_ten_recipients_besides_change() {
         "ten recipients plus change is a dust attack: {:?}",
         report.findings
     );
+}
+
+/// The finding of the unspent dust coin of a scan of `wallet`'s wpkh account, its walk
+/// through own transfers capped at `max_own_transfers`.
+fn unspent_dust_of_account(
+    gateway: &BitcoinCoreRpc,
+    wallet: &corepc_node::Client,
+    max_own_transfers: Option<u64>,
+) -> stealth_engine::Finding {
+    let settings = EngineSettings {
+        history_limit: HistoryLimit {
+            max_own_transfers,
+            ..HistoryLimit::default()
+        },
+        ..EngineSettings::default()
+    };
+    let report = AnalysisEngine::new(gateway, settings)
+        .analyze(ScanTarget::Descriptors(wpkh_account(wallet)))
+        .expect("scan");
+    report
+        .findings
+        .into_iter()
+        .find(|f| {
+            f.vulnerability_type == VulnerabilityType::Dust
+                && f.details.as_ref().is_some_and(|d| d["status"] == "unspent")
+        })
+        .expect("a finding for the unspent dust coin")
+}
+
+/// A payment with small change, then that change moved alone through own transfers.
+struct ChangeMovedAlone {
+    funded: u64,
+    paid: u64,
+    change: u64,
+    /// The fee of each own transfer, in order.
+    fees: &'static [u64],
+    /// The severity the coin gets when read as received: HIGH up to 546 sats.
+    as_received: stealth_engine::Severity,
+}
+
+#[test]
+fn own_change_moved_alone_past_the_ancestor_depth_is_still_own_change() {
+    use stealth_engine::Severity::{High, Medium};
+    let cases = [
+        // 483 sats left after 4 transfers.
+        ChangeMovedAlone {
+            funded: 97_413,
+            paid: 83_219,
+            change: 973,
+            fees: &[113, 127, 119, 131],
+            as_received: High,
+        },
+        // 561 sats left after 5 transfers; the change starts above the dust threshold.
+        ChangeMovedAlone {
+            funded: 61_877,
+            paid: 52_604,
+            change: 1_181,
+            fees: &[117, 123, 114, 129, 137],
+            as_received: Medium,
+        },
+        // 546 sats left, the strict dust limit itself.
+        ChangeMovedAlone {
+            funded: 73_291,
+            paid: 64_377,
+            change: 1_017,
+            fees: &[113, 121, 116, 121],
+            as_received: High,
+        },
+        // 547 sats left after 6 transfers, one above it.
+        ChangeMovedAlone {
+            funded: 88_651,
+            paid: 70_939,
+            change: 1_291,
+            fees: &[118, 113, 122, 115, 127, 149],
+            as_received: Medium,
+        },
+    ];
+    let node = node();
+    let da = node.client.new_address().unwrap();
+    mine(&node, 110, &da);
+    let bob = node.create_wallet("bob").unwrap();
+    let gateway = gateway_for(&node);
+    for (n, case) in cases.iter().enumerate() {
+        let wallet = node.create_wallet(format!("alice{n}")).unwrap();
+        let coin = fund_coins(&node, &wallet, 1, case.funded);
+        let outputs = [
+            Output::new(bob.new_address().unwrap(), Amount::from_sat(case.paid)),
+            Output::new(change_address(&wallet), Amount::from_sat(case.change)),
+        ];
+        spend(&node, &[&wallet], &coin, &outputs);
+        for fee in case.fees {
+            let (input, sats) = only_coin(&wallet);
+            let to = Output::new(change_address(&wallet), Amount::from_sat(sats - fee));
+            spend(&node, &[&wallet], &[input], &[to]);
+        }
+        let left = case.change - case.fees.iter().sum::<u64>();
+
+        let dust = unspent_dust_of_account(&gateway, &wallet, Some(DEFAULT_MAX_OWN_TRANSFERS));
+        assert_eq!(details_of(&dust, "sats"), left, "case {n}");
+        assert_eq!(
+            dust.severity,
+            stealth_engine::Severity::Low,
+            "case {n}: {dust:?}"
+        );
+        assert_eq!(
+            details_of(&dust, "origin"),
+            "own_change",
+            "case {n}: {dust:?}"
+        );
+
+        // Without the walk the first transfer is missing and the coin reads as received.
+        let dust = unspent_dust_of_account(&gateway, &wallet, Some(0));
+        assert_eq!(dust.severity, case.as_received, "case {n}: {dust:?}");
+        assert_eq!(
+            details_of(&dust, "origin"),
+            "received",
+            "case {n}: {dust:?}"
+        );
+    }
 }
