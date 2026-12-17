@@ -145,6 +145,11 @@ impl TxGraph {
             let recipients = self.recipient_outputs(txid);
             let n_out = recipients.len();
             let labelled = known_exchange_txids.is_some_and(|t| t.contains(txid));
+            // A pool paying miners from its coinbase fans out like a batch: a coinbase is a
+            // mining payout unless the user says otherwise.
+            if !labelled && self.is_coinbase(txid) {
+                continue;
+            }
             // A CoinJoin round fans out to many equal outputs too; the user's label wins.
             if n_out < batch_threshold || (!labelled && self.coinjoin_shaped(txid)) {
                 continue;

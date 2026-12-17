@@ -79,6 +79,12 @@ impl TxGraph {
         self.tx_cache.get(txid)
     }
 
+    /// Whether `txid` is a coinbase: its only input creates new coins.
+    pub(crate) fn is_coinbase(&self, txid: &Txid) -> bool {
+        self.fetch_tx(txid)
+            .is_some_and(|tx| matches!(tx.vin.as_slice(), [only] if only.coinbase))
+    }
+
     /// Get all input addresses for a transaction.
     pub fn get_input_addresses(&self, txid: &Txid) -> Vec<InputInfo> {
         self.input_cache.get(txid).cloned().unwrap_or_default()
