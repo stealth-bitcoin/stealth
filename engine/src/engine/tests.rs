@@ -435,6 +435,117 @@ fn an_ancestor_with_invalid_data_fails_the_scan() {
     assert!(result.is_err());
 }
 
+/// Transaction `n` spending output 0 of each of `parents`, in that order.
+fn spending(n: u32, parents: &[u32]) -> (Txid, DecodedTransaction) {
+    let tx = payment(n);
+    let vin = parents
+        .iter()
+        .map(|p| TxInputRef {
+            previous_txid: txid(*p),
+            ..tx.vin[0].clone()
+        })
+        .collect();
+    (txid(n), DecodedTransaction { vin, ..tx })
+}
+
+/// The txids of each batch `gateway` was asked for.
+fn batches(gateway: &FakeGateway) -> Vec<Vec<Txid>> {
+    gateway.batches.borrow().clone()
+}
+
+fn pasted_outputs(txids: &[u32]) -> Vec<UtxoInput> {
+    txids
+        .iter()
+        .map(|n| UtxoInput {
+            txid: txid(*n),
+            ..pasted()
+        })
+        .collect()
+}
+
+#[test]
+fn each_level_of_ancestors_is_asked_for_in_the_order_it_is_spent() {
+    // Pasted 1, 3 and 2 spend 1001, 1003 and 1001; 1001 spends 2003, 1003 spends 2005, 2004
+    // and 2003. A shared parent is asked for once, where its first spender put it; the
+    // parents of one transaction in the order of its inputs.
+    let txs = [
+        spending(1, &[1001]),
+        spending(3, &[1003]),
+        spending(2, &[1001]),
+        spending(1001, &[2003]),
+        spending(1003, &[2005, 2004, 2003]),
+    ];
+    // Each scan builds its own sets, which a fetch order taken from them would follow.
+    for _ in 0..16 {
+        let mut gateway = FakeGateway::new(Ok(chain_history(3, 3)));
+        gateway.transactions = txs.clone().into();
+        gateway.broken = [2003, 2004, 2005].map(txid).into();
+        gateway.txindex = Ok(true);
+        let error = AnalysisEngine::new(&gateway, EngineSettings::default())
+            .analyze(ScanTarget::Utxos(pasted_outputs(&[1, 3, 2])))
+            .expect_err("no ancestor served");
+        let message = error.to_string();
+        assert!(
+            message.ends_with(&format!("bad {}", txid(2003))),
+            "{message}"
+        );
+        assert_eq!(
+            batches(&gateway)[..2],
+            [
+                [1001, 1003].map(txid).to_vec(),
+                [2003, 2005, 2004].map(txid).to_vec()
+            ]
+        );
+    }
+}
+
+#[test]
+fn a_transaction_the_scan_holds_is_not_asked_for_again() {
+    // Pasted 2 spends pasted 1, and 1001 spends 1002, which the first level fetched.
+    let mut gateway = FakeGateway::new(Ok(chain_history(2, 2)));
+    gateway.transactions = [
+        spending(1, &[1001]),
+        spending(2, &[1, 1002]),
+        spending(1001, &[1002, 2001]),
+        spending(1002, &[2002]),
+    ]
+    .into();
+    gateway.txindex = Ok(true);
+    AnalysisEngine::new(&gateway, EngineSettings::default())
+        .analyze(ScanTarget::Utxos(pasted_outputs(&[1, 2])))
+        .expect("utxo scan");
+    assert_eq!(
+        batches(&gateway)[..2],
+        [
+            [1001, 1002].map(txid).to_vec(),
+            [2001, 2002].map(txid).to_vec()
+        ]
+    );
+}
+
+#[test]
+fn a_coinbase_input_names_no_parent_to_ask_for() {
+    // Pasted 1 is a mining reward; pasted 2 spends 1001, another one.
+    let reward = |n: u32| {
+        let (id, tx) = spending(n, &[0]);
+        let vin = vec![TxInputRef {
+            previous_vout: u32::MAX,
+            coinbase: true,
+            ..tx.vin[0].clone()
+        }];
+        (id, DecodedTransaction { vin, ..tx })
+    };
+    let mut gateway = FakeGateway::new(Ok(chain_history(2, 2)));
+    gateway.transactions = [reward(1), spending(2, &[1001]), reward(1001)].into();
+    gateway.txindex = Ok(true);
+    AnalysisEngine::new(&gateway, EngineSettings::default())
+        .analyze(ScanTarget::Utxos(pasted_outputs(&[1, 2])))
+        .expect("utxo scan");
+    let asked = batches(&gateway);
+    assert_eq!(asked[0], [txid(1001)]);
+    assert!(!asked.iter().flatten().any(|t| *t == txid(0)), "{asked:?}");
+}
+
 #[test]
 fn invalid_data_in_the_address_history_fails_the_scan() {
     let bad = AnalysisError::unexpected_reply("invalid amount -1 BTC in listunspent");

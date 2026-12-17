@@ -297,27 +297,27 @@ impl<'a, G: BlockchainGateway + ?Sized> AnalysisEngine<'a, G> {
         // A depth of 0 means we only keep the UTXO's own transaction.
         // Level-order so the gateway can batch each frontier; ancestors the
         // node cannot find are skipped, any other error fails the scan.
+        // Each level in the order the txs before it spend it.
         let max_depth = self.settings.config.max_ancestor_depth;
-        let mut frontier: Vec<Txid> = fetch_queue
-            .into_iter()
-            .collect::<HashSet<_>>()
+        let mut frontier: Vec<Txid> = once_each(fetch_queue)
             .into_iter()
             .filter(|txid| !transactions.contains_key(txid))
             .collect();
         let mut depth = 1;
         while depth <= max_depth && !frontier.is_empty() {
-            let mut next = HashSet::new();
+            let mut next = Vec::new();
             for (txid, fetched) in self.gateway.get_transactions(&frontier)? {
                 if let Ok(tx) = fetched {
-                    for input in tx.vin.iter().filter(|i| !i.coinbase) {
-                        if !transactions.contains_key(&input.previous_txid) {
-                            next.insert(input.previous_txid);
-                        }
-                    }
+                    next.extend(
+                        tx.vin
+                            .iter()
+                            .filter(|i| !i.coinbase)
+                            .map(|i| i.previous_txid),
+                    );
                     transactions.insert(txid, tx);
                 }
             }
-            frontier = next
+            frontier = once_each(next)
                 .into_iter()
                 .filter(|txid| !transactions.contains_key(txid))
                 .collect();
@@ -373,6 +373,15 @@ impl<'a, G: BlockchainGateway + ?Sized> AnalysisEngine<'a, G> {
         }
         Ok((internal, derived, ranged))
     }
+}
+
+/// `txids` once each, in the order first named, so a node failing on several is named alike.
+fn once_each(txids: impl IntoIterator<Item = Txid>) -> Vec<Txid> {
+    let mut seen = HashSet::new();
+    txids
+        .into_iter()
+        .filter(|txid| seen.insert(*txid))
+        .collect()
 }
 
 /// Name the pasted output a node error came from, so the user knows which one
