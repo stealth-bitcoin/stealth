@@ -151,6 +151,35 @@
   color: var(--text-muted);
 }
 
+/* Txids wrap anywhere, so a narrow card does not scroll sideways. */
+.txidList li {
+  font-family: var(--font-data);
+  font-size: 11px;
+  overflow-wrap: anywhere;
+}
+
+/* Reason panel */
+.reason {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.reasonLabel {
+  font-size: 10px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--accent);
+}
+
+.reasonText {
+  font-size: 12px;
+  color: var(--text);
+  line-height: 1.6;
+  margin: 0;
+}
+
 /* Correction panel */
 .correction {
   border-top: 1px solid var(--border);

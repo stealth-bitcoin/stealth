@@ -62,14 +62,75 @@ function ScalarGroup({ data }) {
   )
 }
 
-// Read in the coins-spent row, never as rows of their own.
-const SPENT_FIELDS = ['signed_inputs', 'signed_inputs_at_least']
+// Most spends a card lists before "and N more".
+const MAX_LISTED_TXIDS = 10
 
-function DetailsPanel({ details }) {
+function TxidList({ label, txids }) {
+  const shown = txids.slice(0, MAX_LISTED_TXIDS)
+  const more = txids.length - shown.length
+  return (
+    <div className={styles.listGroup}>
+      <div className={styles.groupLabel}>{label}</div>
+      <ul className={`${styles.strList} ${styles.txidList}`}>
+        {shown.map((txid) => <li key={txid}>{txid}</li>)}
+        {more > 0 && <li>and {more} more</li>}
+      </ul>
+    </div>
+  )
+}
+
+// Signatures enough in theory to recover a key from a signer that gives away 8 or 6 bits of the
+// secret number (nonce) each signature uses: 256 divided by those bits, rounded up. Stealth's
+// default cuts are taken from them.
+const THEORY = Object.freeze({ bits8: Math.ceil(256 / 8), bits6: Math.ceil(256 / 6) })
+
+function cutsOf({ warning_from, finding_from }) {
+  if (warning_from == null || finding_from == null) return "Stealth's cuts are its own choice."
+  const cuts = `a warning from ${warning_from} coins spent and a finding from ${finding_from}`
+  if (warning_from === THEORY.bits8 && finding_from === THEORY.bits6) {
+    return `Stealth's cuts, ${cuts}, are its own choice, taken from those counts: 256 divided by the bits given away.`
+  }
+  return `The cuts here are ${cuts}.`
+}
+
+// Why a finding of this type matters, by its type, where its details carry no reason: what the
+// count is for, then what it is not. 52 is the figure of https://arxiv.org/abs/2612.18307 for a
+// 6-bit nonce suffix.
+const TYPE_REASONS = {
+  MANY_SIGNED_INPUTS: (details) =>
+    "Each coin spent from an address is normally signed with the address's key or keys: one key for a P2PKH " +
+    'or P2WPKH address, possibly several for others. Each signature made under one key is one more sample for ' +
+    'anyone trying to recover that key from a flaw in the device or app that signed. If the signer gives away ' +
+    `8 bits of the secret number each signature uses, ${THEORY.bits8} signatures are enough in theory; if 6 bits, ` +
+    `${THEORY.bits6}. Published attacks on a 6-bit flaw recovered keys from about 52, and a worse flaw needs fewer. ` +
+    `${cutsOf(details)} A sound signer gives away nothing at any count, but such flaws have come to light only ` +
+    'after the signatures were on the chain, sometimes years later, and Stealth cannot tell which device or app ' +
+    'signed. This count alone does not show that your key has leaked. The fewer signatures a key has made, the ' +
+    'less any flaw, known or not yet found, can cost; an address used once is never in this position.',
+}
+
+// Read in the reason or in the coins-spent row, never as rows of their own.
+const SPENT_FIELDS = ['signed_inputs', 'signed_inputs_at_least', 'one_key', 'warning_from', 'finding_from']
+
+function ReasonPanel({ text, label = 'Why it matters' }) {
+  return (
+    <div className={styles.reason}>
+      <div className={styles.reasonLabel}>{label}</div>
+      <p className={styles.reasonText}>{text}</p>
+    </div>
+  )
+}
+
+function DetailsPanel({ details, type }) {
   if (!details || !Object.keys(details).length) return null
 
   const skip = new Set()
   const parts = []
+
+  const reason = TYPE_REASONS[type]
+  if (reason) {
+    parts.push(<ReasonPanel key="reason" text={reason(details)} />)
+  }
 
   if (details.txid) {
     parts.push(<TxRow key="txid" txid={details.txid} />)
@@ -126,6 +187,11 @@ function DetailsPanel({ details }) {
     SPENT_FIELDS.forEach((f) => skip.add(f))
   }
 
+  if (Array.isArray(details.spend_txids)) {
+    parts.push(<TxidList key="spends" label="spends" txids={details.spend_txids} />)
+    skip.add('spend_txids')
+  }
+
   const rest = Object.fromEntries(Object.entries(details).filter(([k]) => !skip.has(k)))
   if (Object.keys(rest).length) {
     parts.push(<ScalarGroup key="kv" data={rest} />)
@@ -158,7 +224,7 @@ export default function FindingCard({ finding }) {
       </button>
       {open && (
         <>
-          <DetailsPanel details={finding.details} />
+          <DetailsPanel details={finding.details} type={finding.type} />
           <CorrectionPanel text={finding.correction} />
         </>
       )}
