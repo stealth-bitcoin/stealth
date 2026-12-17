@@ -13,10 +13,8 @@ readme = "README.md"
 
 [dependencies]
 bitcoin = { workspace = true, features = ["std"] }
-serde = { workspace = true }
 serde_json = { workspace = true }
 stealth-model = { workspace = true }
-thiserror = { workspace = true }
 
 [dev-dependencies]
 corepc-node = { workspace = true }

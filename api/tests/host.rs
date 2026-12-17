@@ -1,9 +1,8 @@
 use std::net::SocketAddr;
 
-use axum::body::Body;
+use axum::body::{to_bytes, Body};
 use axum::http::{header, Method, Request, StatusCode};
 use axum::Router;
-use http_body_util::BodyExt;
 use stealth_api::{AllowedHosts, AllowedOrigins};
 use tower::ServiceExt;
 
@@ -92,7 +91,7 @@ async fn foreign_host_is_refused_with_a_plain_403() {
             .headers()
             .get(header::CONTENT_TYPE)
             .is_some_and(|value| value.to_str().unwrap().starts_with("text/plain")));
-        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
         assert_eq!(&body[..], b"Host not allowed\n", "host {host:?}");
     }
 }
@@ -397,7 +396,7 @@ async fn more_than_one_host_header_is_a_bad_request() {
             StatusCode::BAD_REQUEST,
             "hosts {hosts:?}"
         );
-        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
         assert_eq!(&body[..], b"More than one Host header\n", "hosts {hosts:?}");
     }
 }
