@@ -460,6 +460,59 @@ fn cluster_merge_still_fires_on_the_same_shape_with_one_stranger() {
     assert_eq!(findings.len(), 1, "{findings:?}");
 }
 
+#[test]
+fn coins_of_one_coinbase_are_one_funding_chain() {
+    // One coinbase paying only the user's addresses is one source: spent together the
+    // coins merge no chains, and next to a coin of another source they make two chains.
+    // An output at no address counts only worth nothing (an OP_RETURN, the witness
+    // commitment); a pool's coinbase that also pays strangers, at an address or not, reads
+    // as two miners' payouts, and two coins a stranger's spend paid are two chains.
+    let ours = [wpkh(1), wpkh(2), wpkh(3)];
+    let strangers: Vec<Addr> = (0..30).map(|n| wpkh(100 + n)).collect();
+    for (coinbase, paid_strangers, unaddressed, other, chains) in [
+        (true, 0, None, false, None),
+        (true, 0, Some(0), false, None),
+        (true, 0, Some(10_000), false, Some(2)),
+        (true, 0, None, true, Some(2)),
+        (true, 30, None, false, Some(2)),
+        (false, 0, None, false, Some(2)),
+    ] {
+        let mut c = chain_of(&ours);
+        let paid: Vec<(&Addr, u64)> = [(&ours[0], 300_000), (&ours[1], 200_000)]
+            .into_iter()
+            .chain(strangers.iter().take(paid_strangers).map(|a| (a, 10_000)))
+            .collect();
+        let payout = if coinbase {
+            c.coinbase(&paid)
+        } else {
+            c.round(&[(&wpkh(201), 600_000)], &paid)
+        };
+        if let (Some(sats), Some(tx)) = (unaddressed, c.txs.last_mut()) {
+            tx.vout.push(TxOutput {
+                n: tx.vout.len() as u32,
+                address: None,
+                value: Amount::from_sat(sats),
+                script_type: DescriptorType::Unknown,
+            });
+        }
+        let coins: Vec<_> = [(payout, 0), (payout, 1)]
+            .into_iter()
+            .chain(other.then(|| c.coin(&ours[2], 100_000)))
+            .collect();
+        let spend = c.spend(&coins, &[(&wpkh(240), 450_000)]);
+        let graph = c.graph(false);
+        let merges = run(&graph, VulnerabilityType::ClusterMerge);
+        let expected: Vec<String> = chains
+            .map(|n| format!("TX {spend} merges UTXOs from {n} different funding chains"))
+            .into_iter()
+            .collect();
+        let found: Vec<&String> = merges.iter().map(|f| &f.description).collect();
+        assert_eq!(found, expected.iter().collect::<Vec<_>>(), "{merges:?}");
+        let cioh = run(&graph, VulnerabilityType::Cioh);
+        assert_eq!(cioh.len(), 1, "{cioh:?}");
+    }
+}
+
 /// Thresholds that let a six-output tx count as a consolidation.
 fn wide_consolidation() -> DetectorThresholds {
     DetectorThresholds {
