@@ -1,0 +1,1136 @@
+//! JSON-RPC transport: the gateway, its calls and batches, and how failures map to errors.
+
+use std::collections::HashMap;
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex, RwLock};
+use std::thread::ThreadId;
+
+use bitcoin::{OutPoint, Txid};
+use reqwest::blocking::{Client, Response};
+use reqwest::StatusCode;
+use serde::de::DeserializeOwned;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use stealth_model::config::AnalysisConfig;
+use stealth_model::error::AnalysisError;
+use stealth_model::gateway::UtxoSetResults;
+use stealth_model::progress::ScanProgress;
+
+use crate::config::{
+    infer_network_from_port, parse_host_port_from_url, BitcoinCoreConfig, RpcAuth,
+};
+
+pub struct BitcoinCoreRpc {
+    config: BitcoinCoreConfig,
+    pub(crate) client: Client,
+    pub(crate) max_ancestor_depth: u32,
+    pub(crate) tx_page_size: usize,
+    // Progress sinks keyed by installing thread: a scan runs synchronously
+    // on the thread that installed its sink, so concurrent scans through a
+    // shared gateway never observe each other's sink.
+    pub(crate) progress_sinks: Mutex<HashMap<ThreadId, ScanProgress>>,
+    // One lock per cache-wallet name, serialising in-process scans that
+    // share a persistent cache so they never race on create/import/read.
+    pub(crate) cache_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    // Cookie credentials read once, re-read only when the node answers 401.
+    cookie: RwLock<Option<(String, String)>>,
+    // Set once the node has refused a history count, so it is said only once.
+    pub(crate) count_refused: AtomicBool,
+    pub(crate) warn: Box<dyn Fn(&str) + Send + Sync>,
+}
+
+impl BitcoinCoreRpc {
+    pub fn new(config: BitcoinCoreConfig) -> Result<Self, AnalysisError> {
+        // No timeout: descriptor imports block on Core's synchronous rescan.
+        let client = Client::builder()
+            .timeout(None)
+            .build()
+            .map_err(|error| AnalysisError::EnvironmentUnavailable(error.to_string()))?;
+        Ok(Self {
+            config,
+            client,
+            max_ancestor_depth: AnalysisConfig::default().max_ancestor_depth,
+            tx_page_size: DEFAULT_TX_PAGE_SIZE,
+            progress_sinks: Mutex::new(HashMap::new()),
+            cache_locks: Mutex::new(HashMap::new()),
+            cookie: RwLock::new(None),
+            count_refused: AtomicBool::new(false),
+            warn: Box::new(|warning| eprintln!("warning: {warning}")),
+        })
+    }
+
+    pub fn with_max_ancestor_depth(mut self, depth: u32) -> Self {
+        self.max_ancestor_depth = depth;
+        self
+    }
+
+    /// Where warnings go; stderr by default.
+    pub fn with_warning_sink(mut self, warn: impl Fn(&str) + Send + Sync + 'static) -> Self {
+        self.warn = Box::new(warn);
+        self
+    }
+
+    pub fn with_tx_page_size(mut self, size: usize) -> Self {
+        self.tx_page_size = size;
+        self
+    }
+
+    /// Construct a gateway from a URL and optional credentials.
+    ///
+    /// This mirrors the env-var based configuration used by the HTTP
+    /// API (`STEALTH_RPC_URL`, `STEALTH_RPC_USER`, `STEALTH_RPC_PASS`).
+    pub fn from_url(
+        url: &str,
+        user: Option<String>,
+        password: Option<String>,
+    ) -> Result<Self, AnalysisError> {
+        let (host, port) = parse_host_port_from_url(url);
+        let config = BitcoinCoreConfig {
+            network: infer_network_from_port(port),
+            datadir: None,
+            rpchost: host,
+            rpcport: port,
+            rpcuser: user,
+            rpcpassword: password,
+            cookie_file: None,
+        };
+        Self::new(config)
+    }
+
+    /// Construct a gateway from a URL and an [`RpcAuth`].
+    pub fn from_url_auth(url: &str, auth: RpcAuth) -> Result<Self, AnalysisError> {
+        match auth {
+            RpcAuth::UserPass(user, password) => Self::from_url(url, Some(user), Some(password)),
+            RpcAuth::None => Self::from_url(url, None, None),
+            RpcAuth::CookieFile(path) => {
+                let (host, port) = parse_host_port_from_url(url);
+                Self::new(BitcoinCoreConfig {
+                    network: infer_network_from_port(port),
+                    datadir: None,
+                    rpchost: host,
+                    rpcport: port,
+                    rpcuser: None,
+                    rpcpassword: None,
+                    cookie_file: Some(path),
+                })
+            }
+        }
+    }
+
+    pub(crate) fn rpc_url(&self, wallet: Option<&str>) -> String {
+        let base = format!("http://{}:{}", self.config.rpchost, self.config.rpcport);
+        wallet
+            .map(|wallet_name| format!("{base}/wallet/{}", urlencoding::encode(wallet_name)))
+            .unwrap_or(base)
+    }
+
+    fn explicit_credentials(&self) -> Option<(String, String)> {
+        match (&self.config.rpcuser, &self.config.rpcpassword) {
+            (Some(user), Some(password)) => Some((user.clone(), password.clone())),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn credentials(&self) -> Result<(String, String), AnalysisError> {
+        if let Some(explicit) = self.explicit_credentials() {
+            return Ok(explicit);
+        }
+        let cached = self
+            .cookie
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        match cached {
+            Some(cookie) => Ok(cookie),
+            None => self.reload_cookie(None),
+        }
+    }
+
+    // Re-reads the cookie unless another caller already replaced `stale`.
+    fn reload_cookie(
+        &self,
+        stale: Option<&(String, String)>,
+    ) -> Result<(String, String), AnalysisError> {
+        let mut cached = self
+            .cookie
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(current) = cached.as_ref().filter(|current| Some(*current) != stale) {
+            return Ok(current.clone());
+        }
+        let fresh = self.config.cookie_credentials()?;
+        *cached = Some(fresh.clone());
+        Ok(fresh)
+    }
+
+    // Core regenerates the cookie on restart, so a 401 on cookie auth earns one re-read and retry.
+    fn post(&self, url: &str, method: &str, body: &Value) -> Result<Response, AnalysisError> {
+        let used = self.credentials()?;
+        let response = self.send(url, method, &used, body)?;
+        if response.status() != StatusCode::UNAUTHORIZED || self.explicit_credentials().is_some() {
+            return Ok(response);
+        }
+        // An unreadable or unchanged cookie keeps the node's 401 as the answer.
+        match self.reload_cookie(Some(&used)) {
+            Ok(fresh) if fresh != used => self.send(url, method, &fresh, body),
+            _ => Ok(response),
+        }
+    }
+
+    fn send(
+        &self,
+        url: &str,
+        method: &str,
+        (user, password): &(String, String),
+        body: &Value,
+    ) -> Result<Response, AnalysisError> {
+        self.client
+            .post(url)
+            .basic_auth(user, Some(password))
+            .json(body)
+            .send()
+            .map_err(|error| unreachable_node(method, error))
+    }
+
+    pub(crate) fn call<T: DeserializeOwned>(
+        &self,
+        wallet: Option<&str>,
+        method: &str,
+        params: Vec<Value>,
+    ) -> Result<T, AnalysisError> {
+        Ok(self.call_rpc(wallet, method, params)?)
+    }
+
+    /// Like [`Self::call`], but keeps an error the node answered with apart
+    /// from one that never got an answer.
+    pub(crate) fn call_rpc<T: DeserializeOwned>(
+        &self,
+        wallet: Option<&str>,
+        method: &str,
+        params: Vec<Value>,
+    ) -> Result<T, RpcError> {
+        let body = json!({
+            "jsonrpc": "1.0",
+            "id": "stealth-rust",
+            "method": method,
+            "params": params,
+        });
+        let response = self.post(&self.rpc_url(wallet), method, &body)?;
+
+        if !response.status().is_success() {
+            return Err(rpc_failure(response, method));
+        }
+
+        let reply = decode_reply::<JsonRpcReply>(response, method)?;
+        reply_result(reply, method)
+    }
+
+    pub(crate) fn call_batch<T: DeserializeOwned>(
+        &self,
+        method: &str,
+        params_list: &[Vec<Value>],
+    ) -> Result<Vec<JsonRpcBatchEnvelope<T>>, AnalysisError> {
+        let batch: Vec<Value> = params_list
+            .iter()
+            .enumerate()
+            .map(|(id, params)| {
+                json!({ "jsonrpc": "1.0", "id": id, "method": method, "params": params })
+            })
+            .collect();
+        let response = self.post(&self.rpc_url(None), method, &Value::from(batch))?;
+
+        if !response.status().is_success() {
+            return Err(rpc_failure(response, method).into());
+        }
+
+        let mut envelopes = decode_reply::<Vec<JsonRpcBatchEnvelope<T>>>(response, method)?;
+        if envelopes.len() != params_list.len() {
+            return Err(AnalysisError::EnvironmentUnavailable(format!(
+                "{method}: rpc batch returned {} responses for {} requests",
+                envelopes.len(),
+                params_list.len()
+            )));
+        }
+        envelopes.sort_by_key(|envelope| envelope.id);
+        Ok(envelopes)
+    }
+
+    /// Like [`call_batch`](Self::call_batch), one answer per call, where a
+    /// null result is an answer (`None`), as `gettxout` gives for a spent
+    /// output.
+    pub(crate) fn call_batch_nullable<T: DeserializeOwned>(
+        &self,
+        method: &str,
+        params_list: &[Vec<Value>],
+    ) -> Result<Vec<Result<Option<T>, AnalysisError>>, AnalysisError> {
+        Ok(self
+            .call_batch(method, params_list)?
+            .into_iter()
+            .map(|envelope| batch_answer(method, envelope))
+            .collect())
+    }
+}
+
+pub(crate) const RPC_BATCH_SIZE: usize = 100;
+
+/// Runs `call` over `items` in chunks of `size`; a chunk whose call fails
+/// hands its error to each of its items and leaves the other chunks alone.
+fn per_chunk<I: Copy, A>(
+    items: &[I],
+    size: usize,
+    mut call: impl FnMut(&[I]) -> Result<Vec<Result<A, AnalysisError>>, AnalysisError>,
+) -> Vec<(I, Result<A, AnalysisError>)> {
+    let mut out = Vec::with_capacity(items.len());
+    for chunk in items.chunks(size) {
+        match call(chunk) {
+            Ok(answers) => out.extend(chunk.iter().copied().zip(answers)),
+            Err(error) => out.extend(chunk.iter().map(|&item| (item, Err(error.clone())))),
+        }
+    }
+    out
+}
+
+/// gettxout over `outpoints` in chunks, against the confirmed UTXO set so a
+/// spend only in the mempool leaves the output present.
+pub(crate) fn utxo_set_answers(
+    outpoints: &[OutPoint],
+    mut call: impl FnMut(
+        &[Vec<Value>],
+    ) -> Result<Vec<Result<Option<Value>, AnalysisError>>, AnalysisError>,
+) -> UtxoSetResults {
+    per_chunk(outpoints, RPC_BATCH_SIZE, |chunk| {
+        let params: Vec<Vec<Value>> = chunk
+            .iter()
+            .map(|op| vec![json!(op.txid.to_string()), json!(op.vout), json!(false)])
+            .collect();
+        Ok(call(&params)?
+            .into_iter()
+            .map(|answer| answer.map(|txout| txout.is_some()))
+            .collect())
+    })
+}
+
+fn batch_answer<T>(
+    method: &str,
+    envelope: JsonRpcBatchEnvelope<T>,
+) -> Result<Option<T>, AnalysisError> {
+    match envelope.error {
+        Some(error) => Err(RpcError::Node(method.to_string(), error).into()),
+        None => Ok(envelope.result),
+    }
+}
+const DEFAULT_TX_PAGE_SIZE: usize = 1000;
+// What getrawtransaction returns for a tx the node cannot look up.
+const RPC_INVALID_ADDRESS_OR_KEY: i64 = -5;
+
+/// An RPC failure: either the node answered with a JSON-RPC error, or the
+/// call never got an answer (transport, HTTP status without an error body).
+#[derive(Debug)]
+pub(crate) enum RpcError {
+    /// The method and the node's JSON-RPC error.
+    Node(String, JsonRpcError),
+    Other(AnalysisError),
+}
+
+impl From<AnalysisError> for RpcError {
+    fn from(error: AnalysisError) -> Self {
+        Self::Other(error)
+    }
+}
+
+impl From<RpcError> for AnalysisError {
+    fn from(error: RpcError) -> Self {
+        match error {
+            RpcError::Node(method, error) => {
+                AnalysisError::EnvironmentUnavailable(format!("{method}: {}", error.message))
+            }
+            RpcError::Other(error) => error,
+        }
+    }
+}
+
+// The node's answers when it cannot run the scan wallet: wallet support
+// disabled, or the wallet cannot be created (e.g. database or disk error).
+pub(crate) const RPC_METHOD_NOT_FOUND: i64 = -32601;
+const RPC_WALLET_ERROR: i64 = -4;
+// What importdescriptors reports a rescan failure with.
+pub(crate) const RPC_MISC_ERROR: i64 = -1;
+// The causes Core (v29+) appends to a rescan failure when the blocks are not
+// on disk: pruned, or not yet validated behind an assumeutxo snapshot. Before
+// v29 the pruning wording was appended to every rescan failure.
+pub(crate) const RESCAN_BLOCKS_MISSING: [&str; 2] = [
+    "This error could be caused by pruning",
+    "This error is likely caused by an in-progress assumeutxo background sync",
+];
+
+/// getrawtransaction's -5 is a lookup miss; any other failure is the node's.
+pub(crate) fn fetch_error(txid: Txid, error: RpcError) -> AnalysisError {
+    match error {
+        RpcError::Node(
+            _,
+            JsonRpcError {
+                code: Some(RPC_INVALID_ADDRESS_OR_KEY),
+                message,
+            },
+        ) => AnalysisError::TransactionNotFound(format!("getrawtransaction {txid}: {message}")),
+        RpcError::Node(_, error) => AnalysisError::EnvironmentUnavailable(format!(
+            "getrawtransaction {txid}: {}",
+            error.message
+        )),
+        other => other.into(),
+    }
+}
+
+pub(crate) fn descriptor_info_error(descriptor: &str, error: RpcError) -> AnalysisError {
+    match error {
+        // Core rejects a descriptor it cannot parse with -5.
+        RpcError::Node(
+            _,
+            JsonRpcError {
+                code: Some(RPC_INVALID_ADDRESS_OR_KEY),
+                message,
+            },
+        ) => AnalysisError::DescriptorNormalization {
+            descriptor: descriptor.to_string(),
+            message,
+        },
+        other => other.into(),
+    }
+}
+
+// Only a node without wallet support makes the whole import call unserved
+// history; -4 here is a wallet state (e.g. already rescanning), not a node limit.
+pub(crate) fn import_call_error(error: RpcError) -> AnalysisError {
+    match error {
+        RpcError::Node(
+            _,
+            JsonRpcError {
+                code: Some(RPC_METHOD_NOT_FOUND),
+                message,
+            },
+        ) => AnalysisError::HistoryUnavailable(format!("importdescriptors: {message}")),
+        other => other.into(),
+    }
+}
+
+// createwallet's answers when this node cannot run the scan wallet.
+pub(crate) fn history_unavailable(error: RpcError) -> AnalysisError {
+    match error {
+        RpcError::Node(
+            _,
+            JsonRpcError {
+                code: Some(RPC_METHOD_NOT_FOUND | RPC_WALLET_ERROR),
+                message,
+            },
+        ) => AnalysisError::HistoryUnavailable(format!("createwallet: {message}")),
+        other => other.into(),
+    }
+}
+
+/// The request never got an answer. reqwest's message names the URL, so it
+/// is dropped; its sources say why (e.g. connection refused).
+fn unreachable_node(method: &str, error: reqwest::Error) -> AnalysisError {
+    let error = error.without_url();
+    let mut reason = error.to_string();
+    let mut source = std::error::Error::source(&error);
+    while let Some(cause) = source {
+        reason.push_str(&format!(": {cause}"));
+        source = cause.source();
+    }
+    AnalysisError::EnvironmentUnavailable(format!("{method}: could not reach the node: {reason}"))
+}
+
+fn decode_reply<T: DeserializeOwned>(
+    response: reqwest::blocking::Response,
+    method: &str,
+) -> Result<T, AnalysisError> {
+    let body = response.text().map_err(|error| {
+        AnalysisError::EnvironmentUnavailable(format!("{method}: unreadable reply: {error}"))
+    })?;
+    serde_json::from_str(&body).map_err(|error| {
+        AnalysisError::EnvironmentUnavailable(with_body(
+            format!("{method}: undecodable reply ({error})"),
+            &body,
+        ))
+    })
+}
+
+/// Append the reply body's excerpt when there is one.
+fn with_body(head: String, body: &str) -> String {
+    match body_excerpt(body) {
+        excerpt if excerpt.is_empty() => head,
+        excerpt => format!("{head}: {excerpt}"),
+    }
+}
+
+/// The trimmed reply body, cut to a readable length.
+fn body_excerpt(body: &str) -> String {
+    const MAX_BODY_CHARS: usize = 200;
+    let body = body.trim();
+    let mut cut: String = body.chars().take(MAX_BODY_CHARS).collect();
+    if body.chars().count() > MAX_BODY_CHARS {
+        cut.push_str("...");
+    }
+    cut
+}
+
+// Core answers an RPC-level error (unknown txid, bad params) with HTTP 500
+// and the JSON-RPC error in the body, so the body is the message, not the
+// status.
+fn rpc_failure(response: reqwest::blocking::Response, method: &str) -> RpcError {
+    let status = response.status();
+    let body = response.text().unwrap_or_default();
+    rpc_error_from_body(status, &body, method)
+}
+
+fn rpc_error_from_body(status: reqwest::StatusCode, body: &str, method: &str) -> RpcError {
+    match serde_json::from_str::<JsonRpcReply>(body) {
+        Ok(JsonRpcReply {
+            error: Some(error), ..
+        }) => RpcError::Node(method.to_string(), error),
+        // Core answers a call -rpcwhitelist denies, or a client outside
+        // -rpcallowip, with a bare 403.
+        _ if status == reqwest::StatusCode::FORBIDDEN => AnalysisError::RpcForbidden {
+            method: method.to_string(),
+            detail: body_excerpt(body),
+        }
+        .into(),
+        _ => AnalysisError::EnvironmentUnavailable(with_body(format!("{method}: {status}"), body))
+            .into(),
+    }
+}
+
+/// One JSON-RPC reply. Core always sends the `result` key, null when the
+/// call returns nothing (setlabel, unloadwallet): a present null is
+/// `Some(Value::Null)`, a missing key is `None`.
+#[derive(Debug, Deserialize)]
+struct JsonRpcReply {
+    #[serde(default, deserialize_with = "present_value")]
+    result: Option<Value>,
+    error: Option<JsonRpcError>,
+}
+
+fn present_value<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Value>, D::Error> {
+    Value::deserialize(deserializer).map(Some)
+}
+
+/// A null result is a valid reply; what it deserializes into is up to the
+/// caller's type.
+fn reply_result<T: DeserializeOwned>(reply: JsonRpcReply, method: &str) -> Result<T, RpcError> {
+    match (reply.result, reply.error) {
+        (_, Some(error)) => Err(RpcError::Node(method.to_string(), error)),
+        (Some(result), None) => serde_json::from_value(result).map_err(|error| {
+            AnalysisError::EnvironmentUnavailable(format!("{method}: rpc result: {error}")).into()
+        }),
+        (None, None) => Err(AnalysisError::EnvironmentUnavailable(format!(
+            "{method}: rpc returned neither result nor error"
+        ))
+        .into()),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct JsonRpcBatchEnvelope<T> {
+    id: u64,
+    pub(crate) result: Option<T>,
+    pub(crate) error: Option<JsonRpcError>,
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct JsonRpcError {
+    pub(crate) code: Option<i64>,
+    message: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        batch_answer, per_chunk, utxo_set_answers, BitcoinCoreRpc, JsonRpcBatchEnvelope,
+        JsonRpcError, RPC_BATCH_SIZE,
+    };
+    use crate::config::RpcAuth;
+    use crate::test_support::{cookie_config, fake_node, temp_dir, ADDR, TXID};
+    use bitcoin::hashes::Hash;
+    use bitcoin::{OutPoint, Txid};
+    use serde_json::{json, Value};
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpListener;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+    use stealth_model::error::AnalysisError;
+
+    const AUTH_A: &str = "Basic X19jb29raWVfXzph"; // __cookie__:a
+    const AUTH_B: &str = "Basic X19jb29raWVfXzpi"; // __cookie__:b
+    const AUTH_USERPASS: &str = "Basic dTpw"; // u:p
+
+    // Fake node: 401 unless the auth header matches `accepted` (None accepts all).
+    struct FakeNode {
+        port: u16,
+        accepted: Arc<Mutex<Option<String>>>,
+        seen: Arc<Mutex<Vec<String>>>,
+        rpc_error: Arc<AtomicBool>,
+    }
+
+    impl FakeNode {
+        fn start(accepted: Option<&str>) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let accepted = Arc::new(Mutex::new(accepted.map(str::to_owned)));
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let rpc_error = Arc::new(AtomicBool::new(false));
+            let (gate, log, fail) = (
+                Arc::clone(&accepted),
+                Arc::clone(&seen),
+                Arc::clone(&rpc_error),
+            );
+            std::thread::spawn(move || {
+                for stream in listener.incoming() {
+                    let Ok(mut stream) = stream else { return };
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let (mut auth, mut length) = (String::new(), 0usize);
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                            break;
+                        }
+                        let (name, value) = line.split_once(':').unwrap_or((&line, ""));
+                        match name.to_ascii_lowercase().as_str() {
+                            "authorization" => auth = value.trim().to_owned(),
+                            "content-length" => length = value.trim().parse().unwrap_or(0),
+                            _ => {}
+                        }
+                    }
+                    let mut body = vec![0u8; length];
+                    reader.read_exact(&mut body).unwrap();
+                    let request: Value = serde_json::from_slice(&body).unwrap();
+                    log.lock().unwrap().push(auth.clone());
+                    let ok = gate
+                        .lock()
+                        .unwrap()
+                        .as_ref()
+                        .is_none_or(|want| *want == auth);
+                    let (status, payload) = if !ok {
+                        ("401 Unauthorized", String::new())
+                    } else if fail.load(Ordering::Relaxed) {
+                        let error = json!({"code": -5, "message": "No such transaction"});
+                        let body = json!({"id": 1, "result": null, "error": error});
+                        ("500 Internal Server Error", body.to_string())
+                    } else if let Some(batch) = request.as_array() {
+                        let replies: Vec<Value> = batch
+                            .iter()
+                            .map(|r| json!({"id": r["id"], "result": 1, "error": null}))
+                            .collect();
+                        ("200 OK", Value::from(replies).to_string())
+                    } else {
+                        (
+                            "200 OK",
+                            json!({"id": 1, "result": 1, "error": null}).to_string(),
+                        )
+                    };
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                        payload.len()
+                    );
+                }
+            });
+            Self {
+                port,
+                accepted,
+                seen,
+                rpc_error,
+            }
+        }
+
+        fn accept_only(&self, auth: &str) {
+            *self.accepted.lock().unwrap() = Some(auth.to_owned());
+        }
+
+        fn answer_rpc_errors(&self) {
+            self.rpc_error.store(true, Ordering::Relaxed);
+        }
+
+        fn seen(&self) -> Vec<String> {
+            self.seen.lock().unwrap().clone()
+        }
+    }
+
+    // Gateway on cookie auth against a regtest datadir holding `__cookie__:a`.
+    fn cookie_gateway(node: &FakeNode) -> (BitcoinCoreRpc, PathBuf, PathBuf) {
+        let datadir = temp_dir("cookie-auth");
+        let cookie = datadir.join("regtest").join(".cookie");
+        std::fs::create_dir_all(cookie.parent().unwrap()).unwrap();
+        std::fs::write(&cookie, "__cookie__:a").unwrap();
+        let mut config = cookie_config(datadir.clone(), "regtest");
+        config.rpcport = node.port;
+        (BitcoinCoreRpc::new(config).unwrap(), cookie, datadir)
+    }
+
+    fn ping(rpc: &BitcoinCoreRpc) -> Result<Value, AnalysisError> {
+        rpc.call::<Value>(None, "getblockcount", Vec::new())
+    }
+
+    #[test]
+    fn cookie_is_read_once_not_per_call() {
+        let node = FakeNode::start(None);
+        let (rpc, cookie, datadir) = cookie_gateway(&node);
+        ping(&rpc).unwrap();
+        std::fs::write(&cookie, "__cookie__:b").unwrap();
+        ping(&rpc).unwrap();
+        rpc.call_batch::<Value>("getblockcount", &[Vec::new()])
+            .unwrap();
+        std::fs::remove_dir_all(datadir).unwrap();
+        assert_eq!(node.seen(), vec![AUTH_A, AUTH_A, AUTH_A]);
+    }
+
+    #[test]
+    fn unauthorized_rereads_cookie_and_retries_once() {
+        let node = FakeNode::start(Some(AUTH_A));
+        let (rpc, cookie, datadir) = cookie_gateway(&node);
+        ping(&rpc).unwrap();
+        // Node restarted: new cookie on disk, old one rejected.
+        std::fs::write(&cookie, "__cookie__:b").unwrap();
+        node.accept_only(AUTH_B);
+        let first = ping(&rpc);
+        let after = ping(&rpc);
+        std::fs::remove_dir_all(datadir).unwrap();
+        assert!(
+            first.is_ok(),
+            "retry with the new cookie must succeed: {first:?}"
+        );
+        assert!(after.is_ok());
+        assert_eq!(node.seen(), vec![AUTH_A, AUTH_A, AUTH_B, AUTH_B]);
+    }
+
+    #[test]
+    fn unauthorized_batch_rereads_cookie_and_retries_once() {
+        let node = FakeNode::start(Some(AUTH_B));
+        let (rpc, cookie, datadir) = cookie_gateway(&node);
+        rpc.credentials().unwrap();
+        std::fs::write(&cookie, "__cookie__:b").unwrap();
+        let result = rpc.call_batch::<Value>("getblockcount", &[Vec::new()]);
+        std::fs::remove_dir_all(datadir).unwrap();
+        assert!(result.is_ok(), "batch retry must succeed: {result:?}");
+        assert_eq!(node.seen(), vec![AUTH_A, AUTH_B]);
+    }
+
+    #[test]
+    fn unauthorized_with_a_new_cookie_still_rejected_is_not_retried_again() {
+        let node = FakeNode::start(Some("nobody"));
+        let (rpc, cookie, datadir) = cookie_gateway(&node);
+        rpc.credentials().unwrap();
+        std::fs::write(&cookie, "__cookie__:b").unwrap();
+        let result = ping(&rpc);
+        std::fs::remove_dir_all(datadir).unwrap();
+        assert!(
+            matches!(&result, Err(AnalysisError::EnvironmentUnavailable(m)) if m.starts_with("getblockcount: 401")),
+            "a 401 that persists must name the method: {result:?}"
+        );
+        assert_eq!(node.seen(), vec![AUTH_A, AUTH_B]);
+    }
+
+    #[test]
+    fn cookie_file_auth_is_cached_and_reread_on_401() {
+        let node = FakeNode::start(Some(AUTH_A));
+        let dir = temp_dir("cookie-file");
+        let cookie = dir.join("custom.cookie");
+        std::fs::write(&cookie, "__cookie__:a").unwrap();
+        let url = format!("http://127.0.0.1:{}", node.port);
+        let rpc = BitcoinCoreRpc::from_url_auth(&url, RpcAuth::CookieFile(cookie.clone())).unwrap();
+        ping(&rpc).unwrap();
+        std::fs::write(&cookie, "__cookie__:b").unwrap();
+        node.accept_only(AUTH_B);
+        let after = ping(&rpc);
+        std::fs::remove_dir_all(dir).unwrap();
+        assert!(
+            after.is_ok(),
+            "retry with the rewritten cookie file must succeed: {after:?}"
+        );
+        assert_eq!(node.seen(), vec![AUTH_A, AUTH_A, AUTH_B]);
+    }
+
+    #[test]
+    fn an_rpc_error_is_not_retried_even_with_a_new_cookie_on_disk() {
+        let node = FakeNode::start(None);
+        let (rpc, cookie, datadir) = cookie_gateway(&node);
+        rpc.credentials().unwrap();
+        std::fs::write(&cookie, "__cookie__:b").unwrap();
+        node.answer_rpc_errors();
+        let result = ping(&rpc);
+        std::fs::remove_dir_all(datadir).unwrap();
+        assert!(
+            matches!(&result, Err(AnalysisError::EnvironmentUnavailable(m)) if m == "getblockcount: No such transaction"),
+            "the node's RPC error must surface: {result:?}"
+        );
+        assert_eq!(node.seen(), vec![AUTH_A]);
+    }
+
+    #[test]
+    fn unauthorized_with_the_cookie_gone_keeps_the_401() {
+        let node = FakeNode::start(Some("nobody"));
+        let (rpc, cookie, datadir) = cookie_gateway(&node);
+        rpc.credentials().unwrap();
+        std::fs::remove_file(&cookie).unwrap();
+        let result = ping(&rpc);
+        std::fs::remove_dir_all(datadir).unwrap();
+        assert!(
+            matches!(&result, Err(AnalysisError::EnvironmentUnavailable(m)) if m.starts_with("getblockcount: 401")),
+            "a failed re-read must not hide the node's 401: {result:?}"
+        );
+        assert_eq!(node.seen(), vec![AUTH_A]);
+    }
+
+    #[test]
+    fn unauthorized_with_an_unchanged_cookie_is_not_resent() {
+        let node = FakeNode::start(Some("nobody"));
+        let (rpc, _cookie, datadir) = cookie_gateway(&node);
+        let result = ping(&rpc);
+        std::fs::remove_dir_all(datadir).unwrap();
+        assert!(result.is_err());
+        assert_eq!(node.seen(), vec![AUTH_A]);
+    }
+
+    #[test]
+    fn unauthorized_with_explicit_credentials_is_not_retried() {
+        // A readable cookie the node would accept must not rescue explicit credentials.
+        let node = FakeNode::start(Some(AUTH_A));
+        let datadir = temp_dir("explicit-auth");
+        std::fs::create_dir_all(datadir.join("regtest")).unwrap();
+        std::fs::write(datadir.join("regtest").join(".cookie"), "__cookie__:a").unwrap();
+        let mut config = cookie_config(datadir.clone(), "regtest");
+        config.rpcport = node.port;
+        config.rpcuser = Some("u".into());
+        config.rpcpassword = Some("p".into());
+        let result = ping(&BitcoinCoreRpc::new(config).unwrap());
+        std::fs::remove_dir_all(datadir).unwrap();
+        assert!(result.is_err());
+        assert_eq!(node.seen(), vec![AUTH_USERPASS]);
+    }
+
+    #[test]
+    fn gettxout_is_chunked_and_a_failed_chunk_only_fails_its_outputs() {
+        let txid = Txid::all_zeros();
+        let outpoints: Vec<OutPoint> = (0..250).map(|vout| OutPoint::new(txid, vout)).collect();
+        let mut chunks = Vec::new();
+        let answers = utxo_set_answers(&outpoints, |params: &[Vec<Value>]| {
+            chunks.push(params.len());
+            assert!(
+                params.iter().all(|p| p[2] == json!(false)),
+                "mempool spends must not count: {params:?}"
+            );
+            if params[0][1] == json!(RPC_BATCH_SIZE) {
+                return Err(AnalysisError::EnvironmentUnavailable("timeout".into()));
+            }
+            Ok(params
+                .iter()
+                .map(|p| Ok((p[1].as_u64() != Some(0)).then(|| json!({}))))
+                .collect())
+        });
+        assert_eq!(chunks, [100, 100, 50]);
+        assert_eq!(answers.len(), 250);
+        for (op, answer) in answers {
+            match op.vout {
+                100..=199 => assert!(answer.is_err(), "{op}"),
+                0 => assert_eq!(answer, Ok(false), "{op}"),
+                _ => assert_eq!(answer, Ok(true), "{op}"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_failed_chunk_only_fails_its_own_items() {
+        let items: Vec<u32> = (0..5).collect();
+        let answers = per_chunk(&items, 2, |chunk| {
+            if chunk.contains(&2) {
+                Err(AnalysisError::EnvironmentUnavailable("timeout".into()))
+            } else {
+                Ok(chunk.iter().map(|&i| Ok(i * 10)).collect())
+            }
+        });
+        let shape: Vec<(u32, Option<u32>)> = answers
+            .into_iter()
+            .map(|(item, answer)| (item, answer.ok()))
+            .collect();
+        assert_eq!(
+            shape,
+            [
+                (0, Some(0)),
+                (1, Some(10)),
+                (2, None),
+                (3, None),
+                (4, Some(40))
+            ]
+        );
+    }
+
+    #[test]
+    fn a_per_call_error_names_its_method() {
+        let envelope = JsonRpcBatchEnvelope::<u32> {
+            id: 0,
+            result: None,
+            error: Some(JsonRpcError {
+                code: None,
+                message: "Work queue depth exceeded".into(),
+            }),
+        };
+        let error = batch_answer("gettxout", envelope).expect_err("error answer");
+        assert_eq!(
+            error,
+            AnalysisError::EnvironmentUnavailable("gettxout: Work queue depth exceeded".into())
+        );
+    }
+
+    #[test]
+    fn an_error_body_without_a_code_still_surfaces_its_message() {
+        let error = AnalysisError::from(super::rpc_error_from_body(
+            reqwest::StatusCode::INTERNAL_SERVER_ERROR,
+            r#"{"result": null, "error": {"message": "proxy says no"}}"#,
+            "test",
+        ));
+        assert!(error.to_string().contains("proxy says no"), "{error}");
+    }
+
+    #[test]
+    fn a_busy_node_while_creating_the_scan_wallet_fails_the_scan() {
+        let error = super::history_unavailable(super::rpc_error_from_body(
+            reqwest::StatusCode::SERVICE_UNAVAILABLE,
+            "Work queue depth exceeded\n",
+            "createwallet",
+        ));
+        assert_eq!(
+            error,
+            AnalysisError::EnvironmentUnavailable(
+                "createwallet: 503 Service Unavailable: Work queue depth exceeded".into()
+            )
+        );
+    }
+
+    fn classify(body: &str) -> AnalysisError {
+        super::history_unavailable(super::rpc_error_from_body(
+            reqwest::StatusCode::INTERNAL_SERVER_ERROR,
+            body,
+            "createwallet",
+        ))
+    }
+
+    #[test]
+    fn a_node_that_cannot_run_the_scan_wallet_gives_history_unavailable() {
+        for code in [-32601, -4] {
+            let error = classify(&format!(
+                r#"{{"result": null, "error": {{"code": {code}, "message": "no wallet"}}}}"#
+            ));
+            assert_eq!(
+                error,
+                AnalysisError::HistoryUnavailable("createwallet: no wallet".into()),
+                "{code}"
+            );
+        }
+    }
+
+    #[test]
+    fn other_node_errors_while_creating_the_scan_wallet_fail_the_scan() {
+        for body in [
+            r#"{"result": null, "error": {"code": -28, "message": "Loading wallet..."}}"#,
+            r#"{"result": null, "error": {"message": "no code"}}"#,
+        ] {
+            match classify(body) {
+                AnalysisError::EnvironmentUnavailable(message) => {
+                    assert!(message.starts_with("createwallet: "), "{message}")
+                }
+                other => panic!("{body}: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn only_a_missing_wallet_rpc_makes_importdescriptors_unserved_history() {
+        let classify = |body: &str| {
+            super::import_call_error(super::rpc_error_from_body(
+                reqwest::StatusCode::INTERNAL_SERVER_ERROR,
+                body,
+                "importdescriptors",
+            ))
+        };
+        let missing = classify(
+            r#"{"result": null, "error": {"code": -32601, "message": "Method not found"}}"#,
+        );
+        assert_eq!(
+            missing,
+            AnalysisError::HistoryUnavailable("importdescriptors: Method not found".into())
+        );
+        let busy = classify(
+            r#"{"result": null, "error": {"code": -4, "message": "Wallet is currently rescanning"}}"#,
+        );
+        match busy {
+            AnalysisError::EnvironmentUnavailable(message) => {
+                assert_eq!(message, "importdescriptors: Wallet is currently rescanning")
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_403_on_any_method_names_the_method() {
+        for method in ["listunspent", "getrawtransaction", "createwallet"] {
+            let error = AnalysisError::from(super::rpc_error_from_body(
+                reqwest::StatusCode::FORBIDDEN,
+                "",
+                method,
+            ));
+            assert_eq!(
+                error.to_string(),
+                format!("{method}: forbidden by the node (rpcwhitelist or rpcallowip)")
+            );
+        }
+    }
+
+    #[test]
+    fn a_forbidden_batch_names_its_method() {
+        use stealth_model::gateway::BlockchainGateway;
+        let rpc = fake_node("getrawtransaction", serde_json::Value::Null);
+        let txid: Txid = TXID.parse().unwrap();
+        let error = rpc.get_transactions(&[txid]).expect_err("forbidden");
+        assert_eq!(
+            error.to_string(),
+            "getrawtransaction: forbidden by the node (rpcwhitelist or rpcallowip)"
+        );
+    }
+
+    #[test]
+    fn a_node_error_names_its_method() {
+        let error = AnalysisError::from(super::rpc_error_from_body(
+            reqwest::StatusCode::INTERNAL_SERVER_ERROR,
+            r#"{"result": null, "error": {"code": -28, "message": "Loading wallet..."}}"#,
+            "listunspent",
+        ));
+        assert_eq!(
+            error.to_string(),
+            "environment unavailable: listunspent: Loading wallet..."
+        );
+    }
+
+    #[test]
+    fn an_undecodable_reply_names_the_method_and_shows_the_body() {
+        use stealth_model::gateway::BlockchainGateway;
+        let rpc = fake_node("getdescriptorinfo", json!("<html>proxy error</html>"));
+        let message = rpc
+            .normalize_descriptor(&format!("addr({ADDR})"))
+            .expect_err("not JSON")
+            .to_string();
+        assert!(message.contains("getdescriptorinfo: "), "{message}");
+        assert!(message.contains("<html>proxy error</html>"), "{message}");
+    }
+
+    #[test]
+    fn a_long_reply_body_is_cut() {
+        let body = "x".repeat(10_000);
+        let message = AnalysisError::from(super::rpc_error_from_body(
+            reqwest::StatusCode::BAD_GATEWAY,
+            &body,
+            "listunspent",
+        ))
+        .to_string();
+        assert!(message.len() < 400, "{}", message.len());
+    }
+
+    #[test]
+    fn a_reply_with_neither_result_nor_error_names_the_method() {
+        use stealth_model::gateway::BlockchainGateway;
+        let rpc = fake_node(
+            "getdescriptorinfo",
+            json!(r#"{"error": null, "id": "stealth-rust"}"#),
+        );
+        let error = rpc
+            .normalize_descriptor(&format!("addr({ADDR})"))
+            .expect_err("empty reply");
+        assert_eq!(
+            error.to_string(),
+            "environment unavailable: getdescriptorinfo: rpc returned neither result nor error"
+        );
+    }
+
+    #[test]
+    fn a_null_result_is_a_reply_the_callers_type_decides() {
+        let rpc = fake_node(
+            "setlabel",
+            json!(r#"{"result": null, "error": null, "id": "stealth-rust"}"#),
+        );
+        rpc.call::<()>(None, "setlabel", Vec::new())
+            .expect("a null result decodes into ()");
+        let value = rpc
+            .call::<Option<serde_json::Value>>(None, "setlabel", Vec::new())
+            .expect("a null result decodes into Option");
+        assert_eq!(value, None);
+        let error = rpc
+            .call::<Vec<String>>(None, "setlabel", Vec::new())
+            .expect_err("a null result is not a list");
+        assert!(
+            error
+                .to_string()
+                .starts_with("environment unavailable: setlabel: rpc result: "),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_short_batch_reply_names_the_method() {
+        use stealth_model::gateway::BlockchainGateway;
+        let rpc = fake_node("getrawtransaction", json!("[]"));
+        let txid: Txid = TXID.parse().unwrap();
+        let error = rpc.get_transactions(&[txid]).expect_err("short batch");
+        assert_eq!(
+            error.to_string(),
+            "environment unavailable: getrawtransaction: rpc batch returned 0 responses for 1 requests"
+        );
+    }
+
+    #[test]
+    fn an_unreachable_node_names_the_method_and_never_the_password() {
+        use stealth_model::gateway::BlockchainGateway;
+        let rpc = BitcoinCoreRpc::from_url(
+            "http://alice:s3cret@127.0.0.1:1",
+            Some("alice".into()),
+            Some("s3cret".into()),
+        )
+        .unwrap();
+        let single = rpc
+            .normalize_descriptor(&format!("addr({ADDR})"))
+            .expect_err("nothing listens on port 1")
+            .to_string();
+        let txid: Txid = TXID.parse().unwrap();
+        let batch = rpc
+            .get_transactions(&[txid])
+            .expect_err("nothing listens on port 1")
+            .to_string();
+        for (message, method) in [(single, "getdescriptorinfo"), (batch, "getrawtransaction")] {
+            assert!(
+                message.contains(&format!("{method}: could not reach the node: ")),
+                "{message}"
+            );
+            assert!(!message.contains("s3cret"), "{message}");
+        }
+    }
+
+    #[test]
+    fn a_403_with_a_body_keeps_it() {
+        let forbidden = |body: &str| {
+            AnalysisError::from(super::rpc_error_from_body(
+                reqwest::StatusCode::FORBIDDEN,
+                body,
+                "listunspent",
+            ))
+            .to_string()
+        };
+        assert_eq!(
+            forbidden("  denied by proxy\n"),
+            "listunspent: forbidden by the node (rpcwhitelist or rpcallowip): denied by proxy"
+        );
+        assert_eq!(
+            forbidden(""),
+            "listunspent: forbidden by the node (rpcwhitelist or rpcallowip)"
+        );
+    }
+}

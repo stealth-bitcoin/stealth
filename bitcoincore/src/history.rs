@@ -1,0 +1,1325 @@
+//! Wallet history: paged listtransactions, listunspent, their ancestors and the size check.
+
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::sync::atomic::Ordering;
+
+use bitcoin::Txid;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use stealth_model::descriptor::is_ranged;
+use stealth_model::error::AnalysisError;
+use stealth_model::gateway::{
+    BlockchainGateway, DescriptorType, LeftOut, ResolvedDescriptor, TxFetchResults, Utxo,
+    WalletHistory, WalletTxCategory, WalletTxEntry,
+};
+use stealth_model::scan::HistoryLimit;
+
+use crate::decode::{depth, node_amount, parse_address, parse_txid};
+use crate::rpc::{BitcoinCoreRpc, JsonRpcError, RpcError, RPC_METHOD_NOT_FOUND};
+
+impl BitcoinCoreRpc {
+    pub(crate) fn load_history_for_wallet(
+        &self,
+        wallet_name: &str,
+    ) -> Result<WalletHistory, AnalysisError> {
+        let (mut wallet_txs, mut left_out) = self.list_transactions(wallet_name)?;
+        let (mut utxos, conflicted_utxos) = self.list_unspent(wallet_name)?;
+        left_out.conflicted.extend(conflicted_utxos);
+        let confirmed: HashSet<Txid> = wallet_txs
+            .iter()
+            .filter(|entry| entry.confirmations > 0)
+            .map(|entry| entry.txid)
+            .chain(utxos.iter().filter(|u| u.confirmations > 0).map(|u| u.txid))
+            .collect();
+        let mut txids = wallet_txs
+            .iter()
+            .map(|entry| entry.txid)
+            .collect::<HashSet<_>>();
+        txids.extend(utxos.iter().map(|utxo| utxo.txid));
+
+        // Level-order, batched, bounded by max_ancestor_depth (depth 0 is
+        // the wallet's own transactions; those must resolve, ancestors the
+        // node cannot find are skipped).
+        let mut transactions = HashMap::new();
+        let mut frontier: Vec<Txid> = txids.into_iter().collect();
+        let mut depth = 0u32;
+        loop {
+            frontier.retain(|txid| !transactions.contains_key(txid));
+            if frontier.is_empty() {
+                break;
+            }
+            let mut next = HashSet::new();
+            let mut fetched_txs = self.decode_transactions(&frontier)?;
+            if depth == 0 {
+                fetched_txs = self.refetch_missing(fetched_txs, &confirmed)?;
+            }
+            for (txid, fetched) in fetched_txs {
+                let tx = match fetched {
+                    Ok(tx) => tx,
+                    // Replaced, double-spent, expired, evicted, never broadcast, or a child of one.
+                    Err(AnalysisError::TransactionNotFound(_))
+                        if depth == 0 && !confirmed.contains(&txid) =>
+                    {
+                        left_out.unavailable.insert(txid);
+                        continue;
+                    }
+                    Err(error) if depth == 0 => return Err(error),
+                    Err(_) => continue,
+                };
+                if depth < self.max_ancestor_depth {
+                    for input in tx.vin.iter().filter(|input| !input.coinbase) {
+                        next.insert(input.previous_txid);
+                    }
+                }
+                transactions.insert(txid, tx);
+            }
+            if depth >= self.max_ancestor_depth {
+                break;
+            }
+            frontier = next.into_iter().collect();
+            depth += 1;
+        }
+        wallet_txs.retain(|entry| !left_out.unavailable.contains(&entry.txid));
+        utxos.retain(|utxo| !left_out.unavailable.contains(&utxo.txid));
+
+        Ok(WalletHistory {
+            wallet_txs,
+            utxos,
+            transactions,
+            internal_addresses: HashSet::new(),
+            derived_addresses: HashSet::new(),
+            ranged_addresses: HashSet::new(),
+            left_out,
+        })
+    }
+
+    /// The wallet's entries, except those left out of the history, and why those were.
+    pub(crate) fn list_transactions(
+        &self,
+        wallet_name: &str,
+    ) -> Result<(Vec<WalletTxEntry>, LeftOut), AnalysisError> {
+        // A block landing mid-pagination shifts the skip windows; refetch once.
+        let tip = self.block_count()?;
+        let mut entries = self.fetch_transaction_pages(wallet_name)?;
+        if self.block_count()? != tip {
+            entries = self.fetch_transaction_pages(wallet_name)?;
+        }
+        Self::convert_list_transactions(entries)
+    }
+
+    fn convert_list_transactions(
+        entries: Vec<ListTransactionEntry>,
+    ) -> Result<(Vec<WalletTxEntry>, LeftOut), AnalysisError> {
+        let mut kept = Vec::new();
+        let mut left_out = LeftOut::default();
+        for entry in entries {
+            let txid = || parse_txid("listtransactions", &entry.txid);
+            // Core serves neither a tx a mempool one conflicts with nor an abandoned tx
+            // outside the wallet. replaced_by_txid stays after a replacement is gone,
+            // so only mempoolconflicts says the conflict is live.
+            let unconfirmed = depth(entry.confirmations) == 0;
+            let conflicts = &entry.mempoolconflicts;
+            let conflicts_with = entry
+                .replaced_by_txid
+                .as_ref()
+                .filter(|by| conflicts.contains(by))
+                .or(conflicts.first())
+                .map(String::as_str);
+            if is_conflicted(entry.confirmations) {
+                left_out.conflicted.insert(txid()?);
+            } else if unconfirmed && entry.category.as_deref() == Some("orphan") {
+                // Core marks it abandoned too; it is a coinbase from a stale block.
+                left_out.orphaned.insert(txid()?);
+            } else if unconfirmed && entry.abandoned == Some(true) {
+                left_out.abandoned.insert(txid()?);
+            } else if let (true, Some(by)) = (unconfirmed, conflicts_with) {
+                left_out
+                    .mempool_conflicted
+                    .insert(txid()?, parse_txid("listtransactions", by)?);
+            } else {
+                kept.push(Self::convert_list_transaction_entry(entry)?);
+            }
+        }
+        Ok((kept, left_out))
+    }
+
+    pub(crate) fn convert_list_transaction_entry(
+        entry: ListTransactionEntry,
+    ) -> Result<WalletTxEntry, AnalysisError> {
+        let category = match entry.category.as_deref() {
+            Some("send") => WalletTxCategory::Send,
+            Some("receive") => WalletTxCategory::Receive,
+            _ => WalletTxCategory::Unknown,
+        };
+        // A send's address is the counterparty's; every other entry's is ours.
+        let address = match (entry.address.as_deref(), category) {
+            (None, _) => None,
+            (Some(s), WalletTxCategory::Send) => s.parse().ok(),
+            (Some(s), _) => Some(parse_address("listtransactions", s, || {
+                format!("entry of tx {}", entry.txid)
+            })?),
+        };
+        // Core reports sends as negative; the entry carries the magnitude.
+        let btc = match category {
+            WalletTxCategory::Send => entry.amount.abs(),
+            _ => entry.amount,
+        };
+        Ok(WalletTxEntry {
+            txid: parse_txid("listtransactions", &entry.txid)?,
+            address,
+            category,
+            amount: node_amount("listtransactions", btc, || {
+                format!("entry of tx {}", entry.txid)
+            })?,
+            confirmations: depth(entry.confirmations),
+            blockheight: entry.blockheight.unwrap_or_default(),
+        })
+    }
+
+    fn fetch_transaction_pages(
+        &self,
+        wallet_name: &str,
+    ) -> Result<Vec<ListTransactionEntry>, AnalysisError> {
+        // A page size of 0 would never terminate the loop.
+        let page_size = self.tx_page_size.max(1);
+        let mut pages = Vec::new();
+        let mut skip = 0usize;
+        loop {
+            let page = self.call::<Vec<ListTransactionEntry>>(
+                Some(wallet_name),
+                "listtransactions",
+                vec![json!("*"), json!(page_size), json!(skip), json!(true)],
+            )?;
+            let page_len = page.len();
+            pages.push(page);
+            if page_len < page_size {
+                break;
+            }
+            skip += page_len;
+        }
+        // skip walks newest-to-oldest; reverse to keep global oldest-first order.
+        pages.reverse();
+        Ok(pages.into_iter().flatten().collect())
+    }
+
+    /// Unconfirmed wallet txs the node did not have are asked for once more,
+    /// after checking its mempool has loaded: until then every unconfirmed tx
+    /// reads as not found, and loading may finish during the first fetch.
+    fn refetch_missing(
+        &self,
+        fetched: TxFetchResults,
+        confirmed: &HashSet<Txid>,
+    ) -> Result<TxFetchResults, AnalysisError> {
+        let missing: Vec<Txid> = fetched
+            .iter()
+            .filter(|(txid, result)| {
+                matches!(result, Err(AnalysisError::TransactionNotFound(_)))
+                    && !confirmed.contains(txid)
+            })
+            .map(|(txid, _)| *txid)
+            .collect();
+        if missing.is_empty() {
+            return Ok(fetched);
+        }
+        if self.mempool_loaded()? == Some(false) {
+            return Err(AnalysisError::EnvironmentUnavailable(
+                "the node is still loading its mempool; scan again once it has finished".into(),
+            ));
+        }
+        let mut again: HashMap<Txid, _> = self.decode_transactions(&missing)?.into_iter().collect();
+        Ok(fetched
+            .into_iter()
+            .map(|(txid, result)| match again.remove(&txid) {
+                Some(retried) => (txid, retried),
+                None => (txid, result),
+            })
+            .collect())
+    }
+
+    /// Whether the node has finished loading its mempool from disk; `None`
+    /// when it will not tell (no such RPC, or not allowed).
+    fn mempool_loaded(&self) -> Result<Option<bool>, AnalysisError> {
+        match self.call_rpc::<Value>(None, "getmempoolinfo", Vec::new()) {
+            Ok(info) => Ok(Some(info["loaded"] != json!(false))),
+            Err(RpcError::Node(
+                _,
+                JsonRpcError {
+                    code: Some(RPC_METHOD_NOT_FOUND),
+                    ..
+                },
+            ))
+            | Err(RpcError::Other(AnalysisError::RpcForbidden { .. })) => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    fn block_count(&self) -> Result<u64, AnalysisError> {
+        self.call::<u64>(None, "getblockcount", Vec::new())
+    }
+
+    fn list_unspent(
+        &self,
+        wallet_name: &str,
+    ) -> Result<(Vec<Utxo>, BTreeSet<Txid>), AnalysisError> {
+        let utxos = self.call::<Vec<ListUnspentEntry>>(
+            Some(wallet_name),
+            "listunspent",
+            vec![json!(0), json!(9_999_999)],
+        )?;
+        Self::convert_list_unspent(utxos)
+    }
+
+    fn convert_list_unspent(
+        utxos: Vec<ListUnspentEntry>,
+    ) -> Result<(Vec<Utxo>, BTreeSet<Txid>), AnalysisError> {
+        let mut kept = Vec::new();
+        let mut conflicted = BTreeSet::new();
+        for utxo in utxos {
+            if is_conflicted(utxo.confirmations) {
+                conflicted.insert(parse_txid("listunspent", &utxo.txid)?);
+            } else {
+                kept.push(Self::convert_list_unspent_entry(utxo)?);
+            }
+        }
+        Ok((kept, conflicted))
+    }
+
+    pub(crate) fn convert_list_unspent_entry(
+        utxo: ListUnspentEntry,
+    ) -> Result<Utxo, AnalysisError> {
+        let place = || format!("output {}:{}", utxo.txid, utxo.vout);
+        let address = utxo
+            .address
+            .as_deref()
+            .map(|s| parse_address("listunspent", s, place))
+            .transpose()?;
+        Ok(Utxo {
+            txid: parse_txid("listunspent", &utxo.txid)?,
+            vout: utxo.vout,
+            script_type: address
+                .as_ref()
+                .map(DescriptorType::infer_from_address)
+                .unwrap_or(DescriptorType::Unknown),
+            address,
+            amount: node_amount("listunspent", utxo.amount, place)?,
+            confirmations: depth(utxo.confirmations),
+        })
+    }
+
+    // Read wallet history and seed the ownership address sets from every
+    // descriptor so `is_ours()` recognises the wallet's own addresses.
+    pub(crate) fn finish_descriptor_scan(
+        &self,
+        wallet_name: &str,
+        descriptors: &[ResolvedDescriptor],
+    ) -> Result<WalletHistory, AnalysisError> {
+        let mut history = self.load_history_for_wallet(wallet_name)?;
+
+        let mut internal_addresses = HashSet::new();
+        let mut derived_addresses = HashSet::new();
+        let mut ranged_addresses = HashSet::new();
+        for desc in descriptors {
+            let addrs = self.derive_addresses(desc)?;
+            if desc.internal {
+                internal_addresses.extend(addrs.iter().cloned());
+            }
+            if is_ranged(&desc.desc) {
+                ranged_addresses.extend(addrs.iter().cloned());
+            }
+            derived_addresses.extend(addrs);
+        }
+        history.internal_addresses = internal_addresses;
+        history.derived_addresses = derived_addresses;
+        history.ranged_addresses = ranged_addresses;
+
+        Ok(history)
+    }
+
+    // A large history fetched grows Core's memory past what unloadwallet returns.
+    pub(crate) fn check_history_size(
+        &self,
+        wallet_name: &str,
+        limit: &HistoryLimit,
+    ) -> Result<(), AnalysisError> {
+        if limit.max_txs.is_none() {
+            return Ok(());
+        }
+        let info = match self.call_rpc::<Value>(Some(wallet_name), "getwalletinfo", Vec::new()) {
+            Ok(info) => info,
+            // A user the node will not tell the count goes on unchecked.
+            Err(RpcError::Node(
+                _,
+                JsonRpcError {
+                    code: Some(RPC_METHOD_NOT_FOUND),
+                    ..
+                },
+            ))
+            | Err(RpcError::Other(AnalysisError::RpcForbidden { .. })) => {
+                if !self.count_refused.swap(true, Ordering::Relaxed) {
+                    (self.warn)(
+                        "the node refused getwalletinfo, so the history limit is not checked; \
+                         allow getwalletinfo for this RPC user to have it checked",
+                    );
+                }
+                return Ok(());
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let tx_count = info["txcount"].as_u64().ok_or_else(|| {
+            AnalysisError::EnvironmentUnavailable("getwalletinfo: no txcount in the reply".into())
+        })?;
+        limit.check(tx_count)
+    }
+}
+
+/// Core reports a conflicted wallet tx, one that conflicts with another
+/// transaction or depends on one that does, at negative depth.
+fn is_conflicted(confirmations: Option<i64>) -> bool {
+    confirmations.is_some_and(|count| count < 0)
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct ListTransactionEntry {
+    txid: String,
+    address: Option<String>,
+    category: Option<String>,
+    amount: f64,
+    confirmations: Option<i64>,
+    blockheight: Option<u32>,
+    abandoned: Option<bool>,
+    replaced_by_txid: Option<String>,
+    #[serde(default)]
+    mempoolconflicts: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct ListUnspentEntry {
+    txid: String,
+    vout: u32,
+    address: Option<String>,
+    amount: f64,
+    confirmations: Option<i64>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{BitcoinCoreRpc, ListTransactionEntry, ListUnspentEntry};
+    use crate::test_support::{
+        answering_node, assert_names_call_and_txid, serve_node, tx_entry, unspent_entry, ADDR,
+        IN_MEMPOOL, ORIGINAL, REPLACEMENT, TXID,
+    };
+    use bitcoin::{Amount, Txid};
+    use serde_json::{json, Value};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Arc, Mutex};
+    use stealth_model::error::AnalysisError;
+    use stealth_model::error::HistoryOf;
+    use stealth_model::gateway::{ResolvedDescriptor, WalletTxCategory};
+    use stealth_model::scan::HistoryLimit;
+
+    #[test]
+    fn a_conflicted_listtransactions_entry_is_left_out_and_named() {
+        let page: Vec<ListTransactionEntry> = serde_json::from_value(json!([
+            {
+                "address": ADDR, "amount": 0.01, "category": "receive", "confirmations": 2,
+                "blockheight": 111, "txid": TXID, "vout": 0, "walletconflicts": [],
+            },
+            {
+                "address": ADDR, "amount": -0.001, "bip125-replaceable": "yes",
+                "category": "send", "confirmations": -1, "fee": -0.0000141,
+                "replaced_by_txid": REPLACEMENT, "trusted": false, "txid": ORIGINAL,
+                "vout": 0, "walletconflicts": [REPLACEMENT],
+            },
+            {
+                "address": ADDR, "amount": -0.001, "category": "send", "confirmations": 1,
+                "blockheight": 112, "fee": -0.0000282, "txid": REPLACEMENT, "vout": 0,
+                "walletconflicts": [ORIGINAL],
+            },
+            {
+                "address": ADDR, "amount": 0.002, "category": "receive", "confirmations": 0,
+                "trusted": false, "txid": IN_MEMPOOL, "vout": 0, "walletconflicts": [],
+            },
+        ]))
+        .expect("a negative confirmation count must parse");
+        let (kept, left_out) = BitcoinCoreRpc::convert_list_transactions(page).unwrap();
+        assert_eq!(
+            left_out.conflicted.into_iter().collect::<Vec<_>>(),
+            vec![ORIGINAL.parse::<Txid>().unwrap()]
+        );
+        let kept: Vec<_> = kept
+            .iter()
+            .map(|e| (e.txid.to_string(), e.confirmations, e.blockheight))
+            .collect();
+        assert_eq!(
+            kept,
+            vec![
+                (TXID.to_owned(), 2, 111),
+                (REPLACEMENT.to_owned(), 1, 112),
+                (IN_MEMPOOL.to_owned(), 0, 0),
+            ]
+        );
+    }
+
+    #[test]
+    fn replaced_and_abandoned_unconfirmed_entries_are_left_out_and_named() {
+        let page: Vec<ListTransactionEntry> = serde_json::from_value(json!([
+            {
+                "address": ADDR, "amount": -0.001, "bip125-replaceable": "yes",
+                "category": "send", "confirmations": 0, "abandoned": false,
+                "replaced_by_txid": REPLACEMENT, "trusted": false, "txid": ORIGINAL,
+                "vout": 0, "walletconflicts": [REPLACEMENT], "mempoolconflicts": [REPLACEMENT],
+            },
+            {
+                "address": ADDR, "amount": -0.001, "category": "send", "confirmations": 0,
+                "abandoned": false, "replaces_txid": ORIGINAL, "trusted": true,
+                "txid": REPLACEMENT, "vout": 0, "walletconflicts": [ORIGINAL],
+            },
+            {
+                "address": ADDR, "amount": -0.001, "category": "send", "confirmations": 0,
+                "abandoned": true, "trusted": false, "txid": IN_MEMPOOL, "vout": 0,
+                "walletconflicts": [],
+            },
+            {
+                "address": ADDR, "amount": 0.01, "category": "receive", "confirmations": 0,
+                "abandoned": false, "trusted": false, "txid": TXID, "vout": 0,
+                "walletconflicts": [],
+            },
+        ]))
+        .unwrap();
+        let (kept, left_out) = BitcoinCoreRpc::convert_list_transactions(page).unwrap();
+        let txid = |s: &str| s.parse::<Txid>().unwrap();
+        assert_eq!(
+            left_out.mempool_conflicted.into_iter().collect::<Vec<_>>(),
+            vec![(txid(ORIGINAL), txid(REPLACEMENT))]
+        );
+        assert_eq!(
+            left_out.abandoned.into_iter().collect::<Vec<_>>(),
+            vec![txid(IN_MEMPOOL)]
+        );
+        assert!(left_out.conflicted.is_empty());
+        let kept: Vec<_> = kept.iter().map(|e| e.txid).collect();
+        assert_eq!(kept, vec![txid(REPLACEMENT), txid(TXID)]);
+    }
+
+    fn unconfirmed_send(
+        txid: &str,
+        replaced_by: Option<&str>,
+        mempool_conflicts: &[&str],
+        abandoned: bool,
+    ) -> Value {
+        json!({
+            "address": ADDR, "amount": -0.001, "category": "send", "confirmations": 0,
+            "abandoned": abandoned, "replaced_by_txid": replaced_by,
+            "mempoolconflicts": mempool_conflicts, "txid": txid, "vout": 0,
+        })
+    }
+
+    #[test]
+    fn a_coinbase_from_a_block_no_longer_in_the_chain_counts_as_orphaned_not_abandoned() {
+        let page: Vec<ListTransactionEntry> = serde_json::from_value(json!([{
+            "address": ADDR, "amount": 50.0, "category": "orphan", "confirmations": 0,
+            "abandoned": true, "generated": true, "mempoolconflicts": [],
+            "blockhash": TXID, "blockheight": 111, "txid": ORIGINAL, "vout": 0,
+            "walletconflicts": [],
+        }]))
+        .unwrap();
+        let (kept, left_out) = BitcoinCoreRpc::convert_list_transactions(page).unwrap();
+        assert!(kept.is_empty());
+        assert!(left_out.abandoned.is_empty());
+        assert_eq!(
+            left_out.orphaned.into_iter().collect::<Vec<_>>(),
+            vec![ORIGINAL.parse::<Txid>().unwrap()]
+        );
+    }
+
+    #[test]
+    fn an_abandoned_entry_with_a_replacement_counts_as_abandoned() {
+        let page: Vec<ListTransactionEntry> = serde_json::from_value(json!([unconfirmed_send(
+            ORIGINAL,
+            Some(REPLACEMENT),
+            &[REPLACEMENT],
+            true
+        )]))
+        .unwrap();
+        let (kept, left_out) = BitcoinCoreRpc::convert_list_transactions(page).unwrap();
+        assert!(kept.is_empty());
+        assert!(left_out.mempool_conflicted.is_empty());
+        assert_eq!(
+            left_out.abandoned.into_iter().collect::<Vec<_>>(),
+            vec![ORIGINAL.parse::<Txid>().unwrap()]
+        );
+    }
+
+    #[test]
+    fn a_tx_bumped_twice_names_the_tx_in_the_mempool() {
+        // Both earlier versions conflict with the last one, the only one in the mempool.
+        let page: Vec<ListTransactionEntry> = serde_json::from_value(json!([
+            unconfirmed_send(ORIGINAL, Some(REPLACEMENT), &[IN_MEMPOOL], false),
+            unconfirmed_send(REPLACEMENT, Some(IN_MEMPOOL), &[IN_MEMPOOL], false),
+            unconfirmed_send(IN_MEMPOOL, None, &[], false),
+        ]))
+        .unwrap();
+        let (kept, left_out) = BitcoinCoreRpc::convert_list_transactions(page).unwrap();
+        let txid = |s: &str| s.parse::<Txid>().unwrap();
+        assert_eq!(
+            kept.iter().map(|e| e.txid).collect::<Vec<_>>(),
+            [txid(IN_MEMPOOL)]
+        );
+        let mut conflicts: Vec<_> = left_out.mempool_conflicted.into_iter().collect();
+        conflicts.sort();
+        let mut expected = vec![
+            (txid(ORIGINAL), txid(IN_MEMPOOL)),
+            (txid(REPLACEMENT), txid(IN_MEMPOOL)),
+        ];
+        expected.sort();
+        assert_eq!(conflicts, expected);
+    }
+
+    #[test]
+    fn a_replaced_by_txid_without_a_mempool_conflict_is_kept() {
+        // Core keeps replaced_by_txid on the original for good; back in the mempool, it is live.
+        let page: Vec<ListTransactionEntry> = serde_json::from_value(json!([unconfirmed_send(
+            ORIGINAL,
+            Some(REPLACEMENT),
+            &[],
+            false
+        )]))
+        .unwrap();
+        let (kept, left_out) = BitcoinCoreRpc::convert_list_transactions(page).unwrap();
+        assert_eq!(left_out, Default::default());
+        assert_eq!(kept.len(), 1);
+    }
+
+    #[test]
+    fn of_two_txs_naming_each_other_only_the_one_out_of_the_mempool_is_left_out() {
+        // The replacement was evicted and the original rebroadcast.
+        let page: Vec<ListTransactionEntry> = serde_json::from_value(json!([
+            unconfirmed_send(ORIGINAL, Some(REPLACEMENT), &[], false),
+            unconfirmed_send(REPLACEMENT, None, &[ORIGINAL], false),
+        ]))
+        .unwrap();
+        let (kept, left_out) = BitcoinCoreRpc::convert_list_transactions(page).unwrap();
+        let txid = |s: &str| s.parse::<Txid>().unwrap();
+        assert_eq!(
+            kept.iter().map(|e| e.txid).collect::<Vec<_>>(),
+            [txid(ORIGINAL)]
+        );
+        assert_eq!(
+            left_out.mempool_conflicted.into_iter().collect::<Vec<_>>(),
+            vec![(txid(REPLACEMENT), txid(ORIGINAL))]
+        );
+    }
+
+    #[test]
+    fn of_several_mempool_conflicts_the_wallets_own_replacement_is_named() {
+        // IN_MEMPOOL ("f5...") lists first; the bump the wallet made comes second.
+        let page: Vec<ListTransactionEntry> = serde_json::from_value(json!([unconfirmed_send(
+            ORIGINAL,
+            Some(REPLACEMENT),
+            &[IN_MEMPOOL, REPLACEMENT],
+            false
+        )]))
+        .unwrap();
+        let (_, left_out) = BitcoinCoreRpc::convert_list_transactions(page).unwrap();
+        let txid = |s: &str| s.parse::<Txid>().unwrap();
+        assert_eq!(
+            left_out.mempool_conflicted.into_iter().collect::<Vec<_>>(),
+            vec![(txid(ORIGINAL), txid(REPLACEMENT))]
+        );
+    }
+
+    #[test]
+    fn the_replacement_named_is_one_in_the_mempool_conflicts() {
+        // A stale replaced_by_txid names a tx no longer in the mempool.
+        let page: Vec<ListTransactionEntry> = serde_json::from_value(json!([unconfirmed_send(
+            ORIGINAL,
+            Some(REPLACEMENT),
+            &[IN_MEMPOOL],
+            false
+        )]))
+        .unwrap();
+        let (_, left_out) = BitcoinCoreRpc::convert_list_transactions(page).unwrap();
+        let txid = |s: &str| s.parse::<Txid>().unwrap();
+        assert_eq!(
+            left_out.mempool_conflicted.into_iter().collect::<Vec<_>>(),
+            vec![(txid(ORIGINAL), txid(IN_MEMPOOL))]
+        );
+    }
+
+    #[test]
+    fn a_receive_a_mempool_tx_conflicts_with_is_left_out_and_names_it() {
+        // The receiver of a bumped payment: no replaced_by_txid, only the sender has it.
+        let page: Vec<ListTransactionEntry> = serde_json::from_value(json!([
+            {
+                "address": ADDR, "amount": 0.001, "category": "receive", "confirmations": 0,
+                "abandoned": false, "mempoolconflicts": [REPLACEMENT], "trusted": false,
+                "txid": ORIGINAL, "vout": 0, "walletconflicts": [REPLACEMENT],
+            },
+            {
+                "address": ADDR, "amount": 0.001, "category": "receive", "confirmations": 0,
+                "mempoolconflicts": [], "trusted": false, "txid": REPLACEMENT, "vout": 0,
+                "walletconflicts": [ORIGINAL],
+            },
+        ]))
+        .unwrap();
+        let (kept, left_out) = BitcoinCoreRpc::convert_list_transactions(page).unwrap();
+        let txid = |s: &str| s.parse::<Txid>().unwrap();
+        assert_eq!(
+            left_out.mempool_conflicted.into_iter().collect::<Vec<_>>(),
+            vec![(txid(ORIGINAL), txid(REPLACEMENT))]
+        );
+        assert_eq!(
+            kept.iter().map(|e| e.txid).collect::<Vec<_>>(),
+            [txid(REPLACEMENT)]
+        );
+    }
+
+    #[test]
+    fn a_confirmed_entry_with_mempool_conflicts_is_kept() {
+        let page: Vec<ListTransactionEntry> = serde_json::from_value(json!([{
+            "address": ADDR, "amount": 0.001, "category": "receive", "confirmations": 2,
+            "blockheight": 110, "mempoolconflicts": [REPLACEMENT], "txid": ORIGINAL, "vout": 0,
+        }]))
+        .unwrap();
+        let (kept, left_out) = BitcoinCoreRpc::convert_list_transactions(page).unwrap();
+        assert_eq!(left_out, Default::default());
+        assert_eq!(kept.len(), 1);
+    }
+
+    #[test]
+    fn a_confirmed_entry_is_kept_whatever_its_flags() {
+        // Mined after all: the replacement lost, and a mined tx is no longer abandoned.
+        let page: Vec<ListTransactionEntry> = serde_json::from_value(json!([{
+            "address": ADDR, "amount": -0.001, "category": "send", "confirmations": 3,
+            "blockheight": 110, "abandoned": true, "replaced_by_txid": REPLACEMENT,
+            "txid": ORIGINAL, "vout": 0,
+        }]))
+        .unwrap();
+        let (kept, left_out) = BitcoinCoreRpc::convert_list_transactions(page).unwrap();
+        assert_eq!(left_out, Default::default());
+        assert_eq!(kept.len(), 1);
+    }
+
+    #[test]
+    fn a_conflicted_listunspent_entry_is_left_out_and_named() {
+        let utxos: Vec<ListUnspentEntry> = serde_json::from_value(json!([
+            {
+                "txid": ORIGINAL, "vout": 1, "address": ADDR, "amount": 0.0089859,
+                "confirmations": -1, "spendable": true, "solvable": true, "safe": false,
+            },
+            {
+                "txid": TXID, "vout": 0, "address": ADDR, "amount": 0.01,
+                "confirmations": 2, "spendable": true, "solvable": true, "safe": true,
+            },
+        ]))
+        .expect("a negative confirmation count must parse");
+        let (kept, conflicted) = BitcoinCoreRpc::convert_list_unspent(utxos).unwrap();
+        assert_eq!(
+            conflicted.into_iter().collect::<Vec<_>>(),
+            vec![ORIGINAL.parse::<Txid>().unwrap()]
+        );
+        let kept: Vec<_> = kept
+            .iter()
+            .map(|u| (u.txid.to_string(), u.confirmations))
+            .collect();
+        assert_eq!(kept, vec![(TXID.to_owned(), 2)]);
+    }
+
+    #[test]
+    fn the_wallet_history_names_a_conflicted_tx_only_listunspent_shows() {
+        let rpc = answering_node(vec![
+            ("getblockcount", json!(112)),
+            ("listtransactions", json!([])),
+            (
+                "listunspent",
+                json!([{
+                    "txid": ORIGINAL, "vout": 1, "address": ADDR, "amount": 0.0089859,
+                    "confirmations": -1, "spendable": true, "solvable": true, "safe": false,
+                }]),
+            ),
+        ]);
+        let history = rpc.load_history_for_wallet("alice").unwrap();
+        assert!(history.utxos.is_empty());
+        assert_eq!(
+            history.left_out.conflicted.into_iter().collect::<Vec<_>>(),
+            vec![ORIGINAL.parse::<Txid>().unwrap()]
+        );
+    }
+
+    /// A wallet listing one entry at `confirmations`, whose tx getrawtransaction
+    /// answers with `error`.
+    fn node_failing_to_serve(confirmations: i64, error: Value) -> BitcoinCoreRpc {
+        node_failing_to_serve_with(confirmations, error, json!([]))
+    }
+
+    /// Like [`node_failing_to_serve`], with `unspent` as the listunspent answer.
+    fn node_failing_to_serve_with(
+        confirmations: i64,
+        error: Value,
+        unspent: Value,
+    ) -> BitcoinCoreRpc {
+        serve_node(move |method| {
+            let result = match method {
+                "getblockcount" => json!(112),
+                "getmempoolinfo" => json!({ "loaded": true, "size": 0 }),
+                "listunspent" => unspent.clone(),
+                "listtransactions" => json!([{
+                    "address": ADDR, "amount": 0.001, "category": "receive",
+                    "confirmations": confirmations, "abandoned": false, "mempoolconflicts": [],
+                    "txid": ORIGINAL, "vout": 0,
+                }]),
+                "getrawtransaction" => {
+                    let batch = json!([{ "id": 0, "result": null, "error": error }]);
+                    return ("200 OK", batch.to_string());
+                }
+                other => panic!("unexpected call {other}"),
+            };
+            (
+                "200 OK",
+                json!({ "result": result, "error": null }).to_string(),
+            )
+        })
+    }
+
+    fn not_found() -> Value {
+        json!({ "code": -5, "message": "No such mempool or blockchain transaction." })
+    }
+
+    #[test]
+    fn an_unconfirmed_wallet_tx_the_node_no_longer_has_is_left_out_and_named() {
+        let history = node_failing_to_serve(0, not_found())
+            .load_history_for_wallet("bob")
+            .expect("an unconfirmed tx the node lacks must not fail the scan");
+        assert!(history.wallet_txs.is_empty());
+        assert_eq!(
+            history.left_out.unavailable.into_iter().collect::<Vec<_>>(),
+            vec![ORIGINAL.parse::<Txid>().unwrap()]
+        );
+    }
+
+    #[test]
+    fn the_outputs_of_an_unavailable_tx_leave_the_utxo_set_too() {
+        // listunspent still listed it, then it expired before the fetch.
+        let unspent = json!([{
+            "txid": ORIGINAL, "vout": 0, "address": ADDR, "amount": 0.001,
+            "confirmations": 0, "spendable": true, "solvable": true, "safe": false,
+        }]);
+        let history = node_failing_to_serve_with(0, not_found(), unspent)
+            .load_history_for_wallet("bob")
+            .expect("scan");
+        assert!(history.utxos.is_empty());
+        assert_eq!(history.left_out.unavailable.len(), 1);
+    }
+
+    #[test]
+    fn a_node_still_loading_its_mempool_fails_the_scan_instead_of_listing_txs_as_gone() {
+        let rpc = serve_node(|method| {
+            let result = match method {
+                "getblockcount" => json!(112),
+                "getmempoolinfo" => json!({ "loaded": false, "size": 0 }),
+                "listunspent" => json!([]),
+                "listtransactions" => json!([{
+                    "address": ADDR, "amount": 0.001, "category": "receive",
+                    "confirmations": 0, "mempoolconflicts": [], "txid": ORIGINAL, "vout": 0,
+                }]),
+                "getrawtransaction" => {
+                    let batch = json!([{ "id": 0, "result": null, "error": not_found() }]);
+                    return ("200 OK", batch.to_string());
+                }
+                other => panic!("unexpected call {other}"),
+            };
+            (
+                "200 OK",
+                json!({ "result": result, "error": null }).to_string(),
+            )
+        });
+        let error = rpc
+            .load_history_for_wallet("bob")
+            .expect_err("a mempool still loading cannot tell what is gone");
+        assert!(
+            error
+                .to_string()
+                .contains("the node is still loading its mempool; scan again once it has finished"),
+            "{error}"
+        );
+    }
+
+    /// A wallet listing one unconfirmed entry the node lacks on the first
+    /// fetch; `serves_later` makes the next fetch find it. `mempool_info`
+    /// is the getmempoolinfo reply as (status, body).
+    fn node_refetching(mempool_info: (&'static str, String), serves_later: bool) -> BitcoinCoreRpc {
+        let fetches = Arc::new(AtomicU64::new(0));
+        serve_node(move |method| {
+            let result = match method {
+                "getblockcount" => json!(112),
+                "getmempoolinfo" => return mempool_info.clone(),
+                "listunspent" => json!([]),
+                "listtransactions" => json!([{
+                    "address": ADDR, "amount": 0.001, "category": "receive",
+                    "confirmations": 0, "mempoolconflicts": [], "txid": ORIGINAL, "vout": 0,
+                }]),
+                "getrawtransaction" => {
+                    let first = fetches.fetch_add(1, Ordering::SeqCst) == 0;
+                    let answer = if serves_later && !first {
+                        json!({ "id": 0, "error": null, "result": {
+                            "txid": ORIGINAL, "vin": [],
+                            "vout": [{ "value": 0.001, "n": 0, "scriptPubKey": { "address": ADDR } }],
+                        }})
+                    } else {
+                        json!({ "id": 0, "result": null, "error": not_found() })
+                    };
+                    return ("200 OK", json!([answer]).to_string());
+                }
+                other => panic!("unexpected call {other}"),
+            };
+            (
+                "200 OK",
+                json!({ "result": result, "error": null }).to_string(),
+            )
+        })
+    }
+
+    fn loaded() -> (&'static str, String) {
+        let reply = json!({ "result": { "loaded": true, "size": 1 }, "error": null });
+        ("200 OK", reply.to_string())
+    }
+
+    #[test]
+    fn a_tx_the_mempool_served_once_it_finished_loading_is_kept() {
+        let history = node_refetching(loaded(), true)
+            .load_history_for_wallet("bob")
+            .expect("scan");
+        assert!(
+            history.left_out.unavailable.is_empty(),
+            "{:?}",
+            history.left_out
+        );
+        assert_eq!(history.wallet_txs.len(), 1);
+        assert!(history
+            .transactions
+            .contains_key(&ORIGINAL.parse::<Txid>().unwrap()));
+    }
+
+    #[test]
+    fn any_other_getmempoolinfo_error_fails_the_scan() {
+        let warming_up = json!({
+            "result": null, "error": { "code": -28, "message": "Loading block index..." },
+        });
+        let error = node_refetching(("500 Internal Server Error", warming_up.to_string()), true)
+            .load_history_for_wallet("bob")
+            .expect_err("a node that cannot answer is not a node that will not tell");
+        assert!(error.to_string().contains("Loading block index"), "{error}");
+    }
+
+    #[test]
+    fn a_node_that_will_not_tell_about_its_mempool_still_gets_the_refetch() {
+        let method_not_found = json!({
+            "result": null, "error": { "code": -32601, "message": "Method not found" },
+        });
+        for (mempool_info, what) in [
+            (("403 Forbidden", String::new()), "forbidden"),
+            (("200 OK", method_not_found.to_string()), "method not found"),
+        ] {
+            let served = node_refetching(mempool_info.clone(), true)
+                .load_history_for_wallet("bob")
+                .unwrap_or_else(|error| panic!("{what}: {error}"));
+            assert!(served.left_out.unavailable.is_empty(), "{what}");
+            let missing = node_refetching(mempool_info, false)
+                .load_history_for_wallet("bob")
+                .unwrap_or_else(|error| panic!("{what}: {error}"));
+            assert_eq!(missing.left_out.unavailable.len(), 1, "{what}");
+            assert!(missing.wallet_txs.is_empty(), "{what}");
+        }
+    }
+
+    #[test]
+    fn an_ancestor_the_node_cannot_find_is_skipped_without_a_second_fetch() {
+        let fetches = Arc::new(AtomicU64::new(0));
+        let counted = Arc::clone(&fetches);
+        let rpc = serve_node(move |method| {
+            let result = match method {
+                "getblockcount" => json!(112),
+                "getmempoolinfo" => panic!("only a missing wallet tx asks about the mempool"),
+                "listunspent" => json!([]),
+                "listtransactions" => json!([{
+                    "address": ADDR, "amount": 0.001, "category": "receive",
+                    "confirmations": 3, "blockheight": 110, "txid": ORIGINAL, "vout": 0,
+                }]),
+                "getrawtransaction" => {
+                    // The wallet tx, then its parent, which the node lacks.
+                    let answer = if counted.fetch_add(1, Ordering::SeqCst) == 0 {
+                        json!({ "id": 0, "error": null, "result": {
+                            "txid": ORIGINAL, "confirmations": 3,
+                            "vin": [{ "txid": TXID, "vout": 0 }],
+                            "vout": [{ "value": 0.001, "n": 0, "scriptPubKey": { "address": ADDR } }],
+                        }})
+                    } else {
+                        json!({ "id": 0, "result": null, "error": not_found() })
+                    };
+                    return ("200 OK", json!([answer]).to_string());
+                }
+                other => panic!("unexpected call {other}"),
+            };
+            (
+                "200 OK",
+                json!({ "result": result, "error": null }).to_string(),
+            )
+        });
+        let history = rpc.load_history_for_wallet("bob").expect("scan");
+        assert_eq!(history.wallet_txs.len(), 1);
+        assert_eq!(history.left_out, Default::default());
+        assert_eq!(
+            fetches.load(Ordering::SeqCst),
+            2,
+            "no second fetch of the parent"
+        );
+    }
+
+    #[test]
+    fn a_confirmed_output_the_node_cannot_find_still_fails_the_scan() {
+        // Only listunspent says the tx is confirmed.
+        let rpc = serve_node(|method| {
+            let result = match method {
+                "getblockcount" => json!(112),
+                "getmempoolinfo" => json!({ "loaded": true, "size": 0 }),
+                "listtransactions" => json!([]),
+                "listunspent" => json!([{
+                    "txid": ORIGINAL, "vout": 0, "address": ADDR, "amount": 0.001,
+                    "confirmations": 3, "spendable": true, "solvable": true, "safe": true,
+                }]),
+                "getrawtransaction" => {
+                    let batch = json!([{ "id": 0, "result": null, "error": not_found() }]);
+                    return ("200 OK", batch.to_string());
+                }
+                other => panic!("unexpected call {other}"),
+            };
+            (
+                "200 OK",
+                json!({ "result": result, "error": null }).to_string(),
+            )
+        });
+        let error = rpc
+            .load_history_for_wallet("bob")
+            .expect_err("a confirmed output the node cannot find is a real failure");
+        assert!(
+            matches!(error, AnalysisError::TransactionNotFound(_)),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn a_confirmed_wallet_tx_the_node_cannot_find_still_fails_the_scan() {
+        let error = node_failing_to_serve(3, not_found())
+            .load_history_for_wallet("bob")
+            .expect_err("a confirmed tx the node cannot find is a real failure");
+        assert!(
+            matches!(error, AnalysisError::TransactionNotFound(_)),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn any_other_error_on_an_unconfirmed_wallet_tx_still_fails_the_scan() {
+        let error = node_failing_to_serve(0, json!({ "code": -1, "message": "boom" }))
+            .load_history_for_wallet("bob")
+            .expect_err("only not found leaves a tx out");
+        assert!(
+            matches!(error, AnalysisError::EnvironmentUnavailable(_)),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn send_amounts_reported_negative_become_their_absolute_value() {
+        let entry =
+            BitcoinCoreRpc::convert_list_transaction_entry(tx_entry("send", ADDR, -0.5)).unwrap();
+        assert_eq!(entry.category, WalletTxCategory::Send);
+        assert_eq!(entry.amount, Amount::from_sat(50_000_000));
+    }
+
+    #[test]
+    fn negative_amount_outside_a_send_is_an_error() {
+        for category in ["receive", "generate", "immature", "orphan"] {
+            let result =
+                BitcoinCoreRpc::convert_list_transaction_entry(tx_entry(category, ADDR, -1.0));
+            assert_names_call_and_txid(result, "listtransactions");
+        }
+    }
+
+    #[test]
+    fn wallet_amount_beyond_supply_is_an_error() {
+        let result = BitcoinCoreRpc::convert_list_transaction_entry(tx_entry("send", ADDR, -1e300));
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn negative_utxo_amount_is_an_error() {
+        let result = BitcoinCoreRpc::convert_list_unspent_entry(unspent_entry(ADDR, -1.0));
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn unparseable_own_receive_address_is_an_error() {
+        let result =
+            BitcoinCoreRpc::convert_list_transaction_entry(tx_entry("receive", "bogus", 1.0));
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn unparseable_own_coinbase_address_is_an_error() {
+        for category in ["generate", "immature", "orphan"] {
+            let result =
+                BitcoinCoreRpc::convert_list_transaction_entry(tx_entry(category, "bogus", 1.0));
+            assert!(result.is_err(), "{category}");
+        }
+    }
+
+    #[test]
+    fn unparseable_counterparty_send_address_is_tolerated() {
+        let entry = BitcoinCoreRpc::convert_list_transaction_entry(tx_entry("send", "bogus", -1.0))
+            .unwrap();
+        assert_eq!(entry.address, None);
+        assert_eq!(entry.amount, Amount::from_sat(100_000_000));
+    }
+
+    #[test]
+    fn unparseable_own_utxo_address_is_an_error() {
+        let result = BitcoinCoreRpc::convert_list_unspent_entry(unspent_entry("bogus", 1.0));
+        assert!(result.is_err());
+    }
+
+    /// A node whose scan wallet holds `txcount` transactions, recording the
+    /// methods called on it.
+    fn node_holding(txcount: u64) -> (BitcoinCoreRpc, Arc<Mutex<Vec<String>>>) {
+        let info = json!({ "result": { "txcount": txcount, "scanning": false }, "error": null });
+        node_answering_getwalletinfo(("200 OK", info.to_string()))
+    }
+
+    /// Like [`node_holding`], with `info` as the getwalletinfo reply.
+    fn node_answering_getwalletinfo(
+        info: (&'static str, String),
+    ) -> (BitcoinCoreRpc, Arc<Mutex<Vec<String>>>) {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&calls);
+        let rpc = serve_node(move |method| {
+            seen.lock().unwrap().push(method.to_owned());
+            let result = match method {
+                "createwallet" => json!({ "name": "scan" }),
+                "importdescriptors" => json!([{ "success": true }]),
+                "getwalletinfo" => return info.clone(),
+                "listwallets" => json!([]),
+                "listwalletdir" => json!({ "wallets": [] }),
+                "deriveaddresses" => json!([ADDR]),
+                "getblockcount" => json!(112),
+                "listtransactions" | "listunspent" => json!([]),
+                "getrawtransaction" => return ("200 OK", "[]".to_owned()),
+                _ => Value::Null,
+            };
+            (
+                "200 OK",
+                json!({ "result": result, "error": null }).to_string(),
+            )
+        });
+        (rpc, calls)
+    }
+
+    fn scan_one_address(
+        rpc: &BitcoinCoreRpc,
+        persist: bool,
+        limit: &HistoryLimit,
+    ) -> Result<stealth_model::gateway::WalletHistory, AnalysisError> {
+        use stealth_model::gateway::BlockchainGateway;
+        rpc.scan_descriptors(
+            &[ResolvedDescriptor {
+                desc: format!("addr({ADDR})"),
+                internal: false,
+                active: false,
+                range_end: 0,
+            }],
+            persist,
+            limit,
+        )
+    }
+
+    const HISTORY_CALLS: [&str; 3] = ["listtransactions", "listunspent", "getrawtransaction"];
+
+    fn fetched_history(calls: &Arc<Mutex<Vec<String>>>) -> bool {
+        calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|method| HISTORY_CALLS.contains(&method.as_str()))
+    }
+
+    #[test]
+    fn a_history_above_the_limit_stops_the_scan_before_any_of_it_is_fetched() {
+        let (rpc, calls) = node_holding(5_001);
+        let error = scan_one_address(&rpc, false, &HistoryLimit::default())
+            .expect_err("the history is above the limit");
+        assert_eq!(
+            error,
+            AnalysisError::HistoryTooLarge {
+                of: HistoryOf::Wallet,
+                tx_count: 5_001,
+                limit: 5_000
+            }
+        );
+        assert!(!fetched_history(&calls), "{:?}", calls.lock().unwrap());
+        let calls = calls.lock().unwrap();
+        let counted = calls.iter().position(|m| m == "getwalletinfo");
+        let unloaded = calls.iter().rposition(|m| m == "unloadwallet");
+        assert!(
+            matches!((counted, unloaded), (Some(c), Some(u)) if c < u),
+            "the scan wallet must be unloaded after the count: {calls:?}"
+        );
+    }
+
+    #[test]
+    fn a_history_at_the_limit_is_loaded() {
+        let (rpc, calls) = node_holding(5_000);
+        scan_one_address(&rpc, false, &HistoryLimit::default()).expect("at the limit");
+        assert!(fetched_history(&calls), "{:?}", calls.lock().unwrap());
+    }
+
+    #[test]
+    fn a_lifted_limit_loads_any_history_without_counting_it() {
+        let (rpc, calls) = node_holding(50_000);
+        scan_one_address(&rpc, false, &HistoryLimit::unlimited()).expect("no limit");
+        assert!(fetched_history(&calls));
+        assert!(!calls.lock().unwrap().iter().any(|m| m == "getwalletinfo"));
+    }
+
+    #[test]
+    fn a_raised_limit_loads_a_history_up_to_it() {
+        let (rpc, calls) = node_holding(50_000);
+        scan_one_address(&rpc, false, &HistoryLimit::at_most(50_000)).expect("raised");
+        assert!(fetched_history(&calls));
+    }
+
+    #[test]
+    fn a_history_above_the_limit_is_loaded_when_the_answer_is_to_go_on() {
+        let (rpc, calls) = node_holding(5_001);
+        let limit = HistoryLimit {
+            ask: Some(Arc::new(|_, _, _| true)),
+            ..HistoryLimit::default()
+        };
+        scan_one_address(&rpc, false, &limit).expect("told to go on");
+        assert!(fetched_history(&calls));
+    }
+
+    #[test]
+    fn a_cache_wallet_above_the_limit_is_unloaded_before_any_history_is_fetched() {
+        let (rpc, calls) = node_holding(5_001);
+        let error = scan_one_address(&rpc, true, &HistoryLimit::default())
+            .expect_err("the history is above the limit");
+        assert!(matches!(error, AnalysisError::HistoryTooLarge { .. }));
+        assert!(!fetched_history(&calls), "{:?}", calls.lock().unwrap());
+        let calls = calls.lock().unwrap();
+        assert_eq!(
+            calls.last().map(String::as_str),
+            Some("unloadwallet"),
+            "{calls:?}"
+        );
+    }
+
+    #[test]
+    fn a_cache_wallet_above_the_limit_is_kept_and_loaded_when_the_answer_is_to_go_on() {
+        let (rpc, calls) = node_holding(5_001);
+        let limit = HistoryLimit {
+            ask: Some(Arc::new(|_, _, _| true)),
+            ..HistoryLimit::default()
+        };
+        scan_one_address(&rpc, true, &limit).expect("told to go on");
+        assert!(fetched_history(&calls));
+        let calls = calls.lock().unwrap();
+        assert!(!calls.iter().any(|m| m == "unloadwallet"), "{calls:?}");
+    }
+
+    #[test]
+    fn a_count_the_node_refuses_to_give_lets_the_scan_go_on_unchecked() {
+        let forbidden = ("403 Forbidden", String::new());
+        let not_found = (
+            "500 Internal Server Error",
+            json!({ "result": null, "error": { "code": -32601, "message": "Method not found" } })
+                .to_string(),
+        );
+        for refusal in [forbidden, not_found] {
+            for persist in [false, true] {
+                let (rpc, calls) = node_answering_getwalletinfo(refusal.clone());
+                scan_one_address(&rpc, persist, &HistoryLimit::default())
+                    .unwrap_or_else(|e| panic!("{refusal:?} persist={persist}: {e}"));
+                assert!(fetched_history(&calls), "{refusal:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_cache_wallet_whose_count_fails_is_unloaded_before_any_history_is_fetched() {
+        let (rpc, calls) = node_answering_getwalletinfo((
+            "500 Internal Server Error",
+            json!({ "result": null, "error": { "code": -18, "message": "Requested wallet does not exist" } })
+                .to_string(),
+        ));
+        assert!(scan_one_address(&rpc, true, &HistoryLimit::default()).is_err());
+        assert!(!fetched_history(&calls));
+        let calls = calls.lock().unwrap();
+        assert_eq!(
+            calls.last().map(String::as_str),
+            Some("unloadwallet"),
+            "{calls:?}"
+        );
+    }
+
+    #[test]
+    fn a_refused_count_is_warned_about_once_per_gateway() {
+        let (rpc, _) = node_answering_getwalletinfo(("403 Forbidden", String::new()));
+        let warnings = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&warnings);
+        let rpc =
+            rpc.with_warning_sink(move |warning| seen.lock().unwrap().push(warning.to_owned()));
+        for _ in 0..3 {
+            scan_one_address(&rpc, false, &HistoryLimit::default()).expect("goes on");
+        }
+        let warnings = warnings.lock().unwrap();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("getwalletinfo"), "{warnings:?}");
+    }
+
+    #[test]
+    fn a_count_reply_without_an_integer_txcount_fails_the_scan_and_unloads_the_wallet() {
+        for info in [
+            json!({ "scanning": false }),
+            json!({ "txcount": "many" }),
+            json!({ "txcount": 1.5 }),
+        ] {
+            for persist in [false, true] {
+                let reply = json!({ "result": info, "error": null }).to_string();
+                let (rpc, calls) = node_answering_getwalletinfo(("200 OK", reply));
+                let error = scan_one_address(&rpc, persist, &HistoryLimit::at_most(0))
+                    .expect_err("no count to check");
+                assert!(
+                    matches!(error, AnalysisError::EnvironmentUnavailable(ref m) if m.contains("txcount")),
+                    "{info} persist={persist}: {error:?}"
+                );
+                assert!(!fetched_history(&calls), "{info}");
+                let calls = calls.lock().unwrap();
+                assert_eq!(
+                    calls.last().map(String::as_str),
+                    Some("unloadwallet"),
+                    "{calls:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn any_other_getwalletinfo_failure_still_fails_the_scan() {
+        let (rpc, calls) = node_answering_getwalletinfo((
+            "500 Internal Server Error",
+            json!({ "result": null, "error": { "code": -18, "message": "Requested wallet does not exist" } })
+                .to_string(),
+        ));
+        assert!(scan_one_address(&rpc, false, &HistoryLimit::default()).is_err());
+        assert!(!fetched_history(&calls));
+    }
+}
