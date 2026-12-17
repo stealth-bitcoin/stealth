@@ -368,6 +368,7 @@ struct ScanOpts {
     cache_wallet: bool,
     max_txs: Option<u64>,
     no_limits: bool,
+    max_own_transfers: Option<u64>,
 }
 
 impl ScanOpts {
@@ -426,12 +427,17 @@ impl ScanOpts {
     /// In a terminal a history above the limit is asked about; elsewhere it stops the scan.
     /// `ask` decides above the limit; without it the scan stops there.
     fn history_limit(&self, ask: Option<AskToGoOn>) -> HistoryLimit {
-        if self.no_limits {
-            return HistoryLimit::unlimited();
-        }
+        let limit = if self.no_limits {
+            HistoryLimit::unlimited()
+        } else {
+            HistoryLimit {
+                ask,
+                ..HistoryLimit::at_most(self.max_txs.unwrap_or(DEFAULT_MAX_WALLET_TXS))
+            }
+        };
         HistoryLimit {
-            ask,
-            ..HistoryLimit::at_most(self.max_txs.unwrap_or(DEFAULT_MAX_WALLET_TXS))
+            max_own_transfers: self.max_own_transfers.or(limit.max_own_transfers),
+            ..limit
         }
     }
 
@@ -483,6 +489,13 @@ fn parse_scan_args(args: &[String]) -> Result<ScanOpts, String> {
             }
             "--no-limits" => {
                 opts.no_limits = true;
+            }
+            "--max-own-transfers" => {
+                let value = take_value(args, &mut i, "--max-own-transfers")?;
+                let cap = value.parse().map_err(|_| {
+                    format!("--max-own-transfers takes a whole number, not '{value}'")
+                })?;
+                opts.max_own_transfers = Some(cap);
             }
             other => return Err(format!("unknown flag '{other}'")),
         }
@@ -844,7 +857,16 @@ fn usage() -> String {
         "                           stopping, but only when run in the foreground",
         "                           with stdin and stderr on a terminal and Ctrl-C",
         "                           not ignored; Ctrl-C there counts as no.",
-        "  --no-limits              Lift the limit\n",
+        "  --no-limits              Lift the limit, and --max-own-transfers unless",
+        "                           it is given",
+        "  --max-own-transfers <N>  Follow transfers between the wallet's own",
+        "                           addresses, which the node does not list, back",
+        "                           through at most N more transactions (default:",
+        "                           1000); 0 turns the walk off. Each is one more",
+        "                           lookup on the node. --no-limits lifts it unless",
+        "                           this flag is given. It has no effect in UTXO",
+        "                           mode, where every transaction paying the",
+        "                           outputs' addresses is listed already.\n",
         "RPC CONNECTION:",
         "  --rpc-url <URL>          bitcoind RPC endpoint",
         "  --rpc-user <USER>        RPC username",

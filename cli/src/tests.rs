@@ -1147,6 +1147,96 @@ mod history_limit {
     }
 }
 
+mod own_transfers {
+    use crate::*;
+    use stealth_engine::engine::DEFAULT_MAX_OWN_TRANSFERS;
+
+    fn cap_of(parts: &[&str]) -> Result<Option<u64>, String> {
+        let args: Vec<String> = parts.iter().map(|s| s.to_string()).collect();
+        Ok(parse_scan_args(&args)?
+            .engine_settings()?
+            .history_limit
+            .max_own_transfers)
+    }
+
+    #[test]
+    fn max_own_transfers_sets_the_cap_and_no_limits_lifts_it_unless_given() {
+        let default = Some(DEFAULT_MAX_OWN_TRANSFERS);
+        let cases: [(&[&str], Option<u64>); 7] = [
+            (&[], default),
+            (&["--max-own-transfers", "0"], Some(0)),
+            (&["--max-own-transfers", "4321"], Some(4_321)),
+            (&["--no-limits"], None),
+            (&["--max-own-transfers", "250", "--no-limits"], Some(250)),
+            (&["--max-txs", "9"], default),
+            (&["--max-txs", "9", "--max-own-transfers", "250"], Some(250)),
+        ];
+        for (flags, cap) in cases {
+            let args = [&["--descriptor", "wpkh(x/0/*)"][..], flags].concat();
+            assert_eq!(cap_of(&args), Ok(cap), "{flags:?}");
+        }
+    }
+
+    #[test]
+    fn the_cap_holds_when_a_terminal_is_asked_too() {
+        let ask: AskToGoOn = Arc::new(|_, _, _| true);
+        let cases = [
+            (None, false, Some(DEFAULT_MAX_OWN_TRANSFERS)),
+            (Some(5), false, Some(5)),
+            (None, true, None),
+            (Some(5), true, Some(5)),
+        ];
+        for (max_own_transfers, no_limits, cap) in cases {
+            let opts = ScanOpts {
+                max_own_transfers,
+                no_limits,
+                ..ScanOpts::default()
+            };
+            let limit = opts.history_limit(Some(Arc::clone(&ask)));
+            assert_eq!(
+                limit.max_own_transfers, cap,
+                "{max_own_transfers:?} {no_limits}"
+            );
+        }
+    }
+
+    #[test]
+    fn max_own_transfers_needs_a_whole_number() {
+        // A negative number reads as the next flag: "requires a value".
+        assert!(cap_of(&["--max-own-transfers", "-3"]).is_err());
+        for value in ["many", "1.5", ""] {
+            let error = cap_of(&["--max-own-transfers", value]).expect_err(value);
+            assert!(
+                error.contains("--max-own-transfers takes a whole number"),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_help_says_what_max_own_transfers_caps_and_what_changes_it() {
+        let text = usage().split_whitespace().collect::<Vec<_>>().join(" ");
+        let flag = text
+            .find("--max-own-transfers <N>")
+            .expect("--max-own-transfers in the help");
+        let entry = &text[flag..text.find("RPC CONNECTION").expect("next section")];
+        let default = format!("(default: {DEFAULT_MAX_OWN_TRANSFERS})");
+        for said in [
+            default.as_str(),
+            "0 turns the walk off",
+            "--no-limits lifts it unless this flag is given",
+            "no effect in UTXO mode",
+        ] {
+            assert!(entry.contains(said), "{said}: {entry}");
+        }
+        let no_limits = &text[text.find("--no-limits ").expect("--no-limits")..flag];
+        assert!(
+            no_limits.contains("and --max-own-transfers unless it is given"),
+            "{no_limits}"
+        );
+    }
+}
+
 mod usage {
     use crate::*;
 

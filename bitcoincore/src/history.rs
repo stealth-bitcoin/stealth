@@ -104,11 +104,13 @@ impl BitcoinCoreRpc {
         match (cut, max_own_transfers) {
             (true, Some(0)) => (self.warn)(
                 "the walk through the wallet's own transfers is off, so the history may lack \
-                 spends made before the transfers the node does not list",
+                 spends made before the transfers the node does not list; set \
+                 --max-own-transfers (max_own_transfers in the API) above 0 to follow them",
             ),
             (true, Some(cap)) => (self.warn)(&format!(
                 "the walk through the wallet's own transfers stopped at its cap of {cap} \
-                 transactions, so the history may lack spends made before them"
+                 transactions, so the history may lack spends made before them; raise \
+                 --max-own-transfers (max_own_transfers in the API) to follow more"
             )),
             _ => {}
         }
@@ -1113,12 +1115,14 @@ mod tests {
     fn cut_at(cap: u64) -> String {
         format!(
             "the walk through the wallet's own transfers stopped at its cap of {cap} \
-             transactions, so the history may lack spends made before them"
+             transactions, so the history may lack spends made before them; raise \
+             --max-own-transfers (max_own_transfers in the API) to follow more"
         )
     }
 
     const WALK_OFF: &str = "the walk through the wallet's own transfers is off, so the \
-        history may lack spends made before the transfers the node does not list";
+        history may lack spends made before the transfers the node does not list; set \
+        --max-own-transfers (max_own_transfers in the API) above 0 to follow them";
 
     #[test]
     fn the_cap_counts_every_transaction_fetched_past_the_ancestor_depth() {

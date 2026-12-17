@@ -43,9 +43,14 @@ struct ScanRequestBody {
     /// (default 5,000); above it the scan stops before loading any.
     #[serde(default)]
     max_txs: Option<u64>,
-    /// Lifts the limit.
+    /// Lifts the limit, and `max_own_transfers` unless it is given.
     #[serde(default)]
     no_limits: bool,
+    /// The most transactions a descriptor scan fetches while it follows transfers between
+    /// the wallet's own addresses past the ancestor depth (default 1,000); 0 turns that walk
+    /// off. `no_limits` lifts it unless it is given.
+    #[serde(default)]
+    max_own_transfers: Option<u64>,
 }
 
 async fn scan_post(
@@ -279,15 +284,19 @@ fn phase_state_name(phase: ScanPhase) -> &'static str {
 
 impl ScanRequestBody {
     fn history_limit(&self) -> Result<HistoryLimit, ApiError> {
-        match (self.max_txs, self.no_limits) {
-            (Some(_), true) => Err(ApiError::bad_request(
-                "`max_txs` and `no_limits` cannot be combined",
-            )),
-            (_, true) => Ok(HistoryLimit::unlimited()),
-            (max_txs, false) => Ok(HistoryLimit::at_most(
-                max_txs.unwrap_or(DEFAULT_MAX_WALLET_TXS),
-            )),
-        }
+        let limit = match (self.max_txs, self.no_limits) {
+            (Some(_), true) => {
+                return Err(ApiError::bad_request(
+                    "`max_txs` and `no_limits` cannot be combined",
+                ))
+            }
+            (_, true) => HistoryLimit::unlimited(),
+            (max_txs, false) => HistoryLimit::at_most(max_txs.unwrap_or(DEFAULT_MAX_WALLET_TXS)),
+        };
+        Ok(HistoryLimit {
+            max_own_transfers: self.max_own_transfers.or(limit.max_own_transfers),
+            ..limit
+        })
     }
 
     fn into_scan_request(self) -> Result<(ScanTarget, Vec<String>), ApiError> {
@@ -464,7 +473,7 @@ mod tests {
         use bitcoin::address::NetworkUnchecked;
         use bitcoin::{Address, Amount, OutPoint, Txid};
         use serde_json::{json, Value};
-        use stealth_engine::engine::HistoryLimit;
+        use stealth_engine::engine::{HistoryLimit, DEFAULT_MAX_OWN_TRANSFERS};
         use stealth_engine::error::AnalysisError;
         use stealth_engine::gateway::{
             BlockchainGateway, DecodedTransaction, DescriptorType, LeftOut, ResolvedDescriptor,
@@ -482,6 +491,7 @@ mod tests {
         #[derive(Default)]
         struct LargeHistory {
             limits: Mutex<Vec<Option<u64>>>,
+            own_transfer_caps: Mutex<Vec<Option<u64>>>,
         }
 
         impl BlockchainGateway for LargeHistory {
@@ -503,6 +513,10 @@ mod tests {
                 limit: &HistoryLimit,
             ) -> Result<WalletHistory, AnalysisError> {
                 self.limits.lock().unwrap().push(limit.max_txs);
+                self.own_transfer_caps
+                    .lock()
+                    .unwrap()
+                    .push(limit.max_own_transfers);
                 limit.check(TX_COUNT)?;
                 Ok(WalletHistory {
                     wallet_txs: Vec::new(),
@@ -720,6 +734,72 @@ mod tests {
                 let response = post(&app, path, body).await;
                 assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{path}");
             }
+        }
+
+        #[tokio::test]
+        async fn max_own_transfers_reaches_the_gateway_and_no_limits_lifts_it_unless_given() {
+            // max_txs lets the history through without no_limits.
+            let cases = [
+                (
+                    json!({ "max_txs": TX_COUNT }),
+                    Some(DEFAULT_MAX_OWN_TRANSFERS),
+                ),
+                (
+                    json!({ "max_txs": TX_COUNT, "max_own_transfers": 0 }),
+                    Some(0),
+                ),
+                (
+                    json!({ "max_txs": TX_COUNT, "max_own_transfers": 4_321 }),
+                    Some(4_321),
+                ),
+                (json!({ "no_limits": true }), None),
+                (
+                    json!({ "no_limits": true, "max_own_transfers": 250 }),
+                    Some(250),
+                ),
+            ];
+            for (body, cap) in cases {
+                let (app, gateway) = app();
+                let response = post(&app, "/api/wallet/scan", scan(body.clone())).await;
+                assert_eq!(response.status(), StatusCode::OK, "{body}");
+                let job = finished_job(&app, scan(body.clone())).await;
+                assert_eq!(job["state"], "done", "{body}: {job}");
+                assert_eq!(
+                    *gateway.own_transfer_caps.lock().unwrap(),
+                    vec![cap, cap],
+                    "{body}"
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn max_own_transfers_must_be_a_whole_number() {
+            let (app, gateway) = app();
+            for value in [json!(-1), json!(1.5), json!("10"), json!(null)] {
+                for path in ["/api/wallet/scan", "/api/wallet/scans"] {
+                    let body = scan(json!({ "max_txs": TX_COUNT, "max_own_transfers": value }));
+                    let response = post(&app, path, body).await;
+                    let status = response.status();
+                    // null reads as absent, as for every optional field.
+                    if value.is_null() {
+                        assert_ne!(status, StatusCode::UNPROCESSABLE_ENTITY, "{path}");
+                    } else {
+                        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{path}: {value}");
+                    }
+                }
+            }
+            // Only the two null bodies got through, with the default cap; the job's scan may
+            // still be running, so wait for it.
+            for _ in 0..200 {
+                if gateway.own_transfer_caps.lock().unwrap().len() == 2 {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            assert_eq!(
+                *gateway.own_transfer_caps.lock().unwrap(),
+                vec![Some(DEFAULT_MAX_OWN_TRANSFERS); 2]
+            );
         }
 
         #[tokio::test]

@@ -128,6 +128,18 @@ allowed, or the limit is not checked. With a cache wallet, a repeat scan loads
 the existing cache wallet into `bitcoind` before the count, so its history is
 already in the node's memory when the limit is checked.
 
+### Transfers between your own addresses
+
+Bitcoin Core does not list a transaction that pays only your wallet's change
+addresses, so a descriptor scan finds such transfers by walking back from the
+transactions it does list. It follows at most 1,000 of them, one lookup on
+the node each, and warns if it stops there; on one local regtest node that
+cost about 0.2 s, and a remote node adds a round trip per transfer. Change the
+cap with `--max-own-transfers <N>` (API: `max_own_transfers`); `0` turns the
+walk off. `--no-limits`, `no_limits` and the frontend's "Scan anyway" lift
+this cap too, unless it is given. In UTXO mode the cap has no effect: every
+transaction paying the pasted outputs' addresses is listed already.
+
 ## 4. Fast, specific checks: UTXO mode
 
 To audit only certain coins (or to get an instant answer with no rescan at

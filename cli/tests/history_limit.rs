@@ -533,3 +533,99 @@ fn a_typed_no_exits_2_and_leaves_no_wallet_loaded() {
     assert!(printed.contains("--no-limits"), "{printed}");
     assert_eq!(stealth_wallets_loaded(&node), Vec::<String>::new());
 }
+
+/// A node where alice's only coin went through `transfers` chained transfers to her own
+/// change addresses, which Core leaves out of `listtransactions`; and a file holding her wpkh
+/// descriptors.
+fn node_with_own_transfers(transfers: usize) -> (Node, std::path::PathBuf) {
+    let exe = corepc_node::exe_path().expect("bitcoind not found");
+    let mut conf = corepc_node::Conf::default();
+    conf.args.push("-txindex");
+    let node = Node::with_conf(exe, &conf).expect("failed to start bitcoind");
+    let da = node.client.new_address().expect("default address");
+    node.client.generate_to_address(110, &da).expect("mine");
+    let alice = node.create_wallet("alice").expect("create alice");
+    node.client
+        .send_to_address(
+            &alice.new_address().expect("address"),
+            Amount::from_sat(73_219),
+        )
+        .expect("pay alice");
+    node.client.generate_to_address(1, &da).expect("mine");
+    for _ in 0..transfers {
+        let change: String = alice
+            .call("getrawchangeaddress", &[])
+            .expect("change address");
+        let args = [
+            serde_json::json!([change]),
+            serde_json::Value::Null,
+            serde_json::json!("unset"),
+            serde_json::json!(3),
+        ];
+        alice
+            .call::<serde_json::Value>("sendall", &args)
+            .expect("sendall");
+        node.client.generate_to_address(1, &da).expect("mine");
+    }
+    let listed: serde_json::Value = alice.call("listdescriptors", &[]).expect("descriptors");
+    let wpkh: Vec<&str> = listed["descriptors"]
+        .as_array()
+        .expect("descriptors")
+        .iter()
+        .filter_map(|d| d["desc"].as_str())
+        .filter(|desc| desc.starts_with("wpkh("))
+        .collect();
+    let file = std::env::temp_dir().join(format!(
+        "stealth-cli-own-transfers-{}-{transfers}.json",
+        std::process::id()
+    ));
+    std::fs::write(&file, serde_json::json!(wpkh).to_string()).expect("descriptors file");
+    (node, file)
+}
+
+#[test]
+fn max_own_transfers_0_turns_the_walk_off_and_no_limits_lifts_the_cap() {
+    let (node, file) = node_with_own_transfers(4);
+    let scan = |flags: &[&str]| {
+        let output = common::isolated(env!("CARGO_BIN_EXE_stealth-cli"))
+            .arg("scan")
+            .arg("--descriptors")
+            .arg(&file)
+            .args(["--rpc-url", &node.rpc_url()])
+            .arg("--rpc-cookie")
+            .arg(&node.params.cookie_file)
+            .args(flags)
+            .env_remove("STEALTH_RPC_USER")
+            .env_remove("STEALTH_RPC_PASS")
+            .stdin(Stdio::null())
+            .output()
+            .expect("run stealth-cli");
+        String::from_utf8_lossy(&output.stderr).into_owned()
+    };
+    // Depth 2 reaches the second transfer; the first is one past it.
+    let cases: [(&[&str], bool); 5] = [
+        (&[], false),
+        (&["--max-own-transfers", "1"], false),
+        (&["--no-limits"], false),
+        (&["--max-own-transfers", "0"], true),
+        (&["--no-limits", "--max-own-transfers", "0"], true),
+    ];
+    for (flags, off) in cases {
+        let stderr = scan(flags);
+        assert_eq!(
+            stderr.contains("own transfers is off"),
+            off,
+            "{flags:?}: {stderr}"
+        );
+        assert_eq!(
+            stderr.contains("set --max-own-transfers"),
+            off,
+            "{flags:?}: {stderr}"
+        );
+        assert!(
+            !stderr.contains("stopped at its cap"),
+            "{flags:?}: {stderr}"
+        );
+    }
+    std::fs::remove_file(&file).expect("remove the descriptors file");
+}
