@@ -1,3 +1,4 @@
+use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 
 use bitcoin::address::NetworkUnchecked;
@@ -31,9 +32,7 @@ pub struct TxGraph {
     pub input_cache: HashMap<Txid, Vec<InputInfo>>,
     /// Cached output addresses per txid.
     pub output_cache: HashMap<Txid, Vec<OutputInfo>>,
-    /// Reverse spending index: maps `(parent_txid, vout)` → child txid
-    /// that spends that output. Built once from `input_cache` so child
-    /// lookups during detection are O(1) instead of O(N·M).
+    /// The wallet's tx spending each `(txid, vout)`; of several, the deepest, then the lowest txid.
     pub spending_index: HashMap<(Txid, u32), Txid>,
     /// Addresses derived from ranged descriptors. A coin elsewhere sits where
     /// the scan knows only fixed scripts, so it cannot vouch for whose the
@@ -197,15 +196,10 @@ impl TxGraph {
         let mut tx_cache = HashMap::new();
         let mut input_cache: HashMap<Txid, Vec<InputInfo>> = HashMap::new();
         let mut output_cache: HashMap<Txid, Vec<OutputInfo>> = HashMap::new();
-        let mut spending_index: HashMap<(Txid, u32), Txid> = HashMap::new();
+        let spending_index = spending_index(&history.transactions, &our_txids);
 
         for (txid, tx) in &history.transactions {
             tx_cache.insert(*txid, tx.clone());
-
-            // Only index spends made by transactions that touch the wallet.
-            // This mirrors the previous `find_spending_tx` behaviour, which
-            // searched `our_txids` exclusively.
-            let txid_is_ours = our_txids.contains(txid);
 
             let inputs: Vec<InputInfo> = tx
                 .vin
@@ -213,11 +207,6 @@ impl TxGraph {
                 .filter_map(|input| {
                     if input.coinbase {
                         return None;
-                    }
-                    // Reverse spending index — populated during the same
-                    // pass we already make over every input.
-                    if txid_is_ours {
-                        spending_index.insert((input.previous_txid, input.previous_vout), *txid);
                     }
                     let parent = history.transactions.get(&input.previous_txid)?;
                     let out = parent.vout.iter().find(|o| o.n == input.previous_vout)?;
@@ -267,6 +256,40 @@ impl TxGraph {
             used_past_derived_range: history.used_past_derived_range,
         }
     }
+}
+
+/// The wallet's tx spending each output its txs spend, the first by [`spend_rank`] of several.
+fn spending_index(
+    transactions: &HashMap<Txid, DecodedTransaction>,
+    our_txids: &HashSet<Txid>,
+) -> HashMap<(Txid, u32), Txid> {
+    transactions
+        .iter()
+        .filter(|(txid, _)| our_txids.contains(*txid))
+        .flat_map(|(txid, tx)| {
+            tx.vin
+                .iter()
+                .filter(|input| !input.coinbase)
+                .map(move |input| {
+                    let spent = (input.previous_txid, input.previous_vout);
+                    (spent, spend_rank(*txid, tx))
+                })
+        })
+        .fold(HashMap::new(), |mut index, (spent, rank)| {
+            index
+                .entry(spent)
+                .and_modify(|kept: &mut (Reverse<u32>, Txid)| *kept = (*kept).min(rank))
+                .or_insert(rank);
+            index
+        })
+        .into_iter()
+        .map(|(spent, (_, txid))| (spent, txid))
+        .collect()
+}
+
+/// Deepest first, since only one spend is mined; at one depth the lower txid, so scans agree.
+fn spend_rank(txid: Txid, tx: &DecodedTransaction) -> (Reverse<u32>, Txid) {
+    (Reverse(tx.confirmations), txid)
 }
 
 /// Determine script type by decoding the address and inspecting the

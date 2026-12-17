@@ -161,7 +161,8 @@ impl BitcoinCoreRpc {
                 .replaced_by_txid
                 .as_ref()
                 .filter(|by| conflicts.contains(by))
-                .or(conflicts.first())
+                // Else the first as the report prints them, whatever order Core lists them in.
+                .or(conflicts.iter().min())
                 .map(String::as_str);
             if is_conflicted(entry.confirmations) {
                 left_out.conflicted.insert(txid()?);
@@ -611,6 +612,28 @@ mod tests {
             "abandoned": abandoned, "replaced_by_txid": replaced_by,
             "mempoolconflicts": mempool_conflicts, "txid": txid, "vout": 0,
         })
+    }
+
+    #[test]
+    fn of_several_live_conflicts_without_a_replacement_the_lowest_is_named() {
+        // Core lists the conflicts in an order of its own; the report names one. `printed` is
+        // first as printed and last in a txid's byte order, which runs the other way.
+        let printed = format!("a1{}ff", "11".repeat(30));
+        let other = format!("f5{}00", "22".repeat(30));
+        let (printed, other) = (printed.as_str(), other.as_str());
+        for conflicts in [[printed, other], [other, printed]] {
+            let page: Vec<ListTransactionEntry> =
+                serde_json::from_value(json!([unconfirmed_send(
+                    ORIGINAL, None, &conflicts, false
+                )]))
+                .unwrap();
+            let (_, left_out) = BitcoinCoreRpc::convert_list_transactions(page).unwrap();
+            let txid = |s: &str| s.parse::<Txid>().unwrap();
+            assert_eq!(
+                left_out.mempool_conflicted.into_iter().collect::<Vec<_>>(),
+                vec![(txid(ORIGINAL), txid(printed))]
+            );
+        }
     }
 
     #[test]
