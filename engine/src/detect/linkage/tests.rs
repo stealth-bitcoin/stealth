@@ -104,6 +104,7 @@ fn unnecessary(
         derived_addresses: HashSet::new(),
         ranged_addresses: HashSet::new(),
         left_out: Default::default(),
+        used_past_derived_range: false,
     };
     let mut findings = Vec::new();
     TxGraph::from_wallet_history(history).detect_unnecessary_input(&mut findings);

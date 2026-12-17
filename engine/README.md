@@ -14,7 +14,7 @@ Primary public scanning API: `TxGraph::detect_all(...)`.
 
 | #   | Vulnerability                           | Default severity |
 | --- | --------------------------------------- | ---------------- |
-| 1   | Address reuse                           | HIGH             |
+| 1   | Address reuse, with the coins spent from the address | HIGH             |
 | 2   | Common-input-ownership heuristic (CIOH) | HIGH – CRITICAL  |
 | 3   | Dust UTXO reception                     | LOW – CRITICAL   |
 | 4   | Dust spent alongside normal inputs      | MEDIUM – HIGH (MEDIUM only for possible ties in partial scans) |

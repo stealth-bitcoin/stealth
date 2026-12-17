@@ -101,7 +101,7 @@ Stealth currently runs **16 detectors** in `stealth-engine`.
 
 | #   | Type                     | Default severity | What it indicates                                      |
 | --- | ------------------------ | ---------------- | ------------------------------------------------------ |
-| 1   | `ADDRESS_REUSE`          | HIGH             | Same receive address used across multiple transactions |
+| 1   | `ADDRESS_REUSE`          | HIGH             | Same receive address used across multiple transactions, with the number of coins spent from it, each spend normally signed with the address's key or keys (one key for P2PKH and P2WPKH): exact in a descriptor scan whose history holds the parents of every transaction of yours and the spend of every coin of yours no longer unspent, and whose wallet used no address past the range the scan derives (Core notices such use only up to its keypool lookahead, 1000 by default, beyond the highest index it saw paid, so a larger jump is not seen); otherwise, as in a UTXO scan, at least that many |
 | 2   | `CIOH`                   | HIGH - CRITICAL  | Multi-input ownership linkage                          |
 | 3   | `DUST`                   | LOW - CRITICAL   | Dust outputs received/spent (escalated to CRITICAL when the parent matches a dust-attack pattern; LOW when the parent spends a non-dust coin the scan knows is yours, so the coin is your small change; dust moved on its own keeps the origin of the dust it came from; a CoinJoin-shaped parent's small output stays received dust, unless it is your odd output of a round you put a normal coin into, which is your change) |
 | 4   | `DUST_SPENDING`          | MEDIUM - HIGH (MEDIUM only for possible ties in partial scans) | Dust merged with normal inputs |

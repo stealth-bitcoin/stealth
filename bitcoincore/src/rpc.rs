@@ -36,6 +36,8 @@ pub struct BitcoinCoreRpc {
     cookie: RwLock<Option<(String, String)>>,
     // Set once the node has refused a history count, so it is said only once.
     pub(crate) count_refused: AtomicBool,
+    // Set once the node has refused to list a scan wallet's descriptors, likewise.
+    pub(crate) descriptors_refused: AtomicBool,
     pub(crate) warn: Box<dyn Fn(&str) + Send + Sync>,
 }
 
@@ -55,6 +57,7 @@ impl BitcoinCoreRpc {
             cache_locks: Mutex::new(HashMap::new()),
             cookie: RwLock::new(None),
             count_refused: AtomicBool::new(false),
+            descriptors_refused: AtomicBool::new(false),
             warn: Box::new(|warning| eprintln!("warning: {warning}")),
         })
     }

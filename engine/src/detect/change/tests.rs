@@ -141,6 +141,7 @@ fn spend_findings(
         derived_addresses: HashSet::new(),
         ranged_addresses: HashSet::new(),
         left_out: Default::default(),
+        used_past_derived_range: false,
     };
 
     let mut findings = Vec::new();
@@ -347,6 +348,7 @@ fn history_for(
         derived_addresses: HashSet::new(),
         ranged_addresses: HashSet::new(),
         left_out: Default::default(),
+        used_past_derived_range: false,
     }
 }
 

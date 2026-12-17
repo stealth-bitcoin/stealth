@@ -376,7 +376,7 @@ impl Drop for WalletGuard<'_> {
 /// Label the cache build sets on its marker address once the import finished.
 const CACHE_COMPLETE_LABEL: &str = "stealth-cache-complete";
 
-fn without_checksum(desc: &str) -> String {
+pub(crate) fn without_checksum(desc: &str) -> String {
     desc.split('#')
         .next()
         .unwrap_or_default()

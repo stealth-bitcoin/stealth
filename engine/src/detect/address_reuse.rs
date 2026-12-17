@@ -6,6 +6,7 @@ use bitcoin::Txid;
 use serde_json::json;
 
 use super::payjoin::Received;
+use super::signatures::{coins_spent_text, holds_one_key, Signed, SignedByAddress};
 use crate::gateway::WalletTxCategory;
 use crate::graph::TxGraph;
 use crate::types::*;
@@ -17,7 +18,12 @@ const MAX_NAMED_PAYJOINS: usize = 5;
 impl TxGraph {
     // ── 1. Address Reuse ───────────────────────────────────────────────────
 
-    pub(super) fn detect_address_reuse(&self, findings: &mut Vec<Finding>) {
+    pub(super) fn detect_address_reuse(
+        &self,
+        signed: &SignedByAddress,
+        exact: bool,
+        findings: &mut Vec<Finding>,
+    ) {
         let mut addrs: Vec<_> = self.our_addrs.iter().collect();
         addrs.sort_unstable();
         for addr in addrs {
@@ -34,6 +40,9 @@ impl TxGraph {
             if receive_txids.len() >= 2 {
                 let mut reuse_txids: Vec<Txid> = receive_txids.iter().copied().collect();
                 reuse_txids.sort_unstable();
+                let signed_inputs = signed.get(addr).map_or(0, Signed::count);
+                let one_key = holds_one_key(&self.script_type(addr));
+                let spent_text = coins_spent_text(signed_inputs, exact, one_key);
                 let meta = self.addr_map.get(addr);
                 let role = if meta.is_some_and(|m: &AddressInfo| m.internal) {
                     "change"
@@ -74,6 +83,8 @@ impl TxGraph {
                     "role": role,
                     "tx_count": reuse_txids.len(),
                     "txids": reuse_txids,
+                    "signed_inputs": signed_inputs,
+                    "signed_inputs_at_least": !exact,
                 });
                 let payjoin = if received.is_empty() {
                     String::new()
@@ -130,10 +141,11 @@ impl TxGraph {
                     vulnerability_type: VulnerabilityType::AddressReuse,
                     severity: Severity::High,
                     description: format!(
-                        "Address {} ({}) reused across {} transactions",
+                        "Address {} ({}) reused across {} transactions{}",
                         addr.assume_checked_ref(),
                         role,
-                        receive_txids.len()
+                        receive_txids.len(),
+                        spent_text.map(|t| format!(", {t}")).unwrap_or_default()
                     ),
                     details: Some(details),
                     correction: Some(format!(

@@ -48,6 +48,12 @@ pub struct TxGraph {
     pub chain_unspent: HashMap<(Txid, u32), bool>,
     /// Wallet txs the gateway left out; the report names them.
     pub left_out: LeftOut,
+    /// Set by the engine when the history holds every transaction of each address the scan
+    /// counts as the user's, as a descriptor scan's wallet does.
+    pub own_history_complete: bool,
+    /// The scan wallet has seen addresses used past the range the scan derives, whose
+    /// transactions the history may lack.
+    pub used_past_derived_range: bool,
 }
 
 /// A UTXO entry from `listunspent`.
@@ -257,6 +263,8 @@ impl TxGraph {
             partial_scan: false,
             chain_unspent: HashMap::new(),
             left_out: history.left_out,
+            own_history_complete: false,
+            used_past_derived_range: history.used_past_derived_range,
         }
     }
 }

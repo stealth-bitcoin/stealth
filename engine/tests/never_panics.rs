@@ -786,6 +786,7 @@ fn build(s: &Scenario) -> WalletHistory {
             derived_addresses: HashSet::new(),
             ranged_addresses: HashSet::new(),
             left_out: Default::default(),
+            used_past_derived_range: false,
         };
         add_fingerprint(
             f,
@@ -1037,6 +1038,7 @@ fn build(s: &Scenario) -> WalletHistory {
         ranged_addresses: derived.clone(),
         derived_addresses: derived,
         left_out: Default::default(),
+        used_past_derived_range: false,
     }
 }
 
@@ -1156,6 +1158,7 @@ fn empty_history_yields_an_empty_report() {
         derived_addresses: HashSet::new(),
         ranged_addresses: HashSet::new(),
         left_out: Default::default(),
+        used_past_derived_range: false,
     };
     let report = TxGraph::from_wallet_history(history).detect_all(
         &DetectorThresholds::default(),

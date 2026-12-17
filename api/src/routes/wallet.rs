@@ -526,6 +526,7 @@ mod tests {
                     derived_addresses: HashSet::new(),
                     ranged_addresses: HashSet::new(),
                     left_out: LeftOut::default(),
+                    used_past_derived_range: false,
                 })
             }
 

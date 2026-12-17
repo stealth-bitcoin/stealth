@@ -108,6 +108,7 @@ fn sweep_of_addressless_prevouts(ranged: bool, internal: bool) -> WalletHistory 
             HashSet::new()
         },
         left_out: Default::default(),
+        used_past_derived_range: false,
     }
 }
 

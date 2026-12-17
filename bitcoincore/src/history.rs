@@ -16,7 +16,9 @@ use stealth_model::gateway::{
 use stealth_model::scan::HistoryLimit;
 
 use crate::decode::{depth, node_amount, parse_address, parse_txid};
+use crate::gateway::ListDescriptorsResponse;
 use crate::rpc::{BitcoinCoreRpc, JsonRpcError, RpcError, RPC_METHOD_NOT_FOUND};
+use crate::wallet::without_checksum;
 
 impl BitcoinCoreRpc {
     /// The wallet's history. `own` are its addresses: past `max_ancestor_depth` the walk goes
@@ -125,6 +127,7 @@ impl BitcoinCoreRpc {
             derived_addresses: HashSet::new(),
             ranged_addresses: HashSet::new(),
             left_out,
+            used_past_derived_range: false,
         })
     }
 
@@ -364,12 +367,71 @@ impl BitcoinCoreRpc {
         }
         let history =
             self.load_history_for_wallet(wallet_name, &derived_addresses, max_own_transfers)?;
+        let used_past_derived_range = self.used_past_derived_range(wallet_name, descriptors)?;
         Ok(WalletHistory {
             internal_addresses,
             derived_addresses,
             ranged_addresses,
+            used_past_derived_range,
             ..history
         })
+    }
+
+    // Core's wallet moves a ranged descriptor's next index past every index it sees paid; a
+    // next index past the range the scan derives means the wallet used addresses the scan does
+    // not count as the user's. Core notices use past the range only up to its keypool
+    // lookahead (1000 by default) beyond the highest index it saw paid, so a jump larger than
+    // that is not seen. A ranged descriptor the scan did not import, or a node that does not
+    // say, counts as used.
+    fn used_past_derived_range(
+        &self,
+        wallet_name: &str,
+        descriptors: &[ResolvedDescriptor],
+    ) -> Result<bool, AnalysisError> {
+        if !descriptors.iter().any(|d| is_ranged(&d.desc)) {
+            return Ok(false);
+        }
+        let listed = match self.call_rpc::<ListDescriptorsResponse>(
+            Some(wallet_name),
+            "listdescriptors",
+            Vec::new(),
+        ) {
+            Ok(listed) => listed,
+            Err(RpcError::Node(
+                _,
+                JsonRpcError {
+                    code: Some(RPC_METHOD_NOT_FOUND),
+                    ..
+                },
+            ))
+            | Err(RpcError::Other(AnalysisError::RpcForbidden { .. })) => {
+                if !self.descriptors_refused.swap(true, Ordering::Relaxed) {
+                    (self.warn)(
+                        "the node refused listdescriptors, so a descriptor scan cannot tell \
+                         whether the wallet used addresses past the range it derives and gives \
+                         its counts of coins spent as floors; allow listdescriptors for this \
+                         RPC user to have them exact",
+                    );
+                }
+                return Ok(true);
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let range_ends: HashMap<String, u32> = descriptors
+            .iter()
+            .map(|d| (without_checksum(&d.desc), d.range_end))
+            .collect();
+        Ok(listed
+            .descriptors
+            .iter()
+            .filter(|record| is_ranged(&record.desc))
+            .any(|record| {
+                let end = range_ends.get(&without_checksum(&record.desc));
+                match (end, record.next_index.or(record.next)) {
+                    (Some(end), Some(next)) => next > end.saturating_add(1),
+                    _ => true,
+                }
+            }))
     }
 
     // A large history fetched grows Core's memory past what unloadwallet returns.
@@ -1524,5 +1586,160 @@ mod tests {
         ));
         assert!(scan_one_address(&rpc, false, &HistoryLimit::default()).is_err());
         assert!(!fetched_history(&calls));
+    }
+
+    /// A ranged change descriptor, without its checksum.
+    const RANGED: &str = "wpkh(tpubD6NzVbkrYhZ4XgiXtGrdW5XDAPFCL9h7we1vwNCpn8tGbBcgfVYjXyhWo4E1xkh56hjod1RhGjxbaTLV3X4FyWuejifB9jusQ46QzG87VKp/1/*)";
+
+    /// The receive descriptor of the same key, without its checksum.
+    const RANGED_RECEIVE: &str = "wpkh(tpubD6NzVbkrYhZ4XgiXtGrdW5XDAPFCL9h7we1vwNCpn8tGbBcgfVYjXyhWo4E1xkh56hjod1RhGjxbaTLV3X4FyWuejifB9jusQ46QzG87VKp/0/*)";
+
+    /// What a scan of `descs`, each derived up to index 1, returns on a node that answers
+    /// listdescriptors with `listing`, and the methods it was called with and the warnings
+    /// it gave, over two scans.
+    fn scan_listing(
+        descs: &[&str],
+        listing: (&'static str, String),
+    ) -> (WalletHistoryResult, Vec<String>, Vec<String>) {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&calls);
+        let rpc = serve_node(move |method| {
+            seen.lock().unwrap().push(method.to_owned());
+            let result = match method {
+                "createwallet" => json!({ "name": "scan" }),
+                "importdescriptors" => json!([{ "success": true }]),
+                "listdescriptors" => return listing.clone(),
+                "deriveaddresses" => json!([ADDR]),
+                "getblockcount" => json!(112),
+                "listtransactions" | "listunspent" => json!([]),
+                "getrawtransaction" => return ("200 OK", "[]".to_owned()),
+                _ => Value::Null,
+            };
+            (
+                "200 OK",
+                json!({ "result": result, "error": null }).to_string(),
+            )
+        });
+        let warnings = Arc::new(Mutex::new(Vec::new()));
+        let said = Arc::clone(&warnings);
+        let rpc = rpc.with_warning_sink(move |warning| said.lock().unwrap().push(warning.into()));
+        let scan = || {
+            use stealth_model::gateway::BlockchainGateway;
+            let descriptors: Vec<ResolvedDescriptor> = descs
+                .iter()
+                .map(|desc| ResolvedDescriptor {
+                    desc: format!("{desc}#00000000"),
+                    internal: true,
+                    active: true,
+                    range_end: 1,
+                })
+                .collect();
+            rpc.scan_descriptors(&descriptors, false, &HistoryLimit::unlimited())
+        };
+        let history = scan().and(scan());
+        let calls = calls.lock().unwrap().clone();
+        let warnings = warnings.lock().unwrap().clone();
+        (history, calls, warnings)
+    }
+
+    type WalletHistoryResult = Result<stealth_model::gateway::WalletHistory, AnalysisError>;
+
+    #[test]
+    fn a_wallet_index_used_past_the_derived_range_is_reported() {
+        let ranged = |desc: &str, next: Value| {
+            let mut record = json!({
+                "desc": format!("{desc}#qqqqqqqq"),
+                "internal": true, "active": true, "range": [0, 1001],
+            });
+            if let (Some(map), Some(fields)) = (record.as_object_mut(), next.as_object()) {
+                map.extend(fields.clone());
+            }
+            record
+        };
+        let record = |next: Value| ranged(RANGED, next);
+        let addr = json!({ "desc": format!("addr({ADDR})#qqqqqqqq"), "timestamp": 0 });
+        let reply = |descriptors: Value| {
+            let result = json!({ "wallet_name": "scan", "descriptors": descriptors });
+            let reply = json!({ "result": result, "error": null });
+            ("200 OK", reply.to_string())
+        };
+        // (listed descriptors, whether the wallet used an address past index 1)
+        let cases = [
+            (
+                json!([record(json!({ "next": 2, "next_index": 2 }))]),
+                false,
+            ),
+            (json!([record(json!({ "next": 3, "next_index": 3 }))]), true),
+            (json!([record(json!({ "next_index": 3 }))]), true),
+            (json!([record(json!({ "next": 3 }))]), true),
+            (json!([record(json!({ "next_index": 2 }))]), false),
+            (json!([record(json!({ "next": 2 }))]), false),
+            // A node that gives both names reads the newer one.
+            (
+                json!([record(json!({ "next": 3, "next_index": 2 }))]),
+                false,
+            ),
+            (json!([record(json!({ "next": 0 })), addr]), false),
+            // A node that does not say how far the wallet has used its addresses.
+            (json!([record(json!({}))]), true),
+        ];
+        for (listed, used) in cases {
+            let (history, _, warnings) = scan_listing(&[RANGED], reply(listed.clone()));
+            let history = history.expect("scan");
+            assert_eq!(history.used_past_derived_range, used, "{listed}");
+            assert!(warnings.is_empty(), "{warnings:?}");
+        }
+        // Of two ranged descriptors, one used past the range is enough.
+        let listed = json!([
+            record(json!({ "next_index": 2 })),
+            ranged(
+                RANGED_RECEIVE,
+                json!({ "internal": false, "next_index": 3 })
+            ),
+        ]);
+        let (history, _, _) = scan_listing(&[RANGED, RANGED_RECEIVE], reply(listed));
+        assert!(history.expect("scan").used_past_derived_range);
+        // Core lists a key origin pasted with apostrophes in its h spelling: the same descriptor.
+        let origin = |hardened: &str| {
+            RANGED.replacen(
+                "wpkh(",
+                &format!("wpkh([d34db33f/84{hardened}/1{hardened}/0{hardened}]"),
+                1,
+            )
+        };
+        let listed = json!([ranged(&origin("h"), json!({ "next_index": 2 }))]);
+        let (history, _, _) = scan_listing(&[&origin("'")], reply(listed));
+        assert!(!history.expect("scan").used_past_derived_range);
+        // A ranged descriptor the scan did not import may hold the wallet's coins.
+        let listed = json!([
+            record(json!({ "next_index": 2 })),
+            ranged(
+                RANGED_RECEIVE,
+                json!({ "internal": false, "next_index": 0 })
+            ),
+        ]);
+        let (history, _, _) = scan_listing(&[RANGED], reply(listed));
+        assert!(history.expect("scan").used_past_derived_range);
+        // A scan of no ranged descriptor derives every address it counts: no call.
+        let (history, calls, _) = scan_listing(&[&format!("addr({ADDR})")], reply(json!([])));
+        assert!(!history.expect("scan").used_past_derived_range);
+        assert!(!calls.iter().any(|m| m == "listdescriptors"), "{calls:?}");
+        // A node that refuses the call: the counts are floors, said once per gateway.
+        let not_found = json!({
+            "result": null,
+            "error": { "code": -32601, "message": "Method not found" },
+        });
+        for refusal in [
+            ("403 Forbidden", String::new()),
+            ("500 Internal Server Error", not_found.to_string()),
+        ] {
+            let (history, _, warnings) = scan_listing(&[RANGED], refusal);
+            assert!(history.expect("scan").used_past_derived_range);
+            assert_eq!(warnings.len(), 1, "{warnings:?}");
+            assert!(warnings[0].contains("listdescriptors"), "{warnings:?}");
+        }
+        // Any other failure fails the scan.
+        let (history, _, _) = scan_listing(&[RANGED], ("200 OK", "{\"result\": 5}".to_owned()));
+        assert!(history.is_err(), "{history:?}");
     }
 }

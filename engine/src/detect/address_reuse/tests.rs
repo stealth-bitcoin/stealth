@@ -129,9 +129,15 @@ fn reuse_correction_at(
         derived_addresses: HashSet::new(),
         ranged_addresses: HashSet::new(),
         left_out: Default::default(),
+        used_past_derived_range: false,
     };
     let mut findings = Vec::new();
-    TxGraph::from_wallet_history(history).detect_address_reuse(&mut findings);
+    let graph = TxGraph::from_wallet_history(history);
+    graph.detect_address_reuse(
+        &graph.signed_inputs(),
+        graph.signed_inputs_exact(),
+        &mut findings,
+    );
     let reuse: Vec<_> = findings
         .into_iter()
         .filter(|f| f.vulnerability_type == VulnerabilityType::AddressReuse)
@@ -251,4 +257,129 @@ fn a_payment_from_someone_else_with_their_change_is_no_change_of_ours() {
         3,
     );
     assert!(!correction.contains(CHANGE_BACK), "{correction}");
+}
+
+/// The address-reuse finding of a graph over `history`.
+fn reuse_of(history: WalletHistory, complete: bool) -> crate::types::Finding {
+    let mut findings = Vec::new();
+    let graph = crate::detect::signatures::tests::graph(history, complete);
+    graph.detect_address_reuse(
+        &graph.signed_inputs(),
+        graph.signed_inputs_exact(),
+        &mut findings,
+    );
+    assert_eq!(findings.len(), 1, "{findings:?}");
+    findings.remove(0)
+}
+
+#[test]
+fn the_reuse_finding_counts_the_coins_spent_from_its_address() {
+    use crate::detect::signatures::tests::{spend_txid, spent_from, tr, with_unloaded_parent, wsh};
+    let (a, t, w) = (wpkh(1), tr(1), wsh(1));
+    let unspent = |n: u32| WalletHistory {
+        transactions: spent_from(&a, n)
+            .transactions
+            .into_iter()
+            .filter(|(_, tx)| tx.vin.iter().all(|i| i.coinbase))
+            .collect(),
+        ..spent_from(&a, n)
+    };
+    // Two coins at the address, one of them spent.
+    let one_spent = |address: &crate::detect::signatures::tests::Addr| WalletHistory {
+        transactions: spent_from(address, 2)
+            .transactions
+            .into_iter()
+            .filter(|(txid, _)| *txid != spend_txid(1))
+            .collect(),
+        ..spent_from(address, 2)
+    };
+    let one_key = ", each one signed under the same key";
+    let cases = [
+        (
+            spent_from(&a, 3),
+            true,
+            &a,
+            format!("across 3 transactions, 3 coins spent from it{one_key}"),
+            3,
+            false,
+        ),
+        (
+            spent_from(&a, 3),
+            false,
+            &a,
+            format!("across 3 transactions, at least 3 coins spent from it{one_key}"),
+            3,
+            true,
+        ),
+        (
+            with_unloaded_parent(spent_from(&a, 3), &a),
+            true,
+            &a,
+            format!("across 4 transactions, at least 3 coins spent from it{one_key}"),
+            3,
+            true,
+        ),
+        (
+            spent_from(&t, 3),
+            true,
+            &t,
+            "across 3 transactions, 3 coins spent from it, each spend normally signed with the address's key or keys"
+                .into(),
+            3,
+            false,
+        ),
+        (
+            spent_from(&w, 3),
+            true,
+            &w,
+            "across 3 transactions, 3 coins spent from it, each spend normally signed with the address's key or keys"
+                .into(),
+            3,
+            false,
+        ),
+        (
+            one_spent(&a),
+            true,
+            &a,
+            "across 2 transactions, 1 coin spent from it, signed under its key".into(),
+            1,
+            false,
+        ),
+        (
+            one_spent(&t),
+            true,
+            &t,
+            "across 2 transactions, 1 coin spent from it, normally signed with the address's key or keys"
+                .into(),
+            1,
+            false,
+        ),
+        (
+            unspent(2),
+            true,
+            &a,
+            "across 2 transactions, 0 coins spent from it".into(),
+            0,
+            false,
+        ),
+        (
+            unspent(2),
+            false,
+            &a,
+            "across 2 transactions".into(),
+            0,
+            true,
+        ),
+    ];
+    for (history, complete, address, tail, signed, at_least) in cases {
+        let reuse = reuse_of(history, complete);
+        let shown = address.assume_checked_ref();
+        assert_eq!(
+            reuse.description,
+            format!("Address {shown} (receive) reused {tail}")
+        );
+        let details = reuse.details.expect("details");
+        assert_eq!(details["signed_inputs"], signed, "{details}");
+        assert_eq!(details["signed_inputs_at_least"], at_least, "{details}");
+    }
 }

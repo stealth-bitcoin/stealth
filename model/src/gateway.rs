@@ -268,6 +268,11 @@ pub struct WalletHistory {
     /// Wallet transactions left out above, by why.
     #[serde(default)]
     pub left_out: LeftOut,
+    /// Set by the descriptor scan path when the history may lack transactions of the user's:
+    /// the scan wallet has seen a payment past the range the scan derives, lists a ranged
+    /// descriptor the scan did not import or no next index, or the node refused to list them.
+    #[serde(default)]
+    pub used_past_derived_range: bool,
 }
 
 /// Wallet transactions kept out of the history, which the report names.

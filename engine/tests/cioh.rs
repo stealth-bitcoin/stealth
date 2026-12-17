@@ -112,6 +112,7 @@ fn spend_history(
         derived_addresses: ours.iter().cloned().collect(),
         ranged_addresses: ours.iter().cloned().collect(),
         left_out: Default::default(),
+        used_past_derived_range: false,
     };
     (history, spend)
 }
@@ -261,6 +262,7 @@ fn dust_correction(a: &Address<NetworkUnchecked>, outputs: Vec<TxOutput>) -> Str
         derived_addresses: HashSet::from([a.clone()]),
         ranged_addresses: HashSet::from([a.clone()]),
         left_out: Default::default(),
+        used_past_derived_range: false,
     };
     TxGraph::from_wallet_history(history)
         .detect_all(&DetectorThresholds::default(), None, None)

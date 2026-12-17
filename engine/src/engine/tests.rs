@@ -81,6 +81,7 @@ fn chain_history(payments: u32, still_unspent: u32) -> WalletHistory {
         derived_addresses: HashSet::from([addr()]),
         ranged_addresses: HashSet::new(),
         left_out: Default::default(),
+        used_past_derived_range: false,
     }
 }
 
@@ -740,6 +741,7 @@ fn dust_whose_spend_is_in_the_history_needs_no_node_call() {
         derived_addresses: HashSet::from([addr()]),
         ranged_addresses: HashSet::new(),
         left_out: Default::default(),
+        used_past_derived_range: false,
     };
     let mut gateway = FakeGateway::new(Ok(history));
     let report = dust_scan(&mut gateway);
@@ -799,6 +801,7 @@ fn dust_descriptor_scan(
         derived_addresses: HashSet::from([addr()]),
         ranged_addresses: HashSet::new(),
         left_out: Default::default(),
+        used_past_derived_range: false,
     });
     AnalysisEngine::new(&*gateway, EngineSettings::default())
         .analyze(ScanTarget::Descriptor(format!("addr({ADDR})")))
@@ -924,6 +927,7 @@ fn pasted_dust_with_a_confirmed_spend_in_the_history_is_spent_without_asking() {
         derived_addresses: HashSet::from([addr()]),
         ranged_addresses: HashSet::new(),
         left_out: Default::default(),
+        used_past_derived_range: false,
     };
     let mut gateway = FakeGateway::new(Ok(history));
     gateway.unspent = Err("node unreachable".into());
@@ -966,6 +970,7 @@ fn unconfirmed_dust_listed_by_the_address_history_is_unspent_without_asking() {
         derived_addresses: HashSet::from([addr()]),
         ranged_addresses: HashSet::new(),
         left_out: Default::default(),
+        used_past_derived_range: false,
     };
     let mut gateway = FakeGateway::new(Ok(history));
     gateway.transactions.insert(txid(DUST_PARENT), parent);
@@ -1134,4 +1139,38 @@ fn a_utxo_scan_names_the_replaced_and_abandoned_txs_of_the_address_history() {
     assert_eq!(report.stats.unavailable_txids, [txid(43)]);
     assert_eq!(report.stats.mempool_conflicted_txids.len(), 1);
     assert_eq!(report.stats.abandoned_txids, [txid(42)]);
+}
+
+/// What the node knows about the address: it received `coins` coinbase outputs and spent
+/// each alone, so every parent is in the history.
+fn spent_history(coins: u32) -> WalletHistory {
+    crate::detect::spent_from(&addr(), coins)
+}
+
+#[test]
+fn a_descriptor_scan_counts_the_coins_spent_and_a_utxo_scan_gives_a_floor() {
+    let mut gateway = FakeGateway::new(Ok(spent_history(3)));
+    let descriptor = AnalysisEngine::new(&gateway, EngineSettings::default())
+        .analyze(ScanTarget::Descriptor(format!("addr({ADDR})")))
+        .expect("descriptor scan");
+    let reuse = address_reuse(&descriptor).expect("address reuse finding");
+    assert!(
+        reuse
+            .description
+            .ends_with("reused across 3 transactions, 3 coins spent from it, each one signed under the same key"),
+        "{}",
+        reuse.description
+    );
+    // The pasted output's address had its history served, but a UTXO scan may still lack
+    // spends: the count stays a floor.
+    gateway.transactions = spent_history(3).transactions;
+    let pasted = scan(&gateway);
+    let reuse = address_reuse(&pasted).expect("address reuse finding");
+    assert!(
+        reuse
+            .description
+            .ends_with("reused across 3 transactions, at least 3 coins spent from it, each one signed under the same key"),
+        "{}",
+        reuse.description
+    );
 }
