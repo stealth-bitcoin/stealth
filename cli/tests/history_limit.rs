@@ -1,5 +1,7 @@
 //! The CLI against a regtest node, at the history limit.
 
+mod common;
+
 #[cfg(unix)]
 use std::os::unix::process::ExitStatusExt;
 use std::process::{Command, Output, Stdio};
@@ -32,7 +34,7 @@ fn node_with_an_address_paid_five_times_and(args: &[&'static str]) -> (Node, Add
 
 // stdin is not a terminal here, so nobody is asked.
 fn scan(node: &Node, address: &Address, flags: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_stealth-cli"))
+    common::isolated(env!("CARGO_BIN_EXE_stealth-cli"))
         .args(["scan", "--descriptor", &format!("addr({address})")])
         .args(["--rpc-url", &node.rpc_url()])
         .arg("--rpc-cookie")
@@ -141,7 +143,7 @@ fn answer_at_the_prompt_typed_ahead(
     // SAFETY: both descriptors were just opened and are owned by nobody else.
     let (master, slave) = unsafe { (OwnedFd::from_raw_fd(master), OwnedFd::from_raw_fd(slave)) };
 
-    let mut child = Command::new(env!("CARGO_BIN_EXE_stealth-cli"));
+    let mut child = common::isolated(env!("CARGO_BIN_EXE_stealth-cli"));
     child
         .arg("scan")
         .args(input)
@@ -239,7 +241,7 @@ fn ctrl_c_outside_the_question_dies_by_sigint_at_once() {
     // A node that takes the connection and never answers keeps the scan waiting.
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
     let port = listener.local_addr().expect("port").port();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_stealth-cli"))
+    let mut child = common::isolated(env!("CARGO_BIN_EXE_stealth-cli"))
         .args([
             "scan",
             "--descriptor",
@@ -382,7 +384,7 @@ fn a_scan_started_in_the_background_stops_with_the_hint_instead_of_asking() {
     let (master, slave) = unsafe { (OwnedFd::from_raw_fd(master), OwnedFd::from_raw_fd(slave)) };
 
     // A job-control shell on the terminal starts the scan as a background job.
-    let mut shell = Command::new("bash");
+    let mut shell = common::isolated("bash");
     shell
         .args([
             "-c",
@@ -456,7 +458,7 @@ fn a_scan_started_with_sigint_ignored_keeps_ignoring_it() {
     // A node that takes the connection and never answers keeps the scan waiting.
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
     let port = listener.local_addr().expect("port").port();
-    let mut child = Command::new("bash")
+    let mut child = common::isolated("bash")
         .args(["-c", "trap '' INT; exec \"$0\" \"$@\""])
         .arg(env!("CARGO_BIN_EXE_stealth-cli"))
         .args([

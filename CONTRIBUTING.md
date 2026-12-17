@@ -176,6 +176,12 @@ once:
 cargo test --workspace -- --test-threads=2
 ```
 
+`api/tests/isolation.rs` fails any `Command::new` in the api, cli and engine tests that does not
+go through `common::isolated` or `common::command_in`, so a test never reads the machine's
+`HOME`, working directory or environment. Those two helpers exist in the api and cli crates
+only. The one exception is a `bitcoind` started with its own `-datadir=`, which is also the only
+process an engine test may start.
+
 Each commit must build and pass on its own. `scripts/test-each-commit.sh` checks out every
 commit your branch adds, oldest first, and runs fmt, clippy and `cargo test --workspace` at
 each, plus the frontend's tests and build where the commit touches `frontend/`. It hides

@@ -1,8 +1,8 @@
-use std::process::Command;
+mod common;
 
 // The bind address is invalid, so a run that gets past origin parsing still exits.
-fn api_command() -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_stealth-api"));
+fn api_command() -> common::Isolated {
+    let mut command = common::isolated(env!("CARGO_BIN_EXE_stealth-api"));
     command
         .env_remove("STEALTH_API_ALLOW_ORIGINS")
         .env("STEALTH_API_BIND", "not-an-address")
@@ -288,7 +288,7 @@ fn help_lists_the_host_options() {
 fn spawn_api_on_any_port(args: &[&str], env: &[(&str, &str)]) -> (RunningApi, u16, Vec<String>) {
     use std::io::BufRead;
 
-    let mut command = Command::new(env!("CARGO_BIN_EXE_stealth-api"));
+    let mut command = common::isolated(env!("CARGO_BIN_EXE_stealth-api"));
     command
         .args(args)
         .env_remove("STEALTH_API_ALLOW_ORIGINS")
