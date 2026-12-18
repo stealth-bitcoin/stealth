@@ -75,6 +75,9 @@ impl TxGraph {
                 }
                 continue;
             }
+            // A payment received with a coin of the user's added looks like change.
+            let received = self.received_with_others(txid);
+            let own_outputs = our_outs.len();
 
             let in_types: HashSet<String> = our_in
                 .iter()
@@ -154,29 +157,56 @@ impl TxGraph {
             }
 
             if !problems.is_empty() {
-                let problems = cap_reasons(problems, MAX_CHANGE_REASONS);
+                let mut problems = cap_reasons(problems, MAX_CHANGE_REASONS);
+                let mut details = json!({ "txid": txid });
+                if let Some(received) = &received {
+                    problems.push(format!(
+                        "If {} not yours, this is a PayJoin you received and {}, not change",
+                        received.inputs_phrase(),
+                        if own_outputs == 1 {
+                            "your output is the payment"
+                        } else {
+                            "your outputs are the payment"
+                        }
+                    ));
+                    received.describe(&mut details);
+                }
+                details["reasons"] = json!(problems);
                 findings.push(Finding {
                     vulnerability_type: VulnerabilityType::ChangeDetection,
-                    severity: Severity::Medium,
+                    // What looks like change may be the payment of a PayJoin received.
+                    severity: if received.is_some() {
+                        Severity::Low
+                    } else {
+                        Severity::Medium
+                    },
                     description: format!(
                         "TX {} has identifiable change output(s) ({} heuristic(s) matched)",
                         txid,
                         matched.len()
                     ),
-                    details: Some(json!({
-                        "txid": txid,
-                        "reasons": problems,
-                    })),
-                    correction: Some(format!(
-                        "{}Use PayJoin (BIP-78) so the receiver also contributes an input. \
-                         Avoid sending round amounts so the change amount is not the obvious leftover.",
-                        if change_back {
-                            "Send change to a fresh change address, never back to the address \
-                             you spent from; wallets do this by default. "
-                        } else {
-                            ""
-                        }
-                    )),
+                    details: Some(details),
+                    // Advice that fits both readings of a possible PayJoin received.
+                    correction: Some(if received.is_some() {
+                        "If this was a PayJoin you received, the output is your payment and \
+                         there is nothing to fix. If those inputs are yours, this spend links \
+                         them to your other coins in it: keep coins of different accounts or \
+                         wallets apart, and send change to a fresh change address, never back \
+                         to the address you spent from."
+                            .to_string()
+                    } else {
+                        format!(
+                            "{}Use PayJoin (BIP-78) so the receiver also contributes an input. \
+                             Avoid sending round amounts so the change amount is not the obvious \
+                             leftover.",
+                            if change_back {
+                                "Send change to a fresh change address, never back to the \
+                                 address you spent from; wallets do this by default. "
+                            } else {
+                                ""
+                            }
+                        )
+                    }),
                 });
             }
         }
@@ -279,6 +309,7 @@ impl TxGraph {
                     continue;
                 }
                 // A round's equal outputs are mixed coins, not change.
+                let received = self.received_with_others(&txid);
                 if !(toxic_lower..=toxic_upper).contains(&out.value)
                     || self.coinjoin_denomination(&txid, out.value)
                     || (self.coinjoin_shaped(&txid)
@@ -337,30 +368,46 @@ impl TxGraph {
                         if_yours
                     ),
                 };
+                let mut details = json!({
+                    "source_txid": txid.to_string(),
+                    "change_vout": out.index,
+                    "change_address": out.address.assume_checked_ref().to_string(),
+                    "change_sats": sats,
+                    "spending_txid": child_txid.to_string(),
+                    "total_inputs_in_child": child_inputs.len(),
+                    "tied_addresses": tied,
+                    "possibly_tied_addresses": possibly_tied,
+                });
+                if let Some(received) = &received {
+                    received.describe(&mut details);
+                }
 
                 findings.push(Finding {
                     vulnerability_type: VulnerabilityType::ToxicChange,
                     // A tie only to addresses the scan cannot attribute may not be the user's.
-                    severity: if !tied.is_empty() && own_larger {
+                    severity: if received.is_some() {
+                        // It may be the payment of a PayJoin received, not change.
+                        Severity::Low
+                    } else if !tied.is_empty() && own_larger {
                         Severity::High
                     } else {
                         Severity::Medium
                     },
                     description: format!(
                         "Toxic change ({} sats) from TX {}:{} was later spent with a larger \
-                         coin in TX {}, {}",
-                        sats, txid, out.index, child_txid, ties
+                         coin in TX {}, {}{}",
+                        sats,
+                        txid,
+                        out.index,
+                        child_txid,
+                        ties,
+                        received
+                            .as_ref()
+                            .map(|r| r.condition(&txid))
+                            .map(|c| format!("; {c} and this output is the payment, not change"))
+                            .unwrap_or_default()
                     ),
-                    details: Some(json!({
-                        "source_txid": txid.to_string(),
-                        "change_vout": out.index,
-                        "change_address": out.address.assume_checked_ref().to_string(),
-                        "change_sats": sats,
-                        "spending_txid": child_txid.to_string(),
-                        "total_inputs_in_child": child_inputs.len(),
-                        "tied_addresses": tied,
-                        "possibly_tied_addresses": possibly_tied,
-                    })),
+                    details: Some(details),
                     correction: Some(
                         "Freeze small change like this in your wallet from now on and never \
                          merge it with your other coins: that ties their addresses together."

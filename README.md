@@ -105,7 +105,7 @@ Stealth currently runs **16 detectors** in `stealth-engine`.
 | 2   | `CIOH`                   | HIGH - CRITICAL  | Multi-input ownership linkage                          |
 | 3   | `DUST`                   | LOW - CRITICAL   | Dust outputs received/spent (escalated to CRITICAL when the parent matches a dust-attack pattern; LOW when the parent spends a non-dust coin the scan knows is yours, so the coin is your small change; dust moved on its own keeps the origin of the dust it came from; a CoinJoin-shaped parent's small output stays received dust, unless it is your odd output of a round you put a normal coin into, which is your change) |
 | 4   | `DUST_SPENDING`          | MEDIUM - HIGH (MEDIUM only for possible ties in partial scans) | Dust merged with normal inputs |
-| 5   | `CHANGE_DETECTION`       | MEDIUM           | Identifiable change output patterns                    |
+| 5   | `CHANGE_DETECTION`       | LOW - MEDIUM (LOW only for a possible PayJoin received) | Identifiable change output patterns |
 | 6   | `CONSOLIDATION`          | MEDIUM           | Consolidation transactions linking clusters            |
 | 7   | `SCRIPT_TYPE_MIXING`     | HIGH             | Mixed script types that fingerprint wallet behavior    |
 | 8   | `CLUSTER_MERGE`          | HIGH             | Previously separate clusters merged on-chain           |
@@ -116,7 +116,7 @@ Stealth currently runs **16 detectors** in `stealth-engine`.
 | 13  | `PEEL_CHAIN`             | HIGH - CRITICAL  | Repeated peeling flow across hops                      |
 | 14  | `DETERMINISTIC_LINK`     | HIGH             | Deterministic input-output mapping                     |
 | 15  | `UNNECESSARY_INPUT`      | MEDIUM           | Extra inputs increasing CIOH exposure                  |
-| 16  | `TOXIC_CHANGE`           | MEDIUM - HIGH (MEDIUM only for possible ties in partial scans) | Toxic change consolidation patterns |
+| 16  | `TOXIC_CHANGE`           | LOW - HIGH (LOW only for a possible PayJoin received; MEDIUM only for possible ties in partial scans) | Toxic change consolidation patterns |
 
 A CoinJoin round is recognised by its shape: at least three outputs of one value, at least
 as many distinct input addresses as those equal outputs (every party brings a coin; a batch
@@ -140,6 +140,24 @@ together when you brought coins from two or more: together they paid for that ch
 links them even though `CIOH` is silent. `TOXIC_CHANGE` reports it, under the same input
 condition, once it is merged with a larger coin, if it is within the toxic change band (546
 to 10,000 sats by default).
+
+In a transaction you spent from where some other input is not in the scan and that is not a
+CoinJoin round (the round rules above come first), Stealth looks at your balance in it: the
+sum of your outputs minus the sum of your inputs. You look like the receiver of a PayJoin,
+who adds a coin to the payment, when you get back more than you put in by more than the
+transaction's fee, every input is known, and none of your outputs pays the same value as
+another party's (that is a mix, such as a two-party join). A gain within the fee is what a
+counterparty paying the fee, or a mix maker's fee, leaves. Stealth cannot prove the other
+inputs are not yours: they may be coins of another account, script type or wallet you did
+not scan, or past the derivation range, and then the transaction is your own spend and its
+change leaks. So it never hides the finding. `CHANGE_DETECTION`, `TOXIC_CHANGE`, the
+own-change origin of `DUST` and the change line of `ADDRESS_REUSE` stay, and each says that
+if those inputs are not yours, this is a PayJoin you received and the output is the payment,
+not change. `CHANGE_DETECTION` and `TOXIC_CHANGE` drop to LOW for it (own-change `DUST` is
+LOW already), and `ADDRESS_REUSE` adds the advice to receive each PayJoin at a fresh address.
+When you put in more than you got back, you paid or mixed, and change sent back to the
+address you spent from is reported as before. PayJoins between other people are not looked
+for.
 
 ### Warning types
 

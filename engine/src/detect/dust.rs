@@ -7,6 +7,7 @@ use bitcoin::{Address, Amount, OutPoint, Txid};
 use serde_json::json;
 
 use super::list_addresses;
+use super::payjoin::Received;
 use crate::config::DetectorThresholds;
 use crate::gateway::DecodedTransaction;
 use crate::graph::TxGraph;
@@ -70,6 +71,9 @@ struct Spend {
     /// When the coin was moved from an output of the spend, the own input addresses of the
     /// coin's own parent.
     moved_by: Option<Vec<String>>,
+    /// When the spend may be a PayJoin the user received, its other inputs, which make it
+    /// one if they are not the user's.
+    payjoin: Option<Received>,
 }
 
 impl Origin {
@@ -91,7 +95,8 @@ impl Origin {
     }
 
     /// Adds the origin to `details`, with the input addresses of the coin's parent that make
-    /// it the user's, or possibly theirs, and the spend it was moved from.
+    /// it the user's, or possibly theirs, the spend it was moved from, and the other inputs
+    /// of a spend that may be a PayJoin they received.
     fn describe(&self, details: &mut serde_json::Value) {
         details["origin"] = json!(self.label());
         if let Origin::OwnChange(spend)
@@ -104,6 +109,9 @@ impl Origin {
                     details["source_txid"] = json!(spend.txid);
                 }
                 None => details["linking_input_addresses"] = json!(spend.linking),
+            }
+            if let Some(received) = &spend.payjoin {
+                received.describe(details);
             }
         }
     }
@@ -120,18 +128,32 @@ impl Origin {
             Origin::OwnChange(Spend {
                 txid,
                 from,
-                moved_by: None,
+                moved_by,
+                payjoin,
                 ..
-            }) => format!(
-                "; it {is} small change of your own spend in TX {txid}, which {spends} your \
-                 coins at {}",
-                list_addresses(from)
-            ),
-            Origin::OwnChange(Spend { txid, from, .. }) => format!(
-                "; it was moved from change of your own spend in TX {txid}, which spent your \
-                 coins at {}",
-                list_addresses(from)
-            ),
+            }) => {
+                let payjoin = payjoin
+                    .as_ref()
+                    .map(|r| {
+                        format!(
+                            "; {} and this coin is part of the payment, not change",
+                            r.condition(txid)
+                        )
+                    })
+                    .unwrap_or_default();
+                match moved_by {
+                    None => format!(
+                        "; it {is} small change of your own spend in TX {txid}, which {spends} \
+                         your coins at {}{payjoin}",
+                        list_addresses(from)
+                    ),
+                    Some(_) => format!(
+                        "; it was moved from change of your own spend in TX {txid}, which spent \
+                         your coins at {}{payjoin}",
+                        list_addresses(from)
+                    ),
+                }
+            }
             Origin::PossiblyOwnChange(Spend {
                 txid,
                 from,
@@ -391,6 +413,7 @@ impl TxGraph {
             linking: from.clone(),
             from,
             moved_by: None,
+            payjoin: None,
         }))
     }
 
@@ -455,9 +478,13 @@ impl TxGraph {
             linking: from.clone(),
             from,
             moved_by: None,
+            payjoin: None,
         };
         if own_normal {
-            return (Origin::OwnChange(spend(own)), None);
+            let mut found = spend(own);
+            // It may be part of a PayJoin received; the origin stays, with the condition.
+            found.payjoin = self.received_with_others(parent);
+            return (Origin::OwnChange(found), None);
         }
         // A normal coin the scan cannot attribute may be the user's: then this is their spend,
         // not a move of dust alone.

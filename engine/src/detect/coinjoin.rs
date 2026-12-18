@@ -89,4 +89,4 @@ fn round_outputs(values: &HashMap<Amount, usize>) -> bool {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

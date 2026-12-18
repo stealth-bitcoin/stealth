@@ -16,6 +16,7 @@ mod coinjoin;
 mod dust;
 mod linkage;
 mod origins;
+mod payjoin;
 
 /// Most addresses a description names before "and N more"; details keep them all.
 const MAX_LISTED_ADDRESSES: usize = 5;

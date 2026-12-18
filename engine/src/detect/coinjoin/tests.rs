@@ -1,4 +1,5 @@
-//! Unit tests for CoinJoin recognition and for the detectors that leave a round alone.
+//! Unit tests for CoinJoin recognition and for the detectors that leave a round alone. The
+//! history builder is shared with the PayJoin tests.
 
 use std::collections::{HashMap, HashSet};
 
@@ -17,7 +18,7 @@ use crate::gateway::{
 use crate::graph::TxGraph;
 use crate::types::{Finding, VulnerabilityType};
 
-type Addr = Address<NetworkUnchecked>;
+pub(in crate::detect) type Addr = Address<NetworkUnchecked>;
 
 fn txid(n: u32) -> Txid {
     format!("{n:064x}").parse().expect("txid")
@@ -31,7 +32,7 @@ fn parse(script: ScriptBuf) -> Addr {
         .expect("unchecked address")
 }
 
-fn wpkh(seed: u8) -> Addr {
+pub(in crate::detect) fn wpkh(seed: u8) -> Addr {
     parse(ScriptBuf::new_p2wpkh(&WPubkeyHash::from_byte_array(
         [seed; 20],
     )))
@@ -63,14 +64,14 @@ fn entry(id: Txid, address: Option<&Addr>, category: WalletTxCategory) -> Wallet
 }
 
 /// A history built one tx at a time, seen by a wallet owning `ours`.
-struct Chain {
+pub(in crate::detect) struct Chain {
     ours: Vec<Addr>,
     internal: Vec<Addr>,
     txs: Vec<DecodedTransaction>,
 }
 
 impl Chain {
-    fn new(ours: &[&Addr]) -> Self {
+    pub(in crate::detect) fn new(ours: &[&Addr]) -> Self {
         Chain {
             ours: ours.iter().map(|a| (*a).clone()).collect(),
             internal: Vec::new(),
@@ -103,23 +104,31 @@ impl Chain {
     }
 
     /// A coin of `sats` at `address`, paid by a tx whose own input the history lacks.
-    fn coin(&mut self, address: &Addr, sats: u64) -> (Txid, u32) {
+    pub(in crate::detect) fn coin(&mut self, address: &Addr, sats: u64) -> (Txid, u32) {
         let missing = txid(100_000 + self.txs.len() as u32);
         (self.push(vec![vin(missing, 0)], &[(address, sats)]), 0)
     }
 
     /// A tx spending `inputs` to `outputs`, in order.
-    fn spend(&mut self, inputs: &[(Txid, u32)], outputs: &[(&Addr, u64)]) -> Txid {
+    pub(in crate::detect) fn spend(
+        &mut self,
+        inputs: &[(Txid, u32)],
+        outputs: &[(&Addr, u64)],
+    ) -> Txid {
         self.push(inputs.iter().map(|(t, v)| vin(*t, *v)).collect(), outputs)
     }
 
     /// One fresh coin per entry of `inputs`, all spent together to `outputs`.
-    fn round(&mut self, inputs: &[(&Addr, u64)], outputs: &[(&Addr, u64)]) -> Txid {
+    pub(in crate::detect) fn round(
+        &mut self,
+        inputs: &[(&Addr, u64)],
+        outputs: &[(&Addr, u64)],
+    ) -> Txid {
         let coins: Vec<_> = inputs.iter().map(|(a, s)| self.coin(a, *s)).collect();
         self.spend(&coins, outputs)
     }
 
-    fn graph(&self, partial: bool) -> TxGraph {
+    pub(in crate::detect) fn graph(&self, partial: bool) -> TxGraph {
         let by_id: HashMap<Txid, &DecodedTransaction> =
             self.txs.iter().map(|t| (t.txid, t)).collect();
         let spent: HashSet<(Txid, u32)> = self
@@ -186,7 +195,7 @@ fn run_with(
         .collect()
 }
 
-fn run(graph: &TxGraph, vtype: VulnerabilityType) -> Vec<Finding> {
+pub(in crate::detect) fn run(graph: &TxGraph, vtype: VulnerabilityType) -> Vec<Finding> {
     run_with(graph, &DetectorThresholds::default(), vtype)
 }
 
@@ -578,7 +587,7 @@ fn the_same_txs_built_alone_still_leave_a_behavioral_fingerprint() {
 
 // ── change in a round ───────────────────────────────────────────────────────
 
-fn reasons(finding: &Finding) -> Vec<String> {
+pub(in crate::detect) fn reasons(finding: &Finding) -> Vec<String> {
     finding
         .details
         .as_ref()

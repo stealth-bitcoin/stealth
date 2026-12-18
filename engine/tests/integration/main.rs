@@ -21,6 +21,7 @@ mod history_limit;
 mod linkage;
 mod multipath;
 mod origins;
+mod payjoin;
 mod progress;
 mod scanning;
 mod utxo_mode;
