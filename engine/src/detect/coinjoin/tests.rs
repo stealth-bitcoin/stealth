@@ -103,6 +103,13 @@ impl Chain {
         id
     }
 
+    /// A coinbase transaction paying `outputs`.
+    fn coinbase(&mut self, outputs: &[(&Addr, u64)]) -> Txid {
+        let mut input = vin(txid(0), u32::MAX);
+        input.coinbase = true;
+        self.push(vec![input], outputs)
+    }
+
     /// A coin of `sats` at `address`, paid by a tx whose own input the history lacks.
     pub(in crate::detect) fn coin(&mut self, address: &Addr, sats: u64) -> (Txid, u32) {
         let missing = txid(100_000 + self.txs.len() as u32);
@@ -551,6 +558,58 @@ fn an_equal_batch_from_two_addresses_still_looks_like_an_exchange_withdrawal() {
     exchange_batch(&mut c);
     let findings = run(&c.graph(true), VulnerabilityType::ExchangeOrigin);
     assert_eq!(findings.len(), 1, "{findings:?}");
+}
+
+#[test]
+fn a_coinbase_paying_many_addresses_is_no_exchange_withdrawal_unless_labelled() {
+    // A pool paying miners from its coinbase fans out like a batch withdrawal, but it is a
+    // mining payout unless the user says otherwise. The same outputs from an ordinary spend
+    // still look like a batch.
+    let ours = wpkh(11);
+    let others: Vec<Addr> = (211..=215).map(wpkh).collect();
+    let outputs: Vec<(&Addr, u64)> = others
+        .iter()
+        .chain([&ours])
+        .zip(0..)
+        .map(|(a, n)| (a, 100_000 + 1_000 * n))
+        .collect();
+    for (coinbase, labelled, expected) in [(true, false, 0), (true, true, 1), (false, false, 1)] {
+        let mut c = Chain::new(&[&ours]);
+        let tx = if coinbase {
+            c.coinbase(&outputs)
+        } else {
+            c.round(&[(&wpkh(201), 2_000_000)], &outputs)
+        };
+        let labels = HashSet::from([tx]);
+        let report = c.graph(false).detect_all(
+            &DetectorThresholds::default(),
+            None,
+            labelled.then_some(&labels),
+        );
+        let found = report
+            .findings
+            .iter()
+            .chain(&report.warnings)
+            .filter(|f| f.vulnerability_type == VulnerabilityType::ExchangeOrigin)
+            .count();
+        assert_eq!(
+            found, expected,
+            "coinbase {coinbase}, labelled {labelled}: {report:?}"
+        );
+    }
+}
+
+#[test]
+fn only_a_tx_whose_one_input_is_a_coinbase_is_a_coinbase() {
+    let ours = wpkh(11);
+    let mut c = Chain::new(&[&ours]);
+    let coinbase = c.coinbase(&[(&ours, 100_000)]);
+    let no_input = c.push(Vec::new(), &[(&ours, 100_000)]);
+    let spend = c.round(&[(&wpkh(201), 200_000)], &[(&ours, 100_000)]);
+    let graph = c.graph(false);
+    assert!(graph.is_coinbase(&coinbase));
+    assert!(!graph.is_coinbase(&no_input));
+    assert!(!graph.is_coinbase(&spend));
 }
 
 /// Three Whirlpool-like rounds, each spending a fresh own coin; `strangers` says whether the
