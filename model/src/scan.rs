@@ -55,6 +55,17 @@ pub struct EngineSettings {
 /// Wallet transactions a scan loads before it stops to ask.
 pub const DEFAULT_MAX_WALLET_TXS: u64 = 5_000;
 
+/// Transactions a descriptor scan fetches past the ancestor depth while it follows the
+/// wallet's own transfers, which `listtransactions` leaves out (see [`HistoryLimit`]).
+///
+/// No published limit was found for this walk. 1,000 is the number of change addresses a
+/// scan derives at the default derivation range (indexes 0 to 999): a wallet that pays each
+/// transfer to a fresh change address, as Bitcoin Core does, shows a scan at most about
+/// that many in a row. Each one is a `getrawtransaction` lookup; on one local regtest node a
+/// chain of 1,000 added 0.2 s to a scan and one of 5,000 added 1.2 s, but every level of
+/// the walk is one round trip, so a remote node adds its latency per transfer.
+pub const DEFAULT_MAX_OWN_TRANSFERS: u64 = 1_000;
+
 /// Answers whether to go on loading a history of `tx_count` transactions,
 /// above `limit`.
 pub type AskToGoOn = Arc<dyn Fn(HistoryOf, u64, u64) -> bool + Send + Sync>;
@@ -70,6 +81,10 @@ pub struct HistoryLimit {
     pub ask: Option<AskToGoOn>,
     /// Whose history the count is of, for the question and the error.
     pub of: HistoryOf,
+    /// The most transactions a descriptor scan fetches past the ancestor depth while it
+    /// follows transfers between the wallet's own addresses, failed fetches included; 0
+    /// turns that walk off and `None` lifts the cap.
+    pub max_own_transfers: Option<u64>,
 }
 
 impl HistoryLimit {
@@ -78,6 +93,7 @@ impl HistoryLimit {
             max_txs: None,
             ask: None,
             of: HistoryOf::Wallet,
+            max_own_transfers: None,
         }
     }
 
@@ -86,6 +102,7 @@ impl HistoryLimit {
             max_txs: Some(max_txs),
             ask: None,
             of: HistoryOf::Wallet,
+            max_own_transfers: Some(DEFAULT_MAX_OWN_TRANSFERS),
         }
     }
 
@@ -123,6 +140,7 @@ impl fmt::Debug for HistoryLimit {
             .field("max_txs", &self.max_txs)
             .field("ask", &self.ask.is_some())
             .field("of", &self.of)
+            .field("max_own_transfers", &self.max_own_transfers)
             .finish()
     }
 }
@@ -143,6 +161,16 @@ mod tests {
                 limit: 5_000
             })
         );
+    }
+
+    #[test]
+    fn lifting_the_history_limit_lifts_the_cap_on_own_transfers_too() {
+        assert_eq!(
+            HistoryLimit::default().max_own_transfers,
+            Some(DEFAULT_MAX_OWN_TRANSFERS)
+        );
+        assert_eq!(HistoryLimit::at_most(3).max_own_transfers, Some(1_000));
+        assert_eq!(HistoryLimit::unlimited().max_own_transfers, None);
     }
 
     #[test]

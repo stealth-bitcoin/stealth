@@ -102,6 +102,7 @@ struct FakeGateway {
     scanned: RefCell<Vec<String>>,
     persisted: RefCell<Vec<bool>>,
     limits: RefCell<Vec<Option<u64>>>,
+    own_transfer_caps: RefCell<Vec<Option<u64>>>,
     counted_of: RefCell<Vec<HistoryOf>>,
     unspent: Result<HashSet<OutPoint>, String>,
     failing: HashSet<OutPoint>,
@@ -123,6 +124,7 @@ impl FakeGateway {
             scanned: RefCell::new(Vec::new()),
             persisted: RefCell::new(Vec::new()),
             limits: RefCell::new(Vec::new()),
+            own_transfer_caps: RefCell::new(Vec::new()),
             counted_of: RefCell::new(Vec::new()),
             unspent: Ok(HashSet::new()),
             failing: HashSet::new(),
@@ -158,6 +160,9 @@ impl BlockchainGateway for FakeGateway {
     ) -> Result<WalletHistory, AnalysisError> {
         self.persisted.borrow_mut().push(persist);
         self.limits.borrow_mut().push(limit.max_txs);
+        self.own_transfer_caps
+            .borrow_mut()
+            .push(limit.max_own_transfers);
         self.counted_of.borrow_mut().push(limit.of);
         // With an asker, a history one above the limit, so it is asked.
         if let (Some(limit_txs), Some(_)) = (limit.max_txs, &limit.ask) {
@@ -347,6 +352,29 @@ fn the_address_history_load_of_a_utxo_scan_carries_the_history_limit() {
     assert_eq!(
         gateway.counted_of.borrow().as_slice(),
         [HistoryOf::PastedAddresses, HistoryOf::PastedAddresses]
+    );
+}
+
+#[test]
+fn both_scan_kinds_hand_the_gateway_the_cap_on_own_transfers() {
+    let gateway = FakeGateway::new(Ok(chain_history(3, 1)));
+    let settings = EngineSettings {
+        history_limit: HistoryLimit {
+            max_own_transfers: Some(7),
+            ..HistoryLimit::default()
+        },
+        ..EngineSettings::default()
+    };
+    let engine = AnalysisEngine::new(&gateway, settings);
+    engine
+        .analyze(ScanTarget::Descriptor("wpkh(x/0/*)".into()))
+        .expect("descriptor scan");
+    engine
+        .analyze(ScanTarget::Utxos(vec![pasted()]))
+        .expect("utxo scan");
+    assert_eq!(
+        gateway.own_transfer_caps.borrow().as_slice(),
+        [Some(7), Some(7)]
     );
 }
 

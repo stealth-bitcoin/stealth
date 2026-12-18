@@ -126,7 +126,8 @@ Accepts one mutually-exclusive source:
 | `utxos` | `UtxoInput[]` | Raw UTXO set |
 | `cache_wallet` | `bool` | Optional, default `false`. Keep a watch-only wallet named after the descriptors on the node so repeat scans only pay Core's incremental catch-up. The viewing key stays in the node's wallet directory until removed by hand. |
 | `max_txs` | `number` | Optional, default `5000`. The most transactions the scan loads: of this scan's history, or for a `utxos` body of the history of the pasted outputs' addresses; see below. |
-| `no_limits` | `bool` | Optional, default `false`. Lifts `max_txs`. Cannot be combined with it. |
+| `no_limits` | `bool` | Optional, default `false`. Lifts `max_txs`, and `max_own_transfers` unless that is given. Cannot be combined with `max_txs`. |
+| `max_own_transfers` | `number` | Optional, default `1000`. The most transactions a descriptor scan looks up while it follows transfers between the wallet's own addresses; see below. `0` turns that walk off. `no_limits` lifts it unless it is given. |
 
 **Descriptor scan flow:** creates a blank watch-only wallet, imports the
 descriptor(s) with a full blockchain rescan, builds a `TxGraph`, runs all
@@ -221,6 +222,20 @@ A job from `POST /api/wallet/scans` (same body) ends as `failed`, with
   "limit_exceeded": { "of": "wallet", "tx_count": 12345, "limit": 5000 }
 }
 ```
+
+**Own transfers:** Core's `listtransactions` leaves out a transaction that
+pays only the wallet's change addresses, so a chain of such transfers is
+reached only as ancestors, and the ancestor depth stops there. Past that depth
+a descriptor scan keeps walking back through the transactions that pay one of
+its addresses, one `getrawtransaction` lookup each, at most
+`max_own_transfers` of them (failed lookups count too). Where the cap stops
+the walk, the gateway warns on stderr and the history may lack the spends
+made before it; with `max_own_transfers: 0` it says the walk is off.
+`no_limits` lifts the cap unless `max_own_transfers` is given too. The default
+matches the 1,000 change addresses a scan derives, so it covers a run of
+transfers that each pay a fresh change address; on one local regtest node
+1,000 lookups added about 0.2 s to a scan, while a remote node adds one round
+trip per transfer.
 
 #### Example (real descriptor from Bitcoin Core)
 

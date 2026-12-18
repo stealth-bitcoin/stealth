@@ -78,6 +78,21 @@ pub(crate) fn answering_node(results: Vec<(&'static str, serde_json::Value)>) ->
 pub(crate) fn serve_node(
     reply: impl Fn(&str) -> (&'static str, String) + Send + Sync + 'static,
 ) -> BitcoinCoreRpc {
+    serve_requests(move |request| {
+        // A batch is an array; its first request names the method.
+        let method = request
+            .get("method")
+            .or_else(|| request.get(0).and_then(|r| r.get("method")))
+            .and_then(|m| m.as_str())
+            .unwrap_or_default();
+        reply(method)
+    })
+}
+
+// Serves JSON-RPC over HTTP, replying to each request, or batch of them, as a whole.
+pub(crate) fn serve_requests(
+    reply: impl Fn(&serde_json::Value) -> (&'static str, String) + Send + Sync + 'static,
+) -> BitcoinCoreRpc {
     use std::io::{BufRead, BufReader, Read, Write};
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -107,13 +122,7 @@ pub(crate) fn serve_node(
                     let mut body = vec![0; length];
                     reader.read_exact(&mut body).unwrap();
                     let request: serde_json::Value = serde_json::from_slice(&body).unwrap();
-                    // A batch is an array; its first request names the method.
-                    let method = request
-                        .get("method")
-                        .or_else(|| request.get(0).and_then(|r| r.get("method")))
-                        .and_then(|m| m.as_str().map(str::to_owned))
-                        .unwrap_or_default();
-                    let (status, reply) = reply(&method);
+                    let (status, reply) = reply(&request);
                     let _ = write!(
                         stream,
                         "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{reply}",

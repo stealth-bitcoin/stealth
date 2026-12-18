@@ -1,8 +1,9 @@
 use crate::common::*;
 
+use std::collections::BTreeSet;
 use stealth_bitcoincore::BitcoinCoreConfig;
-use stealth_engine::engine::HistoryLimit;
-use stealth_engine::gateway::ResolvedDescriptor;
+use stealth_engine::engine::{HistoryLimit, DEFAULT_MAX_OWN_TRANSFERS};
+use stealth_engine::gateway::{ResolvedDescriptor, WalletHistory};
 
 // ─── Non-ranged descriptor derivation ──────────────────────────────────────
 
@@ -276,4 +277,139 @@ fn outputs_in_utxo_set_follows_the_chain_and_the_mempool() {
     );
     mine(&node, 1, &da);
     assert_eq!(status(funded), Some(false), "a confirmed spend removes it");
+}
+
+// ─── the wallet's own transfers past the ancestor depth ────────────────────
+
+fn scan_account(gateway: &BitcoinCoreRpc, alice: &corepc_node::Client) -> WalletHistory {
+    scan_account_capped(gateway, alice, Some(DEFAULT_MAX_OWN_TRANSFERS), false)
+}
+
+/// A scan of alice's wpkh account, its walk through own transfers capped at `max_own_transfers`,
+/// through a cache wallet when `persist`.
+fn scan_account_capped(
+    gateway: &BitcoinCoreRpc,
+    alice: &corepc_node::Client,
+    max_own_transfers: Option<u64>,
+    persist: bool,
+) -> WalletHistory {
+    let resolved: Vec<ResolvedDescriptor> = wpkh_account(alice)
+        .into_iter()
+        .map(|desc| ResolvedDescriptor {
+            internal: desc.contains("/1/*"),
+            desc,
+            active: true,
+            range_end: 99,
+        })
+        .collect();
+    let limit = HistoryLimit {
+        max_own_transfers,
+        ..HistoryLimit::default()
+    };
+    gateway
+        .scan_descriptors(&resolved, persist, &limit)
+        .expect("scan_descriptors")
+}
+
+#[test]
+fn a_descriptor_scan_follows_the_wallets_own_transfers_past_the_ancestor_depth() {
+    let node = node();
+    let (alice, first) = own_transfer_chain(&node, 3);
+    let history = scan_account(&gateway_for(&node), &alice);
+    // Listed: the payment to bob. Depth 2 reaches the second transfer only.
+    assert!(history.transactions.contains_key(&first));
+}
+
+#[test]
+fn the_walk_through_the_wallets_own_transfers_stops_at_its_cap() {
+    let node = node();
+    let (alice, first) = own_transfer_chain(&node, 4);
+    let gateway = gateway_for(&node);
+    for persist in [false, true] {
+        let history = scan_account_capped(&gateway, &alice, Some(1), persist);
+        assert!(
+            !history.transactions.contains_key(&first),
+            "persist {persist}"
+        );
+        let history = scan_account_capped(&gateway, &alice, None, persist);
+        assert!(
+            history.transactions.contains_key(&first),
+            "persist {persist}"
+        );
+    }
+}
+
+#[test]
+fn a_wallet_scan_does_not_walk_past_the_ancestor_depth() {
+    let node = node();
+    let (_, first) = own_transfer_chain(&node, 3);
+    // A wallet scan follows no transfers.
+    let history = gateway_for(&node)
+        .scan_wallet("alice")
+        .expect("scan_wallet");
+    assert!(!history.transactions.contains_key(&first));
+}
+
+#[test]
+fn a_descriptor_scan_does_not_follow_a_strangers_transfers() {
+    let node = node();
+    let da = node.client.new_address().unwrap();
+    mine(&node, 110, &da);
+    let alice = node.create_wallet("alice").unwrap();
+    let bob = node.create_wallet("bob").unwrap();
+    fund_coins(&node, &bob, 1, 1_000_000);
+    let stranger_txids: Vec<Txid> = (0..6)
+        .map(|_| {
+            let (input, sats) = only_coin(&bob);
+            merge_into(&node, &[&bob], &[input], bob.new_address().unwrap(), sats);
+            only_coin(&bob).0.txid
+        })
+        .collect();
+    let (input, sats) = only_coin(&bob);
+    merge_into(&node, &[&bob], &[input], alice.new_address().unwrap(), sats);
+    let payment = only_coin(&alice).0.txid;
+
+    let history = scan_account(&gateway_for(&node), &alice);
+    // The payment and its ancestors up to the depth, as before the walk existed.
+    let expected: HashSet<Txid> = [payment, stranger_txids[5], stranger_txids[4]].into();
+    let got: HashSet<Txid> = history.transactions.keys().copied().collect();
+    assert_eq!(got, expected);
+}
+
+#[test]
+fn a_scan_of_addresses_gets_the_same_history_with_or_without_the_walk() {
+    let node = node();
+    let (alice, _) = own_transfer_chain(&node, 4);
+    // The addresses a UTXO scan would load: every one alice's transactions name.
+    let addresses: BTreeSet<String> = scan_account(&gateway_for(&node), &alice)
+        .wallet_txs
+        .iter()
+        .filter_map(|entry| entry.address.as_ref())
+        .map(|address| address.assume_checked_ref().to_string())
+        .collect();
+    let gateway = gateway_for(&node);
+    let resolved: Vec<ResolvedDescriptor> = addresses
+        .iter()
+        .map(|address| ResolvedDescriptor {
+            desc: gateway
+                .normalize_descriptor(&format!("addr({address})"))
+                .unwrap()
+                .remove(0),
+            internal: false,
+            active: false,
+            range_end: 0,
+        })
+        .collect();
+    let txids = |max_own_transfers: Option<u64>| -> BTreeSet<Txid> {
+        let limit = HistoryLimit {
+            max_own_transfers,
+            ..HistoryLimit::default()
+        };
+        let history = gateway
+            .scan_descriptors(&resolved, false, &limit)
+            .expect("scan_descriptors");
+        history.transactions.into_keys().collect()
+    };
+    // Every transaction paying one of the addresses is listed, so the walk finds nothing more.
+    assert_eq!(txids(Some(DEFAULT_MAX_OWN_TRANSFERS)), txids(Some(0)));
 }
