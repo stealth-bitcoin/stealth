@@ -93,6 +93,21 @@ fn change_finding_with(
 
 /// One P2WPKH spend paying `payees`, with 412 345 sats of P2WPKH change.
 fn spend_finding(payees: Vec<(Address<NetworkUnchecked>, u64)>, internal_change: bool) -> Finding {
+    let mut change_findings = spend_findings(payees, internal_change).into_iter();
+    let finding = change_findings.next().expect("a change detection finding");
+    assert!(
+        change_findings.next().is_none(),
+        "one finding per transaction"
+    );
+    finding
+}
+
+/// The change findings of one P2WPKH spend paying `payees`, with 412 345 sats of P2WPKH
+/// change.
+fn spend_findings(
+    payees: Vec<(Address<NetworkUnchecked>, u64)>,
+    internal_change: bool,
+) -> Vec<Finding> {
     let funded = wpkh(1);
     let change = wpkh(2);
     let (fund, spend) = (txid(1), txid(2));
@@ -131,15 +146,10 @@ fn spend_finding(payees: Vec<(Address<NetworkUnchecked>, u64)>, internal_change:
     let mut findings = Vec::new();
     TxGraph::from_wallet_history(history)
         .detect_change_detection(&DetectorThresholds::default(), &mut findings);
-    let mut change_findings = findings
+    findings
         .into_iter()
-        .filter(|f| f.vulnerability_type == VulnerabilityType::ChangeDetection);
-    let finding = change_findings.next().expect("a change detection finding");
-    assert!(
-        change_findings.next().is_none(),
-        "one finding per transaction"
-    );
-    finding
+        .filter(|f| f.vulnerability_type == VulnerabilityType::ChangeDetection)
+        .collect()
 }
 
 fn reasons(finding: &Finding) -> Vec<String> {
@@ -155,35 +165,27 @@ fn reasons(finding: &Finding) -> Vec<String> {
 }
 
 #[test]
-fn the_derivation_path_heuristic_counts_once_however_many_payments() {
-    let finding = change_finding([123_457, 234_567, 345_679]);
-    assert!(
-        finding.description.ends_with("(1 heuristic(s) matched)"),
-        "{}",
-        finding.description
+fn an_internal_change_address_alone_is_no_finding() {
+    // No observer sees a derivation path, and nothing else marks the change.
+    let findings = spend_findings(
+        (101u8..)
+            .map(wpkh)
+            .zip([123_457, 234_567, 345_679])
+            .collect(),
+        true,
     );
-    assert_eq!(
-        reasons(&finding),
-        vec!["Change uses an internal (BIP-44 /1/*) derivation path"]
-    );
-    let correction = finding.correction.as_deref().unwrap_or_default();
-    assert!(correction.starts_with("Use PayJoin"), "{correction}");
+    assert!(findings.is_empty(), "{findings:?}");
 }
 
 #[test]
 fn each_matched_heuristic_counts_once_per_transaction() {
     let finding = change_finding([100_000, 200_000, 300_000]);
     assert!(
-        finding.description.ends_with("(2 heuristic(s) matched)"),
+        finding.description.ends_with("(1 heuristic(s) matched)"),
         "{}",
         finding.description
     );
     let reasons = reasons(&finding);
-    let derivation = reasons
-        .iter()
-        .filter(|r| r.contains("derivation path"))
-        .count();
-    assert_eq!(derivation, 1, "{reasons:?}");
     assert_eq!(
         reasons
             .iter()
@@ -192,6 +194,10 @@ fn each_matched_heuristic_counts_once_per_transaction() {
         3,
         "{reasons:?}"
     );
+    // The internal path is not seen on-chain, so it is no reason, not even as context.
+    assert_eq!(reasons.len(), 3, "{reasons:?}");
+    let correction = finding.correction.as_deref().unwrap_or_default();
+    assert!(correction.starts_with("Use PayJoin"), "{correction}");
 }
 
 #[test]
@@ -229,10 +235,10 @@ fn every_counted_heuristic_keeps_a_reason_line_under_the_cap() {
         reasons,
         vec![
             round(10_100_000),
-            "Change uses an internal (BIP-44 /1/*) derivation path".into(),
             round(10_200_000),
             round(10_300_000),
             round(10_400_000),
+            round(10_500_000),
             "Change script type (p2wpkh) matches input type — different from payment (p2tr)".into(),
         ]
     );

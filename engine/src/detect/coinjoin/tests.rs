@@ -66,7 +66,7 @@ fn entry(id: Txid, address: Option<&Addr>, category: WalletTxCategory) -> Wallet
 /// A history built one tx at a time, seen by a wallet owning `ours`.
 pub(in crate::detect) struct Chain {
     ours: Vec<Addr>,
-    internal: Vec<Addr>,
+    pub(in crate::detect) internal: Vec<Addr>,
     txs: Vec<DecodedTransaction>,
 }
 
@@ -644,7 +644,8 @@ fn round_change_of_one_input_address_ties_nothing_together() {
 #[test]
 fn a_round_paying_the_user_only_equal_outputs_leaves_no_change() {
     let mut c = chain_of(&own());
-    // A postmix address on the change chain would otherwise count as change.
+    // A postmix address on the change chain is no sign of change: no observer sees its
+    // derivation path.
     c.internal.push(wpkh(11));
     whirlpool(&mut c);
     let findings = run(&c.graph(false), VulnerabilityType::ChangeDetection);

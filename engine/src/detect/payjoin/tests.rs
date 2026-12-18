@@ -538,6 +538,30 @@ fn a_payment_received_without_adding_a_coin_is_no_payjoin() {
     assert!(!correction(&reuse).contains("PayJoin"), "{reuse:?}");
 }
 
+#[test]
+fn a_possible_payjoin_received_at_a_change_address_keeps_only_what_an_observer_sees() {
+    // The 150,000 sats land on the user's change chain at `wpkh(2)`; the sender's round
+    // 200,000 sats back is what marks the user's output.
+    let mut c = wallet(&[&wpkh(1), &wpkh(2)]);
+    c.internal.push(wpkh(2));
+    let user = c.coin(&wpkh(1), 50_000);
+    let sender = c.coin(&wpkh(201), 300_500);
+    c.spend(
+        &[user, sender],
+        &[(&wpkh(202), 200_000), (&wpkh(2), 150_000)],
+    );
+    let change = run(&c.graph(false), VulnerabilityType::ChangeDetection);
+    assert_eq!(change.len(), 1, "{change:?}");
+    assert_eq!(change[0].severity, Severity::Low, "{change:?}");
+    assert_eq!(
+        reasons(&change[0]),
+        vec![
+            "Round payment (200000 sats) vs non-round change (150000 sats)".to_string(),
+            payjoin_reason(1),
+        ]
+    );
+}
+
 // ── toxic change and dust ───────────────────────────────────────────────────
 
 /// The user adds a 3,000-sat coin at `wpkh(1)` to a 4,000-sat PayJoin payment received at
