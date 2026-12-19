@@ -15,7 +15,7 @@ exclude = ["tests"]
 ctrlc = "3.5.2"
 serde = { workspace = true }
 serde_json = { workspace = true }
-stealth-bitcoincore = { path = "../bitcoincore" }
+stealth-bitcoincore = { workspace = true }
 stealth-engine = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
@@ -28,5 +28,5 @@ libc = "0.2.191"
 corepc-node = { workspace = true }
 
 
-[lints.rust]
-missing_debug_implementations = "deny"
+[lints]
+workspace = true

@@ -19,7 +19,7 @@ stealth-model = { workspace = true }
 [dev-dependencies]
 corepc-node = { workspace = true }
 proptest = { workspace = true }
-stealth-bitcoincore = { path = "../bitcoincore" }
+stealth-bitcoincore = { workspace = true }
 
-[lints.rust]
-missing_debug_implementations = "deny"
+[lints]
+workspace = true
