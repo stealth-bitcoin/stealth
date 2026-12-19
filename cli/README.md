@@ -31,6 +31,10 @@ of outputs). `stealth-cli` with no arguments prints every option.
 Exit codes: 0 when the scan found nothing, 1 when it found something, 2 on an
 error.
 
+## Changes
+
+Every release is listed in the [changelog](https://github.com/stealth-bitcoin/stealth/blob/main/CHANGELOG.md).
+
 ## License
 
 MIT, see [LICENSE](https://github.com/stealth-bitcoin/stealth/blob/main/LICENSE).

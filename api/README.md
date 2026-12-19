@@ -266,7 +266,7 @@ curl 'http://localhost:20899/api/wallet/scan' \
 
 | Status | Meaning |
 |--------|---------|
-| `200` | Scan completed — body is a `Report` |
+| `200` | Scan completed: the body is a `Report` |
 | `400` | Invalid input (bad descriptor shape, empty UTXOs, …) |
 | `422` | This scan's history, or for a `utxos` body the history of the pasted outputs' addresses, is above `max_txs`, when `error.code` is `history_too_large`; a plain-text `422` is a body field of the wrong type |
 | `502` | bitcoind RPC unavailable/auth failed/connection failed |
@@ -297,3 +297,7 @@ Run it with:
 ```bash
 cargo test -p stealth-api scan_descriptor_clean_then_findings_after_regtest_activity -- --nocapture
 ```
+
+## Changes
+
+Every release is listed in the [changelog](https://github.com/stealth-bitcoin/stealth/blob/main/CHANGELOG.md).

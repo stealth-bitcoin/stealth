@@ -182,6 +182,10 @@ engine/
 └── tests/            # regtest integration tests and property tests
 ```
 
+## Changes
+
+Every release is listed in the [changelog](https://github.com/stealth-bitcoin/stealth/blob/main/CHANGELOG.md).
+
 ## License
 
 [MIT](https://github.com/stealth-bitcoin/stealth/blob/main/LICENSE)
