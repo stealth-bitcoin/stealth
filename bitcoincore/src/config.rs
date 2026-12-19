@@ -1,12 +1,13 @@
 //! Gateway configuration: stealth.ini, cookie files and the node's address.
 
+use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use ini::Ini;
 use stealth_model::error::AnalysisError;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct BitcoinCoreConfig {
     pub network: String,
     pub datadir: Option<PathBuf>,
@@ -19,12 +20,49 @@ pub struct BitcoinCoreConfig {
 }
 
 /// How the gateway authenticates to Bitcoin Core.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum RpcAuth {
     UserPass(String, String),
     /// Read by the gateway, cached, and re-read when the node answers 401.
     CookieFile(PathBuf),
     None,
+}
+
+/// A host as written, without any `user:password@` in front of it.
+pub(crate) fn host_without_userinfo(host: &str) -> &str {
+    host.rsplit_once('@').map_or(host, |(_, host)| host)
+}
+
+// By hand, so a password never reaches a log line.
+impl fmt::Debug for BitcoinCoreConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BitcoinCoreConfig")
+            .field("network", &self.network)
+            .field("datadir", &self.datadir)
+            .field("rpchost", &host_without_userinfo(&self.rpchost))
+            .field("rpcport", &self.rpcport)
+            .field("rpcuser", &self.rpcuser)
+            .field(
+                "rpcpassword",
+                &self.rpcpassword.as_ref().map(|_| "<redacted>"),
+            )
+            .field("cookie_file", &self.cookie_file)
+            .finish()
+    }
+}
+
+impl fmt::Debug for RpcAuth {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UserPass(user, _) => f
+                .debug_tuple("UserPass")
+                .field(user)
+                .field(&"<redacted>")
+                .finish(),
+            Self::CookieFile(path) => f.debug_tuple("CookieFile").field(path).finish(),
+            Self::None => f.write_str("None"),
+        }
+    }
 }
 
 impl BitcoinCoreConfig {
@@ -200,7 +238,57 @@ mod tests {
         BitcoinCoreConfig,
     };
     use crate::test_support::{cookie_config, temp_dir};
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
+
+    #[test]
+    fn debug_never_prints_a_password() {
+        let config = BitcoinCoreConfig {
+            network: "regtest".to_owned(),
+            datadir: Some(PathBuf::from("/data/bitcoin")),
+            rpchost: "alice:hunter2@127.0.0.1".to_owned(),
+            rpcport: 18443,
+            rpcuser: Some("alice".to_owned()),
+            rpcpassword: Some("hunter2".to_owned()),
+            cookie_file: Some(PathBuf::from("/data/bitcoin/.cookie")),
+        };
+        let auth = super::RpcAuth::UserPass("alice".to_owned(), "hunter2".to_owned());
+        let shown = [
+            format!("{config:?}"),
+            format!("{config:#?}"),
+            format!("{auth:?}"),
+            format!("{auth:#?}"),
+        ];
+        for text in shown {
+            assert!(text.contains("alice"), "{text}");
+            assert!(!text.contains("hunter2"), "{text}");
+        }
+        assert!(format!("{config:?}").contains("\"127.0.0.1\""));
+        // The paths are not secrets and stay in the output.
+        for text in [format!("{config:?}"), format!("{config:#?}")] {
+            assert!(text.contains("\"/data/bitcoin\""), "{text}");
+            assert!(text.contains("\"/data/bitcoin/.cookie\""), "{text}");
+        }
+        let cookie = super::RpcAuth::CookieFile(PathBuf::from("/data/bitcoin/.cookie"));
+        assert_eq!(
+            format!("{cookie:?}"),
+            "CookieFile(\"/data/bitcoin/.cookie\")"
+        );
+        assert_eq!(format!("{:?}", super::RpcAuth::None), "None");
+
+        // A password can hold an `@`: the host is what follows the last one.
+        let at_in_password = BitcoinCoreConfig {
+            rpchost: "u:p@ss@h".to_owned(),
+            rpcpassword: Some("p@ss".to_owned()),
+            ..config
+        };
+        for text in [
+            format!("{at_in_password:?}"),
+            format!("{at_in_password:#?}"),
+        ] {
+            assert!(text.contains("rpchost: \"h\","), "{text}");
+            assert!(!text.contains("p@ss") && !text.contains("ss@"), "{text}");
+        }
+    }
 
     #[test]
     fn default_cookie_path_follows_core_datadir_layout() {
