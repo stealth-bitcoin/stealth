@@ -1,14 +1,14 @@
 # stealth-engine
 
-Detects Bitcoin UTXO privacy vulnerabilities by analysing a wallet's transaction
-history on a Bitcoin Core node via JSON-RPC.
+Finds privacy weaknesses in the on-chain history of a Bitcoin wallet.
 
-The library receives a pre-built `WalletHistory` (via any `BlockchainGateway`
-implementation), indexes it into a `TxGraph`, then runs independent
-vulnerability detectors through `TxGraph::detect_all()`. Results are returned
-as a structured `Report` that serialises to JSON.
-
-Primary public scanning API: `TxGraph::detect_all(...)`.
+An `AnalysisEngine` reads the wallet's history through a `BlockchainGateway`,
+indexes it into a `TxGraph` and runs each detector over it. The result is a
+`Report` that serialises to JSON. The gateway is a trait: the
+[`stealth-bitcoincore`](https://crates.io/crates/stealth-bitcoincore) crate
+implements it over Bitcoin Core's RPC, and the
+[crate documentation](https://docs.rs/stealth-engine) shows a minimal scan
+with a gateway kept in memory.
 
 ## Detected vulnerabilities
 
@@ -57,28 +57,26 @@ bitcoind --version
 
 ## Usage
 
-Add the crate to your `Cargo.toml`:
-
 ```toml
 [dependencies]
-stealth-engine = "0.1.0"
+stealth-engine = "0.1"
+stealth-bitcoincore = "0.1"
 ```
 
 ```rust,ignore
-use stealth_engine::gateway::BlockchainGateway;
-use stealth_engine::TxGraph;
 use stealth_bitcoincore::BitcoinCoreRpc;
+use stealth_engine::engine::{AnalysisEngine, EngineSettings, ScanTarget};
 
-// Connect to a wallet-loaded bitcoind
+// A node with RPC enabled; a descriptor scan imports into a watch-only wallet there.
 let gateway = BitcoinCoreRpc::from_url(
     "http://127.0.0.1:8332",
-    Some("user".into()),
-    Some("pass".into()),
-).unwrap();
-let history = gateway.scan_wallet("my_wallet").unwrap();
-
-let graph = TxGraph::from_wallet_history(history);
-let report = graph.detect_all(&Default::default(), None, None);
+    Some("user".to_owned()),
+    Some("pass".to_owned()),
+)?;
+let engine = AnalysisEngine::new(&gateway, EngineSettings::default());
+let report = engine.analyze(ScanTarget::Descriptor(
+    "wpkh([fingerprint/84h/0h/0h]xpub.../0/*)".to_owned(),
+))?;
 
 for finding in &report.findings {
     println!("{}: {}", finding.severity, finding.vulnerability_type);
@@ -89,7 +87,7 @@ for finding in &report.findings {
 
 The integration tests spin up a temporary `bitcoind` in regtest mode
 (via [`corepc-node`](https://crates.io/crates/corepc-node)).
-No external setup is required — just ensure `bitcoind` is on your `PATH`.
+No external setup is required: just ensure `bitcoind` is on your `PATH`.
 
 ```bash
 # Run all tests (unit + all regtest integration tests)
@@ -146,17 +144,16 @@ then covers the new piece and the property starts drawing it.
 ## Project structure
 
 ```
-core/
+engine/
 ├── Cargo.toml
 ├── src/
-│   ├── lib.rs        # Crate root and re-exports
-│   ├── engine.rs     # AnalysisEngine — canonical scan entry point
-│   ├── graph.rs      # TxGraph — indexed wallet transaction view
+│   ├── lib.rs        # crate root and re-exports
+│   ├── engine.rs     # AnalysisEngine, the scan entry point
+│   ├── graph.rs      # TxGraph, the indexed wallet history
 │   └── detect/       # detectors by family; mod.rs holds detect_all()
-└── tests/
-    └── integration.rs  # all regtest integration tests
+└── tests/            # regtest integration tests and property tests
 ```
 
 ## License
 
-[MIT](../LICENSE)
+[MIT](https://github.com/stealth-bitcoin/stealth/blob/main/LICENSE)

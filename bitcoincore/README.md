@@ -1,7 +1,7 @@
 # stealth-bitcoincore
 
 `stealth-bitcoincore` is the Bitcoin Core JSON-RPC gateway implementation for
-[`stealth-engine`](../core/README.md).
+[`stealth-engine`](https://crates.io/crates/stealth-engine).
 
 It implements `stealth_engine::gateway::BlockchainGateway` and is used by both:
 
@@ -86,7 +86,7 @@ Cookie lookup:
 
 ```rust,ignore
 use stealth_bitcoincore::BitcoinCoreRpc;
-use stealth_engine::{AnalysisEngine, EngineSettings, ScanTarget};
+use stealth_engine::engine::{AnalysisEngine, EngineSettings, ScanTarget};
 
 let gateway = BitcoinCoreRpc::from_url(
     "http://127.0.0.1:18443",
@@ -135,4 +135,4 @@ cargo test -p stealth-bitcoincore
 
 ## License
 
-[MIT](../LICENSE)
+[MIT](https://github.com/stealth-bitcoin/stealth/blob/main/LICENSE)
