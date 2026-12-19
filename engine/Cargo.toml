@@ -6,10 +6,13 @@ authors.workspace = true
 license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
-description = "Detects and reproduces Bitcoin UTXO privacy vulnerabilities"
-categories = ["cryptography::cryptocurrencies"]
-keywords = ["bitcoin", "privacy", "utxo", "chain-analysis"]
+description = "Finds privacy weaknesses in the on-chain history of a Bitcoin wallet"
+documentation = "https://docs.rs/stealth-engine"
 readme = "README.md"
+keywords = ["bitcoin", "privacy", "wallet", "utxo", "chain-analysis"]
+categories = ["cryptography::cryptocurrencies"]
+# Source, tests, readme and licence only: nothing else in the directory ships.
+include = ["/src", "/README.md", "/LICENSE", "/tests"]
 
 [dependencies]
 bitcoin = { workspace = true, features = ["std"] }
