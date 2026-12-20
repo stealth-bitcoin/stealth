@@ -61,7 +61,7 @@
 //! #     }
 //! #     fn get_transaction(&self, txid: Txid) -> Result<DecodedTransaction, AnalysisError> {
 //! #         self.0.transactions.get(&txid).cloned().ok_or_else(|| {
-//! #             AnalysisError::transaction_not_found(txid, None, txid.to_string())
+//! #             AnalysisError::transaction_not_found(txid, None, "not in this wallet")
 //! #         })
 //! #     }
 //! #     fn outputs_in_utxo_set(&self, outpoints: &[OutPoint]) -> Result<UtxoSetResults, AnalysisError> {

@@ -65,7 +65,7 @@ impl BitcoinCoreRpc {
         let client = Client::builder()
             .timeout(None)
             .build()
-            .map_err(|error| AnalysisError::environment_unavailable(error.to_string()))?;
+            .map_err(|error| AnalysisError::internal(error.to_string()))?;
         Ok(Self {
             config,
             client,

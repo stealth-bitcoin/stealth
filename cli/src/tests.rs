@@ -820,7 +820,7 @@ mod history_limit {
 
     #[test]
     fn any_other_error_keeps_its_message() {
-        let error = AnalysisError::environment_unavailable("down");
+        let error = AnalysisError::transport("down");
         assert_eq!(scan_error(error.clone()), error.to_string());
     }
 

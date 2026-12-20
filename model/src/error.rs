@@ -61,16 +61,8 @@ pub enum AnalysisError {
         /// The call and the node's answer.
         message: String,
     },
-    /// A failure of the node or of the request that has no variant of its
-    /// own yet.
-    #[error("environment unavailable: {message}")]
-    #[non_exhaustive]
-    EnvironmentUnavailable {
-        /// What failed.
-        message: String,
-    },
-    // The node failures to split out of the environment error print what it
-    // prints, so no message changes until each is worded on its own.
+    // The node failures split out of the environment error print what it
+    // printed, so no message changes until each is worded on its own.
     /// Bitcoin Core answered a call with a JSON-RPC error. Core's -28 (still
     /// starting up) is [`Self::NodeBusy`] instead.
     #[error("environment unavailable: {}: {message}", call(context, method))]
@@ -249,13 +241,6 @@ impl AnalysisError {
         }
     }
 
-    /// Builds [`Self::EnvironmentUnavailable`].
-    pub fn environment_unavailable(message: impl Into<String>) -> Self {
-        Self::EnvironmentUnavailable {
-            message: message.into(),
-        }
-    }
-
     /// Builds [`Self::Rpc`].
     pub fn rpc(
         method: impl Into<String>,
@@ -388,9 +373,6 @@ impl AnalysisError {
                 code,
                 message,
             },
-            Self::EnvironmentUnavailable { message } => Self::EnvironmentUnavailable {
-                message: format!("{place}: {message}"),
-            },
             Self::Transport { message } => Self::Transport {
                 message: format!("{place}: {message}"),
             },
@@ -413,6 +395,27 @@ impl AnalysisError {
             other => other,
         }
     }
+
+    /// Name the input an input error is about, where the code that refused
+    /// it could not. Other errors, and an input already named, pass.
+    ///
+    /// The engine calls this: a gateway that refuses an input it was handed
+    /// on its own returns the error with [`InputRef::Unplaced`], and the
+    /// engine puts the user's input in its place.
+    pub fn at_input(self, input: InputRef) -> Self {
+        match self {
+            Self::EmptyDescriptor {
+                input: InputRef::Unplaced,
+            } => Self::EmptyDescriptor { input },
+            Self::PrivateKeyDetected {
+                input: InputRef::Unplaced,
+            } => Self::PrivateKeyDetected { input },
+            Self::MultisigKeyUnsupported {
+                input: InputRef::Unplaced,
+            } => Self::MultisigKeyUnsupported { input },
+            other => other,
+        }
+    }
 }
 
 /// Which of the scan's inputs an error is about, by kind and position: never
@@ -429,7 +432,8 @@ pub enum InputRef {
     /// The addresses of the pasted outputs, scanned for their history.
     PastedAddresses,
     /// An input whose place the code that refused it does not know, such
-    /// as a gateway handed one descriptor.
+    /// as a gateway handed one descriptor: the engine replaces it with the
+    /// user's input through [`AnalysisError::at_input`].
     Unplaced,
 }
 
@@ -719,6 +723,29 @@ mod tests {
     }
 
     #[test]
+    fn only_an_unplaced_input_error_takes_its_input() {
+        let unplaced: [fn(InputRef) -> AnalysisError; 3] = [
+            |input| AnalysisError::EmptyDescriptor { input },
+            |input| AnalysisError::PrivateKeyDetected { input },
+            |input| AnalysisError::MultisigKeyUnsupported { input },
+        ];
+        for error in unplaced {
+            assert_eq!(
+                error(InputRef::Unplaced).at_input(InputRef::Descriptor(3)),
+                error(InputRef::Descriptor(3))
+            );
+            assert_eq!(
+                error(InputRef::Descriptor(1)).at_input(InputRef::Descriptor(3)),
+                error(InputRef::Descriptor(1))
+            );
+        }
+        assert_eq!(
+            AnalysisError::Cancelled { on_node: false }.at_input(InputRef::Descriptor(3)),
+            AnalysisError::Cancelled { on_node: false }
+        );
+    }
+
+    #[test]
     fn a_missing_or_unreadable_cookie_reads_as_the_user_would_say_it() {
         let says = |io_kind| {
             AnalysisError::cookie_unreadable(None, CookieProblem::unreadable(io_kind)).to_string()
@@ -773,6 +800,7 @@ mod tests {
         assert_eq!(HistoryOf::Wallet.name(), "wallet");
         assert_eq!(HistoryOf::PastedAddresses.name(), "pasted_addresses");
     }
+
     #[test]
     fn context_names_the_call_of_node_errors_only() {
         let named = rpc("", "getrawtransaction").in_context("pasted output x:0");

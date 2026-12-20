@@ -10,10 +10,10 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use bitcoin::{Amount, OutPoint, Txid};
 
 use crate::descriptor::{expand_input, is_ranged, normalize_descriptors};
-use crate::error::{AnalysisError, HistoryOf};
+use crate::error::{AnalysisError, HistoryOf, InputRef};
 use crate::gateway::{
-    BlockchainGateway, DecodedTransaction, DescriptorType, Utxo, WalletHistory, WalletTxCategory,
-    WalletTxEntry,
+    BlockchainGateway, DecodedTransaction, DescriptorType, ResolvedDescriptor, Utxo, WalletHistory,
+    WalletTxCategory, WalletTxEntry,
 };
 use crate::graph::TxGraph;
 use crate::types::Report;
@@ -72,14 +72,11 @@ impl<'a, G: BlockchainGateway + ?Sized> AnalysisEngine<'a, G> {
     // ── descriptor path ─────────────────────────────────────────────────
 
     fn analyze_descriptors(&self, raw_descriptors: Vec<String>) -> Result<Report, AnalysisError> {
-        let mut expanded = Vec::new();
-        for raw in &raw_descriptors {
-            expanded.extend(expand_input(raw)?);
-        }
-        let resolved = normalize_descriptors(
-            &expanded,
+        let (expanded, resolved) = resolve_inputs(
+            &raw_descriptors,
             self.settings.config.derivation_range_end,
             self.gateway,
+            InputRef::Descriptor,
         )?;
         let history = self.gateway.scan_descriptors(
             &resolved,
@@ -352,14 +349,11 @@ impl<'a, G: BlockchainGateway + ?Sized> AnalysisEngine<'a, G> {
             return Ok((internal, derived, ranged));
         }
 
-        let mut expanded = Vec::new();
-        for raw in &self.settings.ownership_descriptors {
-            expanded.extend(expand_input(raw)?);
-        }
-        let resolved = normalize_descriptors(
-            &expanded,
+        let (_, resolved) = resolve_inputs(
+            &self.settings.ownership_descriptors,
             self.settings.config.derivation_range_end,
             self.gateway,
+            InputRef::OwnDescriptor,
         )?;
         for descriptor in &resolved {
             let addrs = self.gateway.derive_addresses(descriptor)?;
@@ -385,6 +379,30 @@ fn name_pasted_output(error: AnalysisError, utxo: &UtxoInput) -> AnalysisError {
         }
         other => other.in_context(&format!("pasted output {}:{}", utxo.txid, utxo.vout)),
     }
+}
+
+/// Expand and normalize each of `raw`, in order; an input refused is named by
+/// its position, as `input` numbers it from 1.
+fn resolve_inputs<G: BlockchainGateway + ?Sized>(
+    raw: &[String],
+    derivation_range_end: u32,
+    gateway: &G,
+    input: fn(usize) -> InputRef,
+) -> Result<(Vec<String>, Vec<ResolvedDescriptor>), AnalysisError> {
+    raw.iter().enumerate().try_fold(
+        (Vec::new(), Vec::new()),
+        |(expanded, resolved): (Vec<String>, Vec<ResolvedDescriptor>), (i, one)| {
+            let place = |error: AnalysisError| error.at_input(input(i + 1));
+            let mine = expand_input(one).map_err(place)?;
+            let normalized =
+                normalize_descriptors(&mine, derivation_range_end, gateway).map_err(place)?;
+            let fresh: Vec<ResolvedDescriptor> = normalized
+                .into_iter()
+                .filter(|descriptor| !resolved.contains(descriptor))
+                .collect();
+            Ok(([expanded, mine].concat(), [resolved, fresh].concat()))
+        },
+    )
 }
 
 /// The node's entries replace the ones built from the pasted outputs for the
