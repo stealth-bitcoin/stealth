@@ -23,11 +23,13 @@ pub enum AnalysisError {
         /// Which input is empty.
         input: InputRef,
     },
-    /// The node cannot parse or expand a descriptor. The input is named by
-    /// kind and position, never by its text.
-    #[error("{input} failed normalization: {}", redact_private_keys(reason))]
+    /// An input the scan cannot use: a descriptor the node cannot parse, a
+    /// multipath one it cannot expand, one with no address (`pk(KEY)`,
+    /// `raw(...)`), or a hardened step after a public key. The input is named
+    /// by kind and position, never by its text.
+    #[error("invalid input: {input}: {}", redact_private_keys(reason))]
     #[non_exhaustive]
-    DescriptorNormalization {
+    InvalidInput {
         /// Which input the node refused.
         input: InputRef,
         /// The node's reason, as the gateway passes it on.
@@ -230,9 +232,9 @@ impl AnalysisError {
         Self::EmptyDescriptor { input }
     }
 
-    /// Builds [`Self::DescriptorNormalization`].
-    pub fn descriptor_normalization(input: InputRef, reason: impl Into<String>) -> Self {
-        Self::DescriptorNormalization {
+    /// Builds [`Self::InvalidInput`].
+    pub fn invalid_input(input: InputRef, reason: impl Into<String>) -> Self {
+        Self::InvalidInput {
             input,
             reason: reason.into(),
         }
@@ -432,10 +434,10 @@ impl AnalysisError {
             Self::MultisigKeyUnsupported {
                 input: InputRef::Unplaced,
             } => Self::MultisigKeyUnsupported { input },
-            Self::DescriptorNormalization {
+            Self::InvalidInput {
                 input: InputRef::Unplaced,
                 reason,
-            } => Self::DescriptorNormalization { input, reason },
+            } => Self::InvalidInput { input, reason },
             other => other,
         }
     }
@@ -448,10 +450,10 @@ impl AnalysisError {
     /// only returns the index.
     pub fn at_resolved(self, place: impl Fn(usize) -> InputRef) -> Self {
         match self {
-            Self::DescriptorNormalization {
+            Self::InvalidInput {
                 input: InputRef::Resolved(index),
                 reason,
-            } => Self::DescriptorNormalization {
+            } => Self::InvalidInput {
                 input: place(index),
                 reason,
             },
@@ -650,14 +652,14 @@ mod tests {
     }
 
     #[test]
-    fn descriptor_normalization_names_the_input_and_redacts_private_keys() {
-        let error = AnalysisError::DescriptorNormalization {
+    fn an_invalid_input_names_the_input_and_redacts_private_keys() {
+        let error = AnalysisError::InvalidInput {
             input: InputRef::Descriptor(2),
             reason: format!("RPC rejected wpkh({BIP32_VECTOR1_XPRV}/0/*)"),
         };
         let rendered = error.to_string();
         assert!(
-            rendered.starts_with("descriptor 2 failed normalization: "),
+            rendered.starts_with("invalid input: descriptor 2: "),
             "{rendered}"
         );
         assert!(
@@ -668,7 +670,7 @@ mod tests {
 
     #[test]
     fn a_gateways_index_becomes_the_users_input() {
-        let refused = |input| AnalysisError::DescriptorNormalization {
+        let refused = |input| AnalysisError::InvalidInput {
             input,
             reason: "bad".into(),
         };

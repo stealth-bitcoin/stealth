@@ -130,7 +130,8 @@ println!("clean: {}", report.summary.clean);
   loading or a wallet still rescanning (-4), with Core's code in its
   `rpc_code`, `UnexpectedReply` a reply that cannot be read, `Config` a node
   URL or config file that cannot be used, `Internal` a failure on this
-  machine, and `DescriptorNormalization` a descriptor the node cannot parse.
+  machine, and `InvalidInput` a descriptor the node cannot parse or derive (a
+  hardened step after a public key, or one with no address).
   `getrawtransaction`'s -5 stays `TransactionNotFound`, except for a
   confirmed transaction the wallet lists and the node then cannot return:
   `WalletTransactionMissing` with a synced txindex, `HistoryUnavailable`

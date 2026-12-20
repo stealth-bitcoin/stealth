@@ -15,7 +15,8 @@ use stealth_model::gateway::{BlockchainGateway, ResolvedDescriptor};
 use stealth_model::progress::{ScanPhase, ScanProgress};
 
 use crate::rpc::{
-    history_unavailable, import_call_error, BitcoinCoreRpc, RESCAN_BLOCKS_MISSING, RPC_MISC_ERROR,
+    history_unavailable, import_call_error, needs_private_keys, BitcoinCoreRpc,
+    RESCAN_BLOCKS_MISSING, RPC_MISC_ERROR,
 };
 use crate::scrub::{refused_by, without_inputs};
 
@@ -52,6 +53,21 @@ impl BitcoinCoreRpc {
                 }
             })
             .join("; ");
+        // A hardened step after a public key is the descriptor's fault; results come in
+        // the order of the descriptors imported, which names it.
+        if let Some((index, refused)) = results.iter().enumerate().find_map(|(index, result)| {
+            result
+                .error
+                .as_ref()
+                .filter(|error| !result.success && needs_private_keys(&error.message))
+                .map(|error| (index, error))
+        }) {
+            return Err(AnalysisError::invalid_input(
+                InputRef::Resolved(index),
+                without_inputs(&refused.message, &inputs)
+                    .unwrap_or_else(|| refused_by("importdescriptors").to_owned()),
+            ));
+        }
         let all_unservable = !failures.is_empty()
             && failures.iter().all(|error| {
                 error.code == Some(RPC_MISC_ERROR)
@@ -467,7 +483,7 @@ mod tests {
     use super::{cache_wallet_name, scan_wallet_name, BitcoinCoreRpc};
     use crate::test_support::{fake_node, ADDR};
     use serde_json::json;
-    use stealth_model::error::AnalysisError;
+    use stealth_model::error::{AnalysisError, InputRef};
     use stealth_model::gateway::ResolvedDescriptor;
     use stealth_model::scan::HistoryLimit;
 
@@ -645,6 +661,55 @@ mod tests {
         let error = BitcoinCoreRpc::check_imports(&failures, &[]).expect_err("pruned");
         let message = error.to_string();
         assert_eq!(message.matches("Rescan failed").count(), 1, "{message}");
+    }
+
+    #[test]
+    fn a_hardened_step_after_a_public_key_is_invalid_input_named_by_its_import() {
+        // Core takes such a descriptor in getdescriptorinfo and refuses it on import.
+        let ok: super::ImportResult = serde_json::from_value(json!({ "success": true })).unwrap();
+        let refused = import(
+            -4,
+            "Cannot expand descriptor. Probably because of hardened derivations without \
+             private keys provided",
+        );
+        assert!(
+            matches!(
+                BitcoinCoreRpc::check_imports(&[ok, refused], &[]),
+                Err(AnalysisError::InvalidInput {
+                    input: InputRef::Resolved(1),
+                    ref reason, .. }) if reason.contains("hardened")
+            ),
+            "must be the second input's fault"
+        );
+    }
+
+    #[test]
+    fn a_hardened_step_refusal_that_quotes_the_descriptor_keeps_no_trace_of_it() {
+        use crate::test_support::PUBLISHED_KEYS;
+        let key = PUBLISHED_KEYS[1];
+        let desc = format!("wpkh({key}/0h/*)");
+        let refused = import(
+            -4,
+            &format!("Cannot expand descriptor. Probably because of hardened derivations without private keys provided: {desc}"),
+        );
+        let descriptor = ResolvedDescriptor {
+            desc,
+            internal: false,
+            active: false,
+            range_end: 0,
+        };
+        let error = BitcoinCoreRpc::check_imports(&[refused], &[descriptor]).expect_err("refused");
+        assert!(
+            matches!(error, AnalysisError::InvalidInput { .. }),
+            "{error:?}"
+        );
+        let chars: Vec<char> = key.chars().collect();
+        for text in [error.to_string(), format!("{error:?}")] {
+            for window in chars.windows(4) {
+                let window: String = window.iter().collect();
+                assert!(!text.contains(&window), "{window:?} in {text}");
+            }
+        }
     }
 
     #[test]

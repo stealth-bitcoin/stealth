@@ -41,9 +41,7 @@ impl ApiError {
             Self::BadRequest(_) => StatusCode::BAD_REQUEST,
             Self::NotFound(_) => StatusCode::NOT_FOUND,
             Self::Analysis(AnalysisError::EmptyDescriptor { .. })
-            | Self::Analysis(AnalysisError::DescriptorNormalization { .. }) => {
-                StatusCode::BAD_REQUEST
-            }
+            | Self::Analysis(AnalysisError::InvalidInput { .. }) => StatusCode::BAD_REQUEST,
             Self::Analysis(AnalysisError::HistoryTooLarge { .. }) => {
                 StatusCode::UNPROCESSABLE_ENTITY
             }
@@ -173,6 +171,17 @@ mod tests {
             assert_eq!(error.status_code(), StatusCode::BAD_GATEWAY, "{label}");
             assert_eq!(error.error_code(), "scan_failed", "{label}");
         }
+    }
+
+    #[test]
+    fn a_descriptor_the_node_cannot_parse_is_a_bad_request_with_its_code_unchanged() {
+        let error = ApiError::from(AnalysisError::invalid_input(
+            stealth_engine::error::InputRef::Descriptor(1),
+            "Address is not valid",
+        ));
+        assert_eq!(error.status_code(), StatusCode::BAD_REQUEST);
+        // The code changes once, with every other, when the API answers each kind.
+        assert_eq!(error.error_code(), "scan_failed");
     }
 
     #[test]

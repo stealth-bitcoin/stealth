@@ -480,7 +480,46 @@ pub(crate) fn descriptor_info_error(error: RpcError) -> AnalysisError {
                 code: Some(RPC_INVALID_ADDRESS_OR_KEY),
                 message,
             },
-        ) => AnalysisError::descriptor_normalization(InputRef::Unplaced, message),
+        ) => AnalysisError::invalid_input(InputRef::Unplaced, message),
+        other => other.into(),
+    }
+}
+
+// What Core answers when a descriptor has a hardened step after a public key: -5 from
+// deriveaddresses, -4 for the descriptor in importdescriptors.
+const NO_PRIVATE_KEYS_TO_DERIVE: [&str; 2] = [
+    "Cannot derive script without private keys",
+    "Cannot expand descriptor",
+];
+
+/// Whether Core refused a descriptor for a hardened step it cannot derive
+/// without the private key: the input's fault, not the node's.
+pub(crate) fn needs_private_keys(message: &str) -> bool {
+    NO_PRIVATE_KEYS_TO_DERIVE
+        .iter()
+        .any(|start| message.starts_with(start))
+}
+
+// What Core answers, with -5, to deriveaddresses for a descriptor with no address, such as
+// pk(KEY) or raw(51) (rpc/output_script.cpp).
+const NO_ADDRESS: &str = "Descriptor does not have a corresponding address";
+
+/// deriveaddresses' refusal of a descriptor it cannot derive, or that has no address, is
+/// invalid input.
+pub(crate) fn derive_error(error: RpcError) -> AnalysisError {
+    match error {
+        RpcError::Node(_, JsonRpcError { message, .. }) if needs_private_keys(&message) => {
+            AnalysisError::invalid_input(InputRef::Unplaced, message)
+        }
+        RpcError::Node(
+            _,
+            JsonRpcError {
+                code: Some(RPC_INVALID_ADDRESS_OR_KEY),
+                message,
+            },
+        ) if message.starts_with(NO_ADDRESS) => {
+            AnalysisError::invalid_input(InputRef::Unplaced, message)
+        }
         other => other.into(),
     }
 }

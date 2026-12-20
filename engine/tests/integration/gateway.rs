@@ -532,3 +532,26 @@ fn a_descriptor_core_refuses_leaves_no_key_in_the_error() {
     }
     assert!(refused >= 80, "only {refused} refused");
 }
+
+#[test]
+fn a_hardened_step_after_a_public_key_is_invalid_input() {
+    use stealth_engine::error::{AnalysisError, InputRef};
+    let node = node();
+    let gateway = gateway_for(&node);
+    // BIP-32 test vector 1's master public key, as tpub.
+    let tpub = "tpubD6NzVbkrYhZ4XgiXtGrdW5XDAPFCL9h7we1vwNCpn8tGbBcgfVYjXyhWo4E1xkh56hjod1RhGjxbaTLV3X4FyWuejifB9jusQ46QzG87VKp";
+    let error = AnalysisEngine::new(&gateway, EngineSettings::default())
+        .analyze(ScanTarget::Descriptor(format!("wpkh({tpub}/0h/*)")))
+        .expect_err("a public key cannot derive a hardened step");
+    assert!(
+        matches!(
+            &error,
+            AnalysisError::InvalidInput {
+                input: InputRef::Descriptor(1),
+                ..
+            }
+        ),
+        "{error:?}"
+    );
+    assert!(!format!("{error:?}").contains(&tpub[..20]), "{error:?}");
+}

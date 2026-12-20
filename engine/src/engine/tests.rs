@@ -286,7 +286,7 @@ fn an_input_refused_before_the_node_is_named_by_its_position() {
 }
 
 fn refused(input: InputRef) -> AnalysisError {
-    AnalysisError::descriptor_normalization(input, "Address is not valid")
+    AnalysisError::invalid_input(input, "Address is not valid")
 }
 
 #[test]
