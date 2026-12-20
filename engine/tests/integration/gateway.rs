@@ -555,3 +555,39 @@ fn a_hardened_step_after_a_public_key_is_invalid_input() {
     );
     assert!(!format!("{error:?}").contains(&tpub[..20]), "{error:?}");
 }
+
+#[test]
+fn a_node_without_wallet_support_is_unserved_history_with_and_without_a_cache_wallet() {
+    use stealth_engine::error::{AnalysisError, HistoryUnavailableReason};
+    let exe = corepc_node::exe_path().expect("bitcoind not found");
+    let mut conf = corepc_node::Conf::default();
+    conf.args.push("-disablewallet");
+    conf.wallet = None;
+    let node = Node::with_conf(exe, &conf).expect("failed to start bitcoind");
+    let gateway = gateway_for(&node);
+    let address = "bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080";
+    for persist in [false, true] {
+        let error = gateway
+            .scan_descriptors(
+                &[ResolvedDescriptor {
+                    desc: format!("addr({address})"),
+                    internal: false,
+                    active: false,
+                    range_end: 0,
+                }],
+                persist,
+                &HistoryLimit::default(),
+            )
+            .expect_err("no wallet to scan with");
+        assert!(
+            matches!(
+                &error,
+                AnalysisError::HistoryUnavailable {
+                    reason: HistoryUnavailableReason::NoWalletSupport,
+                    ..
+                }
+            ),
+            "persist={persist}: {error:?}"
+        );
+    }
+}

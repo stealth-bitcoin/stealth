@@ -568,31 +568,40 @@ pub(crate) fn import_call_error(error: RpcError) -> AnalysisError {
 // What Core answers, with -4, when it was built without descriptor wallets.
 const NO_DESCRIPTOR_WALLETS: &str = "Compiled without sqlite support";
 
-// createwallet's answers when this node cannot run the scan wallet: wallet
-// support disabled (no wallet RPCs) or built without descriptor wallets. Any
-// other -4 (a database or disk error) is the node's own error.
-pub(crate) fn history_unavailable(error: RpcError) -> AnalysisError {
+// What Core answers loadwallet for a wallet whose last sync is in pruned blocks
+// (wallet/wallet.cpp), after loadwallet's own "Wallet loading failed. ".
+const WALLET_BEYOND_PRUNED: &str = "Prune: last wallet synchronisation goes beyond pruned data";
+
+/// The scan wallet's calls (listwallets, listwalletdir, loadwallet, createwallet)
+/// when this node cannot run it: wallet support disabled (no wallet RPCs), a build
+/// without descriptor wallets, or a cache wallet whose blocks were pruned. Any
+/// other error, such as a database or disk error, is the node's own.
+pub(crate) fn wallet_call_error(error: RpcError) -> AnalysisError {
+    let unserved = |reason, method: &str, message: &str| {
+        AnalysisError::history_unavailable(reason, format!("{method}: {message}"))
+    };
     match error {
         RpcError::Node(
-            _,
+            method,
             JsonRpcError {
                 code: Some(RPC_METHOD_NOT_FOUND),
                 message,
             },
-        ) => AnalysisError::history_unavailable(
-            HistoryUnavailableReason::NoWalletSupport,
-            format!("createwallet: {message}"),
-        ),
+        ) => unserved(HistoryUnavailableReason::NoWalletSupport, &method, &message),
         RpcError::Node(
-            _,
+            method,
             JsonRpcError {
                 code: Some(RPC_WALLET_ERROR),
                 message,
             },
-        ) if message.starts_with(NO_DESCRIPTOR_WALLETS) => AnalysisError::history_unavailable(
-            HistoryUnavailableReason::NoWalletSupport,
-            format!("createwallet: {message}"),
-        ),
+        ) if message.starts_with(NO_DESCRIPTOR_WALLETS) => {
+            unserved(HistoryUnavailableReason::NoWalletSupport, &method, &message)
+        }
+        RpcError::Node(method, JsonRpcError { message, .. })
+            if message.contains(WALLET_BEYOND_PRUNED) =>
+        {
+            unserved(HistoryUnavailableReason::Pruned, &method, &message)
+        }
         RpcError::Node(method, error) => node_error(method, String::new(), on_the_node(error)),
         other => other.into(),
     }
@@ -1379,7 +1388,7 @@ mod tests {
 
     #[test]
     fn a_busy_node_while_creating_the_scan_wallet_fails_the_scan() {
-        let error = super::history_unavailable(super::rpc_error_from_body(
+        let error = super::wallet_call_error(super::rpc_error_from_body(
             reqwest::StatusCode::SERVICE_UNAVAILABLE,
             "Work queue depth exceeded\n",
             "createwallet",
@@ -1395,7 +1404,7 @@ mod tests {
     }
 
     fn classify(body: &str) -> AnalysisError {
-        super::history_unavailable(super::rpc_error_from_body(
+        super::wallet_call_error(super::rpc_error_from_body(
             reqwest::StatusCode::INTERNAL_SERVER_ERROR,
             body,
             "createwallet",
