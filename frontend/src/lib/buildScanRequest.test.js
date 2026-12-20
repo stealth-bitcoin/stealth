@@ -1,5 +1,6 @@
 import { describe, it, expect } from 'vitest'
 import { buildScanRequest } from './buildScanRequest'
+import { classifyInput } from './inputClassifier'
 
 const XPUB = 'xpub6CatWdiZynkCminahu8Gmr7FAVnQXBTSMaBxn6qmBNkdm9tDkFzWmjmDrLBCQSTa7BHgpEjCXzMTCyDsQLSmcGYJHBB7cTwpqLNRKGP47uw'
 const DESC = `wpkh(${XPUB}/0/*)`
@@ -26,6 +27,11 @@ describe('buildScanRequest', () => {
   it('sends an xpub verbatim in the descriptor field', () => {
     expect(buildScanRequest({ kind: 'xpub', value: XPUB }))
       .toEqual({ descriptor: XPUB })
+  })
+
+  it('sends a pasted multipath xpub verbatim in the descriptor field, as the CLI passes it', () => {
+    const text = `${XPUB}/<0;1>/*`
+    expect(buildScanRequest(classifyInput(text))).toEqual({ descriptor: text })
   })
 
   it('throws for unknown input', () => {

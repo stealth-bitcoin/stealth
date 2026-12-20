@@ -19,6 +19,7 @@ export default function InputScreen({ onAnalyze, error }) {
   const classified = classifyInput(text)
   const { kind } = classified
   const showBadge = text.trim().length > 0
+  const hasHelp = classified.hint === 'hardened' || kind === 'private'
   const blocked = !text.trim() || kind === 'unknown' || kind === 'private'
 
   function handleSubmit(e) {
@@ -66,13 +67,24 @@ export default function InputScreen({ onAnalyze, error }) {
             spellCheck={false}
             autoCorrect="off"
             autoCapitalize="off"
+            aria-describedby={hasHelp ? 'wallet-input-help' : undefined}
           />
 
-          {kind === 'private' && (
-            <p className={`${styles.warning} ${styles.warningDanger}`}>
-              This looks like a PRIVATE key. Never paste private keys; use the public xpub.
-            </p>
-          )}
+          <div id="wallet-input-help" aria-live="polite">
+            {classified.hint === 'hardened' && (
+              <p className={styles.warning}>
+                A public key cannot derive hardened steps. If this is your account xpub, drop the
+                hardened steps, like <code>xpub.../&lt;0;1&gt;/*</code>. A master xpub cannot be
+                scanned this way: export the account xpub or descriptor from your wallet.
+              </p>
+            )}
+
+            {kind === 'private' && (
+              <p className={`${styles.warning} ${styles.warningDanger}`}>
+                This looks like a PRIVATE key. Never paste private keys; use the public xpub.
+              </p>
+            )}
+          </div>
 
           <button
             type="submit"

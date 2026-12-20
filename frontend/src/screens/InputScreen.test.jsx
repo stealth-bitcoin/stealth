@@ -126,6 +126,105 @@ describe('InputScreen', () => {
     expect(screen.queryByRole('alert')).toBeNull()
   })
 
+  it('accepts and submits a bare tpub with a multipath suffix', () => {
+    const onAnalyze = setup()
+    const text = `tpub${XPUB.slice(4)}/<0;1>/*`
+    type(text)
+    expect(screen.getByText('Extended public key')).toBeTruthy()
+    fireEvent.click(screen.getByRole('button', { name: /analyze/i }))
+    expect(onAnalyze).toHaveBeenCalledWith({
+      body: { descriptor: text },
+      kind: 'xpub',
+      text,
+    })
+  })
+
+  const textarea = () => screen.getByPlaceholderText(/paste a descriptor, xpub, address/i)
+  const hardenedHint = () => screen.queryByText(/public key cannot derive hardened steps/i)
+
+  it('explains why a bare key with a hardened step is refused and what to paste instead', () => {
+    setup()
+    type(`${XPUB}/84h/0h/0h/0/*`)
+    expect(screen.getByText('Not recognized')).toBeTruthy()
+    const hint = hardenedHint()
+    expect(hint).toBeTruthy()
+    expect(hint.textContent).toMatch(/if this is your account xpub, drop the hardened steps/i)
+    expect(hint.textContent).toContain('xpub.../<0;1>/*')
+    expect(hint.textContent).toMatch(/master xpub cannot be scanned this way/i)
+    expect(hint.textContent).toMatch(/export the account xpub or descriptor/i)
+    expect(hint.textContent).not.toMatch(/key origin/i)
+    expect(screen.getByRole('button', { name: /analyze/i }).disabled).toBe(true)
+  })
+
+  it('ties the hardened hint to the textarea in a polite live region', () => {
+    setup()
+    type(`${XPUB}/0h/*`)
+    const region = document.getElementById(textarea().getAttribute('aria-describedby'))
+    expect(region).toBeTruthy()
+    expect(region.getAttribute('aria-live')).toBe('polite')
+    expect(region.contains(hardenedHint())).toBe(true)
+  })
+
+  it('ties the private key warning to the textarea in a polite live region', () => {
+    setup()
+    type('xprv' + XPUB.slice(4))
+    const region = document.getElementById(textarea().getAttribute('aria-describedby'))
+    expect(region.getAttribute('aria-live')).toBe('polite')
+    expect(region.textContent).toMatch(/never paste private keys/i)
+  })
+
+  it('keeps the live region mounted and describes nothing when there is no message', () => {
+    setup()
+    type(DESC)
+    expect(textarea().getAttribute('aria-describedby')).toBeNull()
+    expect(document.querySelector('[aria-live="polite"]')).toBeTruthy()
+  })
+
+  it('keeps the hardened hint up while the rest of the path is typed', () => {
+    setup()
+    const path = '/84h/0h/0h/0/*'
+    const start = path.indexOf('h') + 1
+    for (let end = start; end <= path.length; end++) {
+      type(`${XPUB}${path.slice(0, end)}`)
+      expect(hardenedHint(), `after typing ${path.slice(0, end)}`).toBeTruthy()
+    }
+  })
+
+  it('keeps the hardened hint up while a multipath group is typed after hardened steps', () => {
+    setup()
+    const path = '/84h/0h/0h/<0;1>/*'
+    let shown = false
+    for (let end = 1; end <= path.length; end++) {
+      type(`${XPUB}${path.slice(0, end)}`)
+      if (shown) expect(hardenedHint(), `after typing ${path.slice(0, end)}`).toBeTruthy()
+      shown = shown || hardenedHint() !== null
+    }
+    expect(shown).toBe(true)
+  })
+
+  it('drops the hardened hint once the input is fixed', () => {
+    setup()
+    type(`${XPUB}/0h/*`)
+    expect(hardenedHint()).toBeTruthy()
+    type(`${XPUB}/<0;1>/*`)
+    expect(hardenedHint()).toBeNull()
+    expect(screen.getByText('Extended public key')).toBeTruthy()
+  })
+
+  it('shows no hardened hint for an xprv or a descriptor', () => {
+    setup()
+    type(`xprv${XPUB.slice(4)}/0h/*`)
+    expect(hardenedHint()).toBeNull()
+    type(`wpkh([a1b2c3d4/84h/0h/0h]${XPUB}/<0;1>/*)`)
+    expect(hardenedHint()).toBeNull()
+  })
+
+  it('shows no hardened-step hint for other unrecognized input', () => {
+    setup()
+    type('hello world')
+    expect(hardenedHint()).toBeNull()
+  })
+
   it('submits a utxos body', () => {
     const onAnalyze = setup()
     type(`${TXID}:0`)
