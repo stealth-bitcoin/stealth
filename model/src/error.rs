@@ -497,6 +497,146 @@ impl std::fmt::Display for InputRef {
     }
 }
 
+/// What the caller can do about an error: one kind per cause it acts on.
+///
+/// Closed on purpose, unlike [`AnalysisError`]: a program that answers errors
+/// (with an HTTP status, an exit code) matches on it exhaustively, and each new
+/// variant of the error is given its kind in this crate, where the match is
+/// exhaustive. A new kind is a breaking release.
+///
+/// Each kind has a stable [`name`](Self::name), for answers a program reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ErrorKind {
+    /// Fix the input.
+    InvalidInput,
+    /// The node does not know a transaction the user named.
+    NotFound,
+    /// The node lists a transaction it cannot return: check the node.
+    NodeTxMissing,
+    /// The node answered the call with an error: read Core's message.
+    NodeRpcError,
+    /// The node did not answer: start it, or check its address.
+    NodeUnreachable,
+    /// The node refused the credentials.
+    NodeAuthFailed,
+    /// The RPC cookie file cannot be used: check its path and permissions.
+    NodeCookieUnreadable,
+    /// The node does not allow a call (rpcwhitelist) or this host (rpcallowip).
+    NodeForbidden,
+    /// The node is busy or starting up: try again later.
+    NodeBusy,
+    /// The node's reply cannot be read: check that the address is a Core RPC port.
+    NodeBadReply,
+    /// The node cannot serve the history; see the error's reason.
+    HistoryUnavailable,
+    /// The history is above the limit: raise it or lift it.
+    HistoryTooLarge,
+    /// Stealth's own node settings are missing or cannot be used: no
+    /// credentials, an RPC URL or a config file it cannot use.
+    ScannerNotConfigured,
+    /// The configuration given to the engine, such as detector thresholds,
+    /// cannot be used: fix what the program hands the engine.
+    EngineMisconfigured,
+    /// The scan was cancelled.
+    Cancelled,
+    /// A failure on this machine: report it.
+    InternalError,
+}
+
+impl ErrorKind {
+    /// The kind's stable name, for answers a program reads.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::InvalidInput => "invalid_input",
+            Self::NotFound => "not_found",
+            Self::NodeTxMissing => "node_tx_missing",
+            Self::NodeRpcError => "node_rpc_error",
+            Self::NodeUnreachable => "node_unreachable",
+            Self::NodeAuthFailed => "node_auth_failed",
+            Self::NodeCookieUnreadable => "node_cookie_unreadable",
+            Self::NodeForbidden => "node_forbidden",
+            Self::NodeBusy => "node_busy",
+            Self::NodeBadReply => "node_bad_reply",
+            Self::HistoryUnavailable => "history_unavailable",
+            Self::HistoryTooLarge => "history_too_large",
+            Self::ScannerNotConfigured => "scanner_not_configured",
+            Self::EngineMisconfigured => "engine_misconfigured",
+            Self::Cancelled => "cancelled",
+            Self::InternalError => "internal_error",
+        }
+    }
+}
+
+impl AnalysisError {
+    /// What the caller can do about this error.
+    pub fn kind(&self) -> ErrorKind {
+        match self {
+            Self::EmptyDescriptor { .. }
+            | Self::PrivateKeyDetected { .. }
+            | Self::MultisigKeyUnsupported { .. }
+            | Self::InvalidInput { .. } => ErrorKind::InvalidInput,
+            Self::TransactionNotFound { .. } => ErrorKind::NotFound,
+            Self::WalletTransactionMissing { .. } => ErrorKind::NodeTxMissing,
+            Self::Rpc { .. } => ErrorKind::NodeRpcError,
+            Self::Transport { .. } => ErrorKind::NodeUnreachable,
+            Self::Auth { .. } => ErrorKind::NodeAuthFailed,
+            Self::CookieUnreadable { .. } => ErrorKind::NodeCookieUnreadable,
+            Self::RpcForbidden { .. } => ErrorKind::NodeForbidden,
+            Self::NodeBusy { .. } => ErrorKind::NodeBusy,
+            Self::UnexpectedReply { .. } => ErrorKind::NodeBadReply,
+            Self::HistoryUnavailable { .. } => ErrorKind::HistoryUnavailable,
+            Self::HistoryTooLarge { .. } => ErrorKind::HistoryTooLarge,
+            Self::Config { .. } | Self::NoCredentials { .. } => ErrorKind::ScannerNotConfigured,
+            Self::InvalidThresholds { .. } => ErrorKind::EngineMisconfigured,
+            Self::Cancelled { .. } => ErrorKind::Cancelled,
+            Self::Internal { .. } => ErrorKind::InternalError,
+        }
+    }
+
+    /// The input an input error is about, if this is one.
+    pub fn input(&self) -> Option<InputRef> {
+        match self {
+            Self::EmptyDescriptor { input }
+            | Self::PrivateKeyDetected { input }
+            | Self::MultisigKeyUnsupported { input }
+            | Self::InvalidInput { input, .. } => Some(*input),
+            _ => None,
+        }
+    }
+}
+
+impl InputRef {
+    /// The stable name of the input's kind, for answers a program reads:
+    /// `descriptor`, `own_descriptor` or `pasted_addresses`.
+    pub fn kind_name(self) -> &'static str {
+        match self {
+            Self::Descriptor(_) | Self::Resolved(_) | Self::Unplaced => "descriptor",
+            Self::OwnDescriptor(_) => "own_descriptor",
+            Self::PastedAddresses => "pasted_addresses",
+        }
+    }
+
+    /// The input's position among its kind, from 1, where the user gave one.
+    pub fn position(self) -> Option<usize> {
+        match self {
+            Self::Descriptor(n) | Self::OwnDescriptor(n) => Some(n),
+            Self::PastedAddresses | Self::Resolved(_) | Self::Unplaced => None,
+        }
+    }
+}
+
+impl HistoryUnavailableReason {
+    /// The stable name of the reason, for answers a program reads.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::NoWalletSupport => "no_wallet_support",
+            Self::Pruned => "pruned",
+            Self::AssumeUtxo => "assumeutxo",
+            Self::NoTxindex => "no_txindex",
+        }
+    }
+}
+
 /// `txid`, or `txid:vout` for an output.
 fn outpoint(txid: &Txid, vout: Option<u32>) -> String {
     match vout {
@@ -888,6 +1028,177 @@ mod tests {
             AnalysisError::cancelled(true),
             AnalysisError::Cancelled { on_node: true }
         );
+    }
+
+    #[test]
+    fn each_error_has_the_kind_of_what_to_do_about_it() {
+        let txid: Txid = TXID.parse().unwrap();
+        let message = || "x".to_owned();
+        for (error, kind) in [
+            (
+                AnalysisError::EmptyDescriptor {
+                    input: InputRef::Unplaced,
+                },
+                ErrorKind::InvalidInput,
+            ),
+            (
+                AnalysisError::PrivateKeyDetected {
+                    input: InputRef::Unplaced,
+                },
+                ErrorKind::InvalidInput,
+            ),
+            (
+                AnalysisError::MultisigKeyUnsupported {
+                    input: InputRef::Unplaced,
+                },
+                ErrorKind::InvalidInput,
+            ),
+            (
+                AnalysisError::InvalidInput {
+                    input: InputRef::Unplaced,
+                    reason: message(),
+                },
+                ErrorKind::InvalidInput,
+            ),
+            (
+                AnalysisError::TransactionNotFound {
+                    txid,
+                    vout: None,
+                    message: message(),
+                },
+                ErrorKind::NotFound,
+            ),
+            (
+                AnalysisError::WalletTransactionMissing {
+                    txid,
+                    message: message(),
+                },
+                ErrorKind::NodeTxMissing,
+            ),
+            (rpc("", "x"), ErrorKind::NodeRpcError),
+            (
+                AnalysisError::Transport { message: message() },
+                ErrorKind::NodeUnreachable,
+            ),
+            (
+                AnalysisError::Auth { message: message() },
+                ErrorKind::NodeAuthFailed,
+            ),
+            (
+                AnalysisError::CookieUnreadable {
+                    path: None,
+                    problem: CookieProblem::NotFound,
+                },
+                ErrorKind::NodeCookieUnreadable,
+            ),
+            (
+                AnalysisError::RpcForbidden {
+                    method: message(),
+                    detail: String::new(),
+                },
+                ErrorKind::NodeForbidden,
+            ),
+            (
+                AnalysisError::NodeBusy {
+                    message: message(),
+                    rpc_code: Some(-28),
+                },
+                ErrorKind::NodeBusy,
+            ),
+            (
+                AnalysisError::UnexpectedReply { message: message() },
+                ErrorKind::NodeBadReply,
+            ),
+            (
+                AnalysisError::HistoryUnavailable {
+                    reason: HistoryUnavailableReason::NoTxindex,
+                    message: message(),
+                },
+                ErrorKind::HistoryUnavailable,
+            ),
+            (
+                AnalysisError::HistoryTooLarge {
+                    of: HistoryOf::Wallet,
+                    tx_count: 2,
+                    limit: 1,
+                },
+                ErrorKind::HistoryTooLarge,
+            ),
+            (
+                AnalysisError::Config { message: message() },
+                ErrorKind::ScannerNotConfigured,
+            ),
+            (
+                AnalysisError::InvalidThresholds { message: message() },
+                ErrorKind::EngineMisconfigured,
+            ),
+            (
+                AnalysisError::Cancelled { on_node: true },
+                ErrorKind::Cancelled,
+            ),
+            (
+                AnalysisError::Internal { message: message() },
+                ErrorKind::InternalError,
+            ),
+        ] {
+            assert_eq!(error.kind(), kind, "{error:?}");
+        }
+    }
+
+    #[test]
+    fn each_stable_name_is_fixed() {
+        for (reason, name) in [
+            (
+                HistoryUnavailableReason::NoWalletSupport,
+                "no_wallet_support",
+            ),
+            (HistoryUnavailableReason::Pruned, "pruned"),
+            (HistoryUnavailableReason::AssumeUtxo, "assumeutxo"),
+            (HistoryUnavailableReason::NoTxindex, "no_txindex"),
+        ] {
+            assert_eq!(reason.name(), name);
+        }
+        for (input, kind, position) in [
+            (InputRef::Descriptor(2), "descriptor", Some(2)),
+            (InputRef::OwnDescriptor(1), "own_descriptor", Some(1)),
+            (InputRef::PastedAddresses, "pasted_addresses", None),
+            (InputRef::Resolved(0), "descriptor", None),
+            (InputRef::Unplaced, "descriptor", None),
+        ] {
+            assert_eq!(input.kind_name(), kind);
+            assert_eq!(input.position(), position);
+        }
+        // One vocabulary: a kind's name is the code a program answers it with.
+        for (kind, name) in [
+            (ErrorKind::InvalidInput, "invalid_input"),
+            (ErrorKind::NotFound, "not_found"),
+            (ErrorKind::NodeTxMissing, "node_tx_missing"),
+            (ErrorKind::NodeRpcError, "node_rpc_error"),
+            (ErrorKind::NodeUnreachable, "node_unreachable"),
+            (ErrorKind::NodeAuthFailed, "node_auth_failed"),
+            (ErrorKind::NodeCookieUnreadable, "node_cookie_unreadable"),
+            (ErrorKind::NodeForbidden, "node_forbidden"),
+            (ErrorKind::NodeBusy, "node_busy"),
+            (ErrorKind::NodeBadReply, "node_bad_reply"),
+            (ErrorKind::HistoryUnavailable, "history_unavailable"),
+            (ErrorKind::HistoryTooLarge, "history_too_large"),
+            (ErrorKind::ScannerNotConfigured, "scanner_not_configured"),
+            (ErrorKind::EngineMisconfigured, "engine_misconfigured"),
+            (ErrorKind::Cancelled, "cancelled"),
+            (ErrorKind::InternalError, "internal_error"),
+        ] {
+            assert_eq!(kind.name(), name);
+        }
+        assert_eq!(
+            AnalysisError::no_credentials().kind(),
+            ErrorKind::ScannerNotConfigured
+        );
+        let invalid = AnalysisError::InvalidInput {
+            input: InputRef::Descriptor(3),
+            reason: "x".into(),
+        };
+        assert_eq!(invalid.input(), Some(InputRef::Descriptor(3)));
+        assert_eq!(AnalysisError::Cancelled { on_node: true }.input(), None);
     }
 
     #[test]
