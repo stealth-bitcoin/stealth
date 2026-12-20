@@ -193,15 +193,15 @@ rescan runs again, so on a heavy history the scan pays the rescan time twice;
 with it, the cache wallet left on disk is loaded with only the catch-up
 rescan. The CLI avoids the second rescan by asking in the middle of the scan.
 
-`POST /api/wallet/scan` answers `422`. axum also answers `422`, as plain
-text, to a body whose field has the wrong type, so tell the two apart by
+`POST /api/wallet/scan` answers `422`. A body whose field has the wrong type
+also answers `422`, with the code `invalid_input`, so tell the two apart by
 `error.code == "history_too_large"`, not by the status alone:
 
 ```json
 {
   "error": {
     "code": "history_too_large",
-    "message": "analysis failed: this scan's history holds 12345 transactions, more than the limit of 5000; loading it can take long and put a heavy load on the node",
+    "message": "this scan's history holds 12345 transactions, more than the limit of 5000; loading it can take long and put a heavy load on the node",
     "of": "wallet",
     "tx_count": 12345,
     "limit": 5000
@@ -211,14 +211,22 @@ text, to a body whose field has the wrong type, so tell the two apart by
 
 A job from `POST /api/wallet/scans` (same body) ends as `failed`, with
 `limit_exceeded` set (it is `null` on every other status). In both, `of` is
-`wallet` for a descriptor scan and `pasted_addresses` for a UTXO scan:
+`wallet` for a descriptor scan and `pasted_addresses` for a UTXO scan. A
+failed job's `error` is the same object the synchronous route answers with
+(see [Errors](#errors)):
 
 ```json
 {
   "state": "failed",
   "progress": null,
   "report": null,
-  "error": "analysis failed: this scan's history holds 12345 transactions, more than the limit of 5000; loading it can take long and put a heavy load on the node",
+  "error": {
+    "code": "history_too_large",
+    "message": "this scan's history holds 12345 transactions, more than the limit of 5000; loading it can take long and put a heavy load on the node",
+    "of": "wallet",
+    "tx_count": 12345,
+    "limit": 5000
+  },
   "limit_exceeded": { "of": "wallet", "tx_count": 12345, "limit": 5000 }
 }
 ```
@@ -264,12 +272,75 @@ curl 'http://localhost:20899/api/wallet/scan' \
 
 #### Responses
 
-| Status | Meaning |
-|--------|---------|
-| `200` | Scan completed: the body is a `Report` |
-| `400` | Invalid input (bad descriptor shape, empty UTXOs, …) |
-| `422` | This scan's history, or for a `utxos` body the history of the pasted outputs' addresses, is above `max_txs`, when `error.code` is `history_too_large`; a plain-text `422` is a body field of the wrong type |
-| `502` | bitcoind RPC unavailable/auth failed/connection failed |
+`200` is a finished scan, its body a `Report`; any other status carries the
+error object described in [Errors](#errors).
+
+### Errors
+
+Every error the API answers itself, on every route, has this body:
+
+```json
+{
+  "error": {
+    "code": "node_rpc_error",
+    "message": "listunspent: Requested wallet does not exist or is not loaded (RPC error -18)",
+    "rpc_method": "listunspent",
+    "rpc_code": -18
+  }
+}
+```
+
+What a client can rely on:
+
+- `error.code` is always present and is one of the names in the table below.
+  The names are stable: branch on them, not on the status or the message. For
+  a scan's failure the code is the name of its kind in `stealth-model`
+  (`ErrorKind::name`), so a program using the crates reads the same words.
+- `error.message` is always present: a sentence for a person, naming the
+  failing call and input where there is one. Its wording may change; never
+  parse it. It never carries the node's credentials.
+- `error.input` names the input an `invalid_input` is about, when the scan
+  knows it: `kind` is `descriptor`, `own_descriptor` or `pasted_addresses`, and
+  `index` its position from 1 in the request where it has one. The message
+  never quotes the input, which may hold a key.
+- `error.rpc_method` is the RPC method the node answered with an error, for
+  `node_rpc_error`.
+- `error.rpc_code` is Bitcoin Core's own JSON-RPC error code (`-5` invalid
+  address or key, `-28` still starting up, and so on), present for
+  `node_rpc_error` and for a `node_busy` that came with one, absent otherwise.
+- `error.reason` says why for `history_unavailable`: `no_wallet_support`,
+  `pruned`, `assumeutxo` or `no_txindex`.
+- `error.txid` is the transaction for `not_found` and `node_tx_missing`, and
+  `error.vout` the pasted output's index for a `not_found` looked up for one.
+- `error.of`, `error.tx_count` and `error.limit` are present only for
+  `history_too_large`.
+
+A failed scan job carries the same object in its `error` field. So does a
+request whose body the route cannot read: `invalid_input` with the status `400`
+(not JSON), `413` (over 2 MiB), `415` (not `Content-Type: application/json`)
+or `422` (JSON of another shape), named by line and column, never by its
+content. Only a path no route serves (`404`) or a method the route does not
+take (`405`) answers with an empty body, and the Host check with its plain-text
+`403`/`400`.
+
+| Status | `error.code` | Meaning | What to do |
+|--------|--------------|---------|------------|
+| `400` | `invalid_input` | The request or its input cannot be used (a body the route cannot read answers `413`, `415` or `422` with this code, as above): no or several input sources, an empty list, a descriptor or address the node cannot parse, a private key, limits that cannot go together | Fix the input |
+| `404` | `not_found` | The node, with a synced `txindex`, does not know a pasted output's transaction, or the scan job id is unknown; `txid` and `vout` name the output. Without a `txindex` the node cannot tell an unknown txid from a confirmed one, and answers `history_unavailable` | Check the txid and output |
+| `409` | `cancelled` | The scan's rescan was aborted on the node (`abortrescan`) before it finished | Scan again; a job cancelled through `DELETE` reports `state: "cancelled"` instead |
+| `422` | `history_too_large` | The history is above `max_txs` (see above) | Send again with `no_limits` or a higher `max_txs` |
+| `500` | `internal_error` | A failure on this machine that is neither the input's nor the node's; the message never carries a panic's text | Report it |
+| `500` | `engine_misconfigured` | The detector thresholds the API was built or started with cannot go together | Fix the server's settings |
+| `502` | `node_rpc_error` | Bitcoin Core answered the call with an error, such as a database or disk error creating the scan wallet (`-4`); `rpc_code` keeps its code | Read the message; it is the node's |
+| `502` | `node_auth_failed` | The node refused the API's credentials (401) | Check `STEALTH_RPC_USER`/`STEALTH_RPC_PASS` or the cookie, then restart the API |
+| `502` | `node_forbidden` | The node refused a call with a 403: `rpcwhitelist` leaves it out, or `rpcallowip` this host | Allow the call or the host on the node |
+| `502` | `node_tx_missing` | The node, with a synced `txindex`, lists a confirmed transaction in the scanned history (a wallet's, or a pasted output address's) and then cannot return it; its wallet and its indexes disagree | Check the node: let a running rescan finish, or reindex; report it if it persists |
+| `502` | `node_bad_reply` | The node's reply could not be read (not JSON, a field missing or out of range) | Check that the URL is a Bitcoin Core RPC port and not a proxy |
+| `502` | `history_unavailable` | The node cannot serve the history; `reason` says why: wallet support disabled or built without descriptor wallets (`no_wallet_support`), blocks pruned, or a confirmed transaction to look up on a pruned node, which cannot run `-txindex` (`pruned`), blocks not yet synced (`assumeutxo`), or no synced `txindex` to look up a confirmed transaction of the history or a pasted output (`no_txindex`) | Use a node with descriptor wallet support and the blocks kept; for `no_txindex`, start it with `-txindex` |
+| `503` | `node_unreachable` | The node did not answer: connection refused, reset, unknown host | Start the node, or check `STEALTH_RPC_URL` |
+| `503` | `node_cookie_unreadable` | The RPC cookie file cannot be used: none found, unreadable, or not `user:password`. The body never names the file; the API logs it | Check the cookie file the API was given and its permissions, then restart the API |
+| `503` | `node_busy` | The node is starting up (`rpc_code` `-28`), its work queue is full, it is still loading its mempool, or the scan wallet is still rescanning (`rpc_code` `-4`) | Wait and try again |
+| `503` | `scanner_not_configured` | The API has no usable node settings: no credentials at all (no user and password, and no cookie file or datadir to find one in), or, in an app built with the library, no node. Settings the `stealth-api` binary cannot use at all (an RPC URL that is not `http://host:port`, a config file it cannot read) stop it at startup instead | Set `STEALTH_RPC_URL` and the credentials, then restart the API |
 
 ## Environment variables
 

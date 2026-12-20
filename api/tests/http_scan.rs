@@ -94,7 +94,7 @@ async fn scan_post_rejects_multiple_input_sources() {
 
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     let body: serde_json::Value = response.json().await.unwrap();
-    assert_eq!(body["error"]["code"], "bad_request");
+    assert_eq!(body["error"]["code"], "invalid_input");
     server.stop().await;
 }
 
@@ -152,7 +152,7 @@ async fn scans_post_without_input_source_is_400_and_creates_no_job() {
 
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     let body: serde_json::Value = response.json().await.unwrap();
-    assert_eq!(body["error"]["code"], "bad_request");
+    assert_eq!(body["error"]["code"], "invalid_input");
     server.stop().await;
 }
 
@@ -183,7 +183,7 @@ async fn scans_get_reports_failed_job_without_gateway() {
     assert_eq!(body["state"], "failed");
     assert!(body["progress"].is_null(), "progress: {body}");
     assert!(body["report"].is_null(), "report: {body}");
-    assert!(body["error"].is_string(), "error: {body}");
+    assert!(body["error"]["message"].is_string(), "error: {body}");
     server.stop().await;
 }
 

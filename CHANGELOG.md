@@ -71,6 +71,18 @@ Rust version: 1.93.1.
   path on the node. The cache wallet's calls are read as the scan wallet's: a
   node without wallet support, or a cache wallet in pruned blocks, is
   `HistoryUnavailable` on either path.
+- **Breaking** (`stealth-api`): every error the API answers has the body
+  `{"error": {"code", "message", ...}}` with a stable `code` per cause and its
+  own status, listed in its readme: `bad_request` becomes `invalid_input` and
+  `scan_failed` is gone; an unknown pasted transaction answers 404, an
+  unreachable or busy node, an unreadable cookie or missing credentials
+  (`scanner_not_configured`) 503; an unusable key 400; a rescan aborted on the
+  node 409. A body the route cannot read answers the same object with
+  `invalid_input`, named by line and column, where it was plain text quoting
+  serde. Messages lose the "analysis failed: " prefix, and a panicking scan's
+  500 no longer carries the panic's text. A failed job's `error` is that
+  object instead of a string. A failure's `code` is its kind's
+  `ErrorKind::name`, one vocabulary in the API and in the crates.
 - `stealth-model`: `AnalysisError::kind` gives every error an `ErrorKind`, a
   closed set to match exhaustively; a new kind is a breaking release. Each kind
   has a stable name (`ErrorKind::name`), as do an input's kind and a history's

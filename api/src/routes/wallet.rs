@@ -1,5 +1,5 @@
 use axum::{
-    extract::{Path, State},
+    extract::State,
     http::StatusCode,
     routing::{get, post},
     Json, Router,
@@ -11,7 +11,8 @@ use stealth_engine::engine::{
 use stealth_engine::progress::{ScanPhase, ScanProgress};
 use stealth_engine::Report;
 
-use crate::error::ApiError;
+use crate::error::{ApiError, ErrorBody};
+use crate::extract::{JsonBody, PathParam};
 use crate::jobs::JobOutcome;
 use crate::AppState;
 
@@ -54,7 +55,7 @@ struct ScanRequestBody {
 
 async fn scan_post(
     State(state): State<AppState>,
-    Json(body): Json<ScanRequestBody>,
+    JsonBody(body): JsonBody<ScanRequestBody>,
 ) -> Result<Json<Report>, ApiError> {
     let persist_scan_wallet = body.cache_wallet;
     let history_limit = body.history_limit()?;
@@ -72,7 +73,11 @@ async fn scan_post(
         engine.analyze(target)
     })
     .await
-    .map_err(|e| ApiError::Internal(e.to_string()))??;
+    .map_err(|error| {
+        // A panic's text is for the log, not for the client.
+        tracing::error!(%error, "scan task failed");
+        ApiError::Internal("the scan stopped on a fault in Stealth".into())
+    })??;
 
     Ok(Json(report))
 }
@@ -90,7 +95,8 @@ struct ScanJobStatus {
     state: &'static str,
     progress: Option<f32>,
     report: Option<Report>,
-    error: Option<String>,
+    /// The failure, as the synchronous route's `error` object.
+    error: Option<ErrorBody>,
     /// Set when the scan stopped at the history limit.
     limit_exceeded: Option<LimitExceeded>,
 }
@@ -110,7 +116,7 @@ struct ScanJobStateOnly {
 
 async fn scans_create(
     State(state): State<AppState>,
-    Json(body): Json<ScanRequestBody>,
+    JsonBody(body): JsonBody<ScanRequestBody>,
 ) -> Result<(StatusCode, Json<ScanJobCreated>), ApiError> {
     let persist_scan_wallet = body.cache_wallet;
     let history_limit = body.history_limit()?;
@@ -146,7 +152,7 @@ async fn scans_create(
                 } else {
                     match result {
                         Ok(report) => JobOutcome::Done(report),
-                        Err(error) => JobOutcome::Failed(ApiError::Analysis(error).body()),
+                        Err(error) => JobOutcome::Failed(ApiError::Analysis(error).failure_body()),
                     }
                 };
                 jobs.finish(&job_id, outcome);
@@ -159,7 +165,7 @@ async fn scans_create(
 
 async fn scans_get(
     State(state): State<AppState>,
-    Path(id): Path<String>,
+    PathParam(id): PathParam<String>,
 ) -> Result<Json<ScanJobStatus>, ApiError> {
     let view = state
         .jobs
@@ -186,7 +192,7 @@ async fn scans_get(
                 }),
                 _ => None,
             },
-            error: Some(error.message),
+            error: Some(error),
         },
         Some(JobOutcome::Cancelled) => ScanJobStatus {
             state: "cancelled",
@@ -215,7 +221,7 @@ async fn scans_get(
 
 async fn scans_delete(
     State(state): State<AppState>,
-    Path(id): Path<String>,
+    PathParam(id): PathParam<String>,
 ) -> Result<(StatusCode, Json<ScanJobStateOnly>), ApiError> {
     let view = state
         .jobs
@@ -331,6 +337,70 @@ mod tests {
         assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
     }
 
+    async fn post(uri: &str, content_type: &str, body: String) -> axum::response::Response {
+        app()
+            .oneshot(
+                Request::builder()
+                    .uri(uri)
+                    .method("POST")
+                    .header("content-type", content_type)
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_body_the_route_cannot_read_answers_the_error_object_without_echoing_it() {
+        let key = "tprv8ZgxMBicQKsPeDgjzdC36fs6bMjGApWDNLR9erAXMs5skhMv36j9MV5ecvfavji5khqjWaWSFhN3YcCUUdiKH6isR4Pwy3U5y5egddBr16m";
+        for uri in ["/api/wallet/scan", "/api/wallet/scans"] {
+            for (body, status) in [
+                // A string where a list goes: serde would quote it.
+                (
+                    format!("{{\"descriptors\":\"wpkh({key}/0/*)\"}}"),
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                ),
+                (
+                    format!("{{\"descriptor\":\"wpkh({key}/0/*)\""),
+                    StatusCode::BAD_REQUEST,
+                ),
+            ] {
+                let response = post(uri, "application/json", body).await;
+                assert_eq!(response.status(), status, "{uri}");
+                let text = String::from_utf8(
+                    to_bytes(response.into_body(), usize::MAX)
+                        .await
+                        .unwrap()
+                        .to_vec(),
+                )
+                .unwrap();
+                let error: Value = serde_json::from_str(&text).expect("the error object");
+                assert_eq!(error["error"]["code"], "invalid_input", "{text}");
+                assert!(text.contains("line 1, column"), "{text}");
+                let chars: Vec<char> = key.chars().collect();
+                for window in chars.windows(4) {
+                    let window: String = window.iter().collect();
+                    assert!(!text.contains(&window), "{window:?} in {text}");
+                }
+            }
+            let response = post(uri, "text/plain", "{}".to_owned()).await;
+            assert_eq!(response.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+            assert_eq!(read_json(response).await["error"]["code"], "invalid_input");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_body_over_the_limit_says_it_is_too_large() {
+        let body = format!("{{\"descriptor\":\"{}\"}}", "a".repeat(3 * 1024 * 1024));
+        let response = post("/api/wallet/scan", "application/json", body).await;
+        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        let error = read_json(response).await;
+        assert_eq!(error["error"]["code"], "invalid_input");
+        let message = error["error"]["message"].as_str().unwrap_or_default();
+        assert!(message.contains("too large"), "{message}");
+    }
+
     #[tokio::test]
     async fn post_scan_requires_one_input_source() {
         let response = app()
@@ -347,7 +417,7 @@ mod tests {
 
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         let body = read_json(response).await;
-        assert_eq!(body["error"]["code"], "bad_request");
+        assert_eq!(body["error"]["code"], "invalid_input");
     }
 
     #[tokio::test]
@@ -377,7 +447,7 @@ mod tests {
 
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         let body = read_json(response).await;
-        assert_eq!(body["error"]["code"], "bad_request");
+        assert_eq!(body["error"]["code"], "invalid_input");
     }
 
     #[tokio::test]
@@ -396,7 +466,7 @@ mod tests {
 
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         let body = read_json(response).await;
-        assert_eq!(body["error"]["code"], "bad_request");
+        assert_eq!(body["error"]["code"], "invalid_input");
     }
 
     #[tokio::test]
@@ -415,7 +485,7 @@ mod tests {
 
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         let body = read_json(response).await;
-        assert_eq!(body["error"]["code"], "bad_request");
+        assert_eq!(body["error"]["code"], "invalid_input");
     }
 
     #[tokio::test]
@@ -437,6 +507,285 @@ mod tests {
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
         let body = read_json(response).await;
         assert_eq!(body["error"]["code"], "scanner_not_configured");
+    }
+
+    mod node_failures {
+        use std::collections::HashSet;
+        use std::sync::Arc;
+
+        use axum::{
+            body::Body,
+            http::{Request, StatusCode},
+        };
+        use bitcoin::address::NetworkUnchecked;
+        use bitcoin::hashes::Hash;
+        use bitcoin::{Address, OutPoint, Txid};
+        use serde_json::{json, Value};
+        use stealth_engine::engine::HistoryLimit;
+        use stealth_engine::error::{AnalysisError, HistoryUnavailableReason, InputRef};
+        use stealth_engine::gateway::{
+            BlockchainGateway, DecodedTransaction, ResolvedDescriptor, UtxoSetResults,
+            WalletHistory,
+        };
+        use tower::ServiceExt;
+
+        use super::read_json;
+        use crate::app_with_gateway;
+
+        /// A node that answers every call with the same error.
+        struct Failing(AnalysisError);
+
+        impl BlockchainGateway for Failing {
+            fn normalize_descriptor(&self, _: &str) -> Result<Vec<String>, AnalysisError> {
+                Err(self.0.clone())
+            }
+
+            fn derive_addresses(
+                &self,
+                _: &ResolvedDescriptor,
+            ) -> Result<Vec<Address<NetworkUnchecked>>, AnalysisError> {
+                Err(self.0.clone())
+            }
+
+            fn scan_descriptors(
+                &self,
+                _: &[ResolvedDescriptor],
+                _: bool,
+                _: &HistoryLimit,
+            ) -> Result<WalletHistory, AnalysisError> {
+                Err(self.0.clone())
+            }
+
+            fn list_wallet_descriptors(
+                &self,
+                _: &str,
+            ) -> Result<Vec<ResolvedDescriptor>, AnalysisError> {
+                Err(self.0.clone())
+            }
+
+            fn scan_wallet(&self, _: &str) -> Result<WalletHistory, AnalysisError> {
+                Err(self.0.clone())
+            }
+
+            fn known_wallet_txids(&self, _: &[String]) -> Result<HashSet<Txid>, AnalysisError> {
+                Err(self.0.clone())
+            }
+
+            fn get_transaction(&self, _: Txid) -> Result<DecodedTransaction, AnalysisError> {
+                Err(self.0.clone())
+            }
+
+            fn outputs_in_utxo_set(&self, _: &[OutPoint]) -> Result<UtxoSetResults, AnalysisError> {
+                Err(self.0.clone())
+            }
+        }
+
+        /// A gateway whose first call panics, as a bug in the scan would.
+        struct Panicking;
+
+        impl BlockchainGateway for Panicking {
+            fn normalize_descriptor(&self, _: &str) -> Result<Vec<String>, AnalysisError> {
+                panic!("a bug in the scan")
+            }
+
+            fn derive_addresses(
+                &self,
+                _: &ResolvedDescriptor,
+            ) -> Result<Vec<Address<NetworkUnchecked>>, AnalysisError> {
+                panic!("a bug in the scan")
+            }
+
+            fn scan_descriptors(
+                &self,
+                _: &[ResolvedDescriptor],
+                _: bool,
+                _: &HistoryLimit,
+            ) -> Result<WalletHistory, AnalysisError> {
+                panic!("a bug in the scan")
+            }
+
+            fn list_wallet_descriptors(
+                &self,
+                _: &str,
+            ) -> Result<Vec<ResolvedDescriptor>, AnalysisError> {
+                panic!("a bug in the scan")
+            }
+
+            fn scan_wallet(&self, _: &str) -> Result<WalletHistory, AnalysisError> {
+                panic!("a bug in the scan")
+            }
+
+            fn known_wallet_txids(&self, _: &[String]) -> Result<HashSet<Txid>, AnalysisError> {
+                panic!("a bug in the scan")
+            }
+
+            fn get_transaction(&self, _: Txid) -> Result<DecodedTransaction, AnalysisError> {
+                panic!("a bug in the scan")
+            }
+
+            fn outputs_in_utxo_set(&self, _: &[OutPoint]) -> Result<UtxoSetResults, AnalysisError> {
+                panic!("a bug in the scan")
+            }
+        }
+
+        #[tokio::test]
+        async fn a_scan_that_panics_is_an_internal_error() {
+            let app = app_with_gateway(Some(Arc::new(Panicking)));
+            let body =
+                json!({ "descriptor": "addr(bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080)" });
+            let response = app
+                .oneshot(
+                    Request::builder()
+                        .uri("/api/wallet/scan")
+                        .method("POST")
+                        .header("content-type", "application/json")
+                        .body(Body::from(body.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = response.status();
+            let body = read_json(response).await;
+            assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+            assert_eq!(body["error"]["code"], "internal_error", "{body}");
+            let message = body["error"]["message"].as_str().unwrap_or_default();
+            assert!(!message.is_empty(), "{body}");
+            assert!(!message.contains("a bug in the scan"), "{body}");
+            assert!(!message.contains("panicked"), "{body}");
+        }
+
+        async fn scan(error: AnalysisError, path: &str) -> (StatusCode, Value) {
+            let app = app_with_gateway(Some(Arc::new(Failing(error))));
+            let body =
+                json!({ "descriptor": "addr(bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080)" });
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(path)
+                        .method("POST")
+                        .header("content-type", "application/json")
+                        .body(Body::from(body.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = response.status();
+            let created = read_json(response).await;
+            if path == "/api/wallet/scan" {
+                return (status, created);
+            }
+            let id = created["scan_id"].as_str().unwrap().to_owned();
+            // A failing gateway ends the job at once; 10 s is far past that.
+            for _ in 0..1_000 {
+                let polled = app
+                    .clone()
+                    .oneshot(
+                        Request::builder()
+                            .uri(format!("/api/wallet/scans/{id}"))
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                let job = read_json(polled).await;
+                if job["state"] == "failed" {
+                    return (status, job);
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            panic!("scan job {id} did not fail within 10 s");
+        }
+
+        fn cases() -> Vec<(AnalysisError, StatusCode, &'static str)> {
+            vec![
+                (
+                    AnalysisError::invalid_input(InputRef::Unplaced, "Address is not valid"),
+                    StatusCode::BAD_REQUEST,
+                    "invalid_input",
+                ),
+                (
+                    AnalysisError::transaction_not_found(
+                        Txid::from_byte_array([7; 32]),
+                        None,
+                        "getrawtransaction: gone",
+                    ),
+                    StatusCode::NOT_FOUND,
+                    "not_found",
+                ),
+                (
+                    AnalysisError::wallet_transaction_missing(
+                        Txid::from_byte_array([7; 32]),
+                        "getrawtransaction: gone",
+                    ),
+                    StatusCode::BAD_GATEWAY,
+                    "node_tx_missing",
+                ),
+                (
+                    AnalysisError::history_unavailable(
+                        HistoryUnavailableReason::NoTxindex,
+                        "needs -txindex",
+                    ),
+                    StatusCode::BAD_GATEWAY,
+                    "history_unavailable",
+                ),
+                (
+                    AnalysisError::cancelled(true),
+                    StatusCode::CONFLICT,
+                    "cancelled",
+                ),
+                (
+                    AnalysisError::rpc("getdescriptorinfo", String::new(), -1, "boom"),
+                    StatusCode::BAD_GATEWAY,
+                    "node_rpc_error",
+                ),
+                (
+                    AnalysisError::auth("getdescriptorinfo: refused"),
+                    StatusCode::BAD_GATEWAY,
+                    "node_auth_failed",
+                ),
+                (
+                    AnalysisError::transport("getdescriptorinfo: refused"),
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "node_unreachable",
+                ),
+                (
+                    AnalysisError::node_busy("getdescriptorinfo: 503", None),
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "node_busy",
+                ),
+            ]
+        }
+
+        #[tokio::test]
+        async fn the_synchronous_route_answers_each_failure_with_its_status_and_code() {
+            for (error, status, code) in cases() {
+                let (answered, body) = scan(error, "/api/wallet/scan").await;
+                assert_eq!(answered, status, "{body}");
+                assert_eq!(body["error"]["code"], code, "{body}");
+                assert!(body["error"]["message"].is_string(), "{body}");
+            }
+        }
+
+        #[tokio::test]
+        async fn a_failed_job_carries_the_same_error_object() {
+            for (error, _, code) in cases() {
+                let (_, answered) = scan(error.clone(), "/api/wallet/scan").await;
+                let (accepted, job) = scan(error, "/api/wallet/scans").await;
+                assert_eq!(accepted, StatusCode::ACCEPTED);
+                assert_eq!(job["error"], answered["error"], "{code}");
+                assert_eq!(job["limit_exceeded"], Value::Null, "{job}");
+            }
+        }
+
+        #[tokio::test]
+        async fn an_rpc_error_keeps_cores_code_on_both_routes() {
+            let error = AnalysisError::rpc("getdescriptorinfo", String::new(), -1, "boom");
+            let (_, body) = scan(error.clone(), "/api/wallet/scan").await;
+            assert_eq!(body["error"]["rpc_code"], -1, "{body}");
+            let (_, job) = scan(error, "/api/wallet/scans").await;
+            assert_eq!(job["error"]["rpc_code"], -1, "{job}");
+        }
     }
 
     mod history_limit {
@@ -625,7 +974,7 @@ mod tests {
                 job["limit_exceeded"],
                 json!({ "of": "wallet", "tx_count": TX_COUNT, "limit": 5_000 })
             );
-            let error = job["error"].as_str().unwrap();
+            let error = job["error"]["message"].as_str().unwrap();
             assert!(error.contains("6000 transactions"), "{error}");
         }
 
@@ -677,7 +1026,7 @@ mod tests {
             let txid = "0000000000000000000000000000000000000000000000000000000000000001";
             let job = finished_job(&app, json!({ "utxos": [{ "txid": txid, "vout": 0 }] })).await;
             assert_eq!(job["limit_exceeded"]["of"], "pasted_addresses", "{job}");
-            let error = job["error"].as_str().unwrap();
+            let error = job["error"]["message"].as_str().unwrap();
             assert!(error.contains("pasted outputs' addresses"), "{error}");
 
             let response = post(

@@ -86,11 +86,19 @@ describe('App scan flow', () => {
   })
 
   it('returns to the input screen with a friendly message when the scan fails', async () => {
-    queueJobs(job('failed', { error: 'Descriptor is invalid' }))
+    queueJobs(job('failed', { error: { code: 'invalid_input', message: 'Descriptor is invalid' } }))
     render(<App />)
     await submitScan()
     await tick()
     expect(screen.getByPlaceholderText(/paste a descriptor/i)).toBeTruthy()
+    expect(screen.getByRole('alert').textContent).toBe('Scan failed: Descriptor is invalid')
+  })
+
+  it('still reads a failed job whose error is a plain string', async () => {
+    queueJobs(job('failed', { error: 'Descriptor is invalid' }))
+    render(<App />)
+    await submitScan()
+    await tick()
     expect(screen.getByRole('alert').textContent).toBe('Scan failed: Descriptor is invalid')
   })
 
@@ -121,7 +129,7 @@ describe('App scan flow', () => {
   })
 
   it('clears the previous error when a new scan is submitted', async () => {
-    queueJobs(job('failed', { error: 'boom' }))
+    queueJobs(job('failed', { error: { code: 'internal_error', message: 'boom' } }))
     render(<App />)
     await submitScan()
     await tick()
