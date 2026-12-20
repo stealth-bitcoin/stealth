@@ -237,6 +237,16 @@ transfers that each pay a fresh change address; on one local regtest node
 1,000 lookups added about 0.2 s to a scan, while a remote node adds one round
 trip per transfer.
 
+**Coins spent from an address:** a scan of a ranged descriptor reads the scan
+wallet's `listdescriptors` to tell whether the wallet used addresses past the
+range the scan derives; if it did, every count of coins spent is a floor
+(`signed_inputs_at_least`). Core notices use past the range only up to its
+keypool lookahead (1000 by default) beyond the highest index it saw paid, so a
+jump larger than that is not seen. If the node refuses `listdescriptors` to
+the RPC user, a scan without `cache_wallet`, or the first scan with one, gives
+the counts as floors and the gateway warns once on stderr. A scan that reuses
+a cache wallet needs `listdescriptors` allowed.
+
 #### Example (real descriptor from Bitcoin Core)
 
 ```bash

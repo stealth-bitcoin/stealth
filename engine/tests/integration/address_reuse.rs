@@ -1,4 +1,5 @@
 use crate::common::*;
+use stealth_engine::engine::HistoryLimit;
 
 // ─── 1. Address Reuse ───────────────────────────────────────────────────────
 
@@ -229,4 +230,221 @@ fn change_to_a_fresh_address_paid_again_later_keeps_the_plain_correction() {
         reuse.starts_with("Generate a fresh address for every payment received."),
         "{reuse}"
     );
+}
+
+/// The details of the reuse finding of a scan of alice's wpkh account.
+fn reuse_details(gateway: &BitcoinCoreRpc, alice: &corepc_node::Client) -> serde_json::Value {
+    reuse_details_with(gateway, alice, EngineSettings::default())
+}
+
+fn reuse_details_with(
+    gateway: &BitcoinCoreRpc,
+    alice: &corepc_node::Client,
+    settings: EngineSettings,
+) -> serde_json::Value {
+    let report = AnalysisEngine::new(gateway, settings)
+        .analyze(ScanTarget::Descriptors(wpkh_account(alice)))
+        .expect("scan");
+    report
+        .findings
+        .into_iter()
+        .find(|f| f.vulnerability_type == VulnerabilityType::AddressReuse)
+        .and_then(|f| f.details)
+        .expect("address reuse details")
+}
+
+#[test]
+fn coins_spent_through_a_chain_of_own_transfers_are_counted() {
+    let node = node();
+    let (alice, _) = own_transfer_chain(&node, 3);
+    let details = reuse_details(&gateway_for(&node), &alice);
+    assert_eq!(details["signed_inputs"], 3, "{details}");
+    assert_eq!(details["signed_inputs_at_least"], false, "{details}");
+}
+
+#[test]
+fn a_chain_of_own_transfers_longer_than_the_cap_leaves_a_floor() {
+    let node = node();
+    let (alice, _) = own_transfer_chain(&node, 4);
+    let capped = EngineSettings {
+        history_limit: HistoryLimit {
+            max_own_transfers: Some(1),
+            ..HistoryLimit::default()
+        },
+        ..EngineSettings::default()
+    };
+    let details = reuse_details_with(&gateway_for(&node), &alice, capped);
+    // The count is a floor here: the spend of the coins lies past the cap.
+    assert_eq!(details["signed_inputs"], 0, "{details}");
+    assert_eq!(details["signed_inputs_at_least"], true, "{details}");
+}
+
+/// Alice's three coins at one address: an own transfer spends two of them to a change
+/// address past the range the scan derives, the coin moves once more, then pays bob with the
+/// third. Past the ancestor depth the walk follows only transactions that pay a derived
+/// address, so the transfer that spent the two coins is left out of the history, as on a
+/// wallet whose change moved through over a thousand own transfers before a payment.
+#[test]
+fn coins_spent_by_a_transfer_past_the_derived_range_leave_a_floor() {
+    let node = node();
+    let da = node.client.new_address().unwrap();
+    mine(&node, 110, &da);
+    let alice = node.create_wallet("alice").unwrap();
+    let bob = node.create_wallet("bob").unwrap();
+    let reused = alice.new_address().unwrap();
+    let mut inputs = fund_coins_at(&node, &alice, vec![reused; 3], 1_000_000);
+    let third = inputs.remove(2);
+    // Change indices 0 and 1 lie in a range ending at 1; the transfers pay 2 and 3.
+    let change: Vec<Address> = (0..4).map(|_| change_address(&alice)).collect();
+    merge_into(&node, &[&alice], &inputs, change[2].clone(), 2_000_000);
+    let transfer = only_coin_at(&alice, &change[2]);
+    merge_into(&node, &[&alice], &[transfer], change[3].clone(), 1_990_000);
+    let last = only_coin_at(&alice, &change[3]);
+    let payment = [Output::new(
+        bob.new_address().unwrap(),
+        Amount::from_sat(2_950_000),
+    )];
+    spend(&node, &[&alice], &[last, third], &payment);
+
+    let short = EngineSettings {
+        config: stealth_engine::config::AnalysisConfig {
+            derivation_range_end: 1,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let gateway = gateway_for(&node).with_max_ancestor_depth(1);
+    let details = reuse_details_with(&gateway, &alice, short);
+    assert_eq!(details["signed_inputs"], 1, "{details}");
+    assert_eq!(details["signed_inputs_at_least"], true, "{details}");
+    // With the default range and depth the history holds the transfer: all three, exact.
+    let details = reuse_details(&gateway_for(&node), &alice);
+    assert_eq!(details["signed_inputs"], 3, "{details}");
+    assert_eq!(details["signed_inputs_at_least"], false, "{details}");
+}
+
+/// A mining wallet paid three coinbases at one address: one spent, one unspent, and one at
+/// exactly 100 confirmations, which Core's wallet leaves out of its unspent set until the
+/// next block. Two payments to the address, still unspent, make it a reused one (Core does
+/// not list a coinbase as a receipt).
+#[test]
+fn a_coinbase_one_block_short_of_the_unspent_set_keeps_the_count_exact() {
+    let node = node();
+    let da = node.client.new_address().unwrap();
+    let alice = node.create_wallet("alice").unwrap();
+    let bob = node.create_wallet("bob").unwrap();
+    let miner = alice.new_address().unwrap();
+    mine(&node, 2, &miner);
+    mine(&node, 100, &da);
+    let oldest = alice
+        .list_unspent()
+        .unwrap()
+        .0
+        .into_iter()
+        .max_by_key(|u| u.confirmations)
+        .unwrap();
+    let input = Input {
+        txid: oldest.txid.parse().unwrap(),
+        vout: oldest.vout as u64,
+        sequence: None,
+    };
+    let sats = (oldest.amount * 1e8).round() as u64;
+    let payment = [Output::new(
+        bob.new_address().unwrap(),
+        Amount::from_sat(sats - 10_000),
+    )];
+    spend(&node, &[&alice], &[input], &payment);
+    fund_coins_at(&node, &alice, vec![miner.clone(); 2], 1_000_000);
+    mine(&node, 1, &miner);
+    mine(&node, 99, &da);
+    assert_eq!(alice.list_unspent().unwrap().0.len(), 3);
+
+    let details = reuse_details(&gateway_for(&node), &alice);
+    assert_eq!(details["signed_inputs"], 1, "{details}");
+    assert_eq!(details["signed_inputs_at_least"], false, "{details}");
+}
+
+/// Alice's only coin at `address`, as an input.
+fn only_coin_at(alice: &corepc_node::Client, address: &Address) -> Input {
+    let coins: Vec<_> = alice
+        .list_unspent()
+        .unwrap()
+        .0
+        .into_iter()
+        .filter(|u| u.address == address.to_string())
+        .collect();
+    assert_eq!(coins.len(), 1, "{coins:?}");
+    Input {
+        txid: coins[0].txid.parse().unwrap(),
+        vout: coins[0].vout as u64,
+        sequence: None,
+    }
+}
+
+/// A coin at `address` of exactly `sats`, as an input.
+fn coin_of(alice: &corepc_node::Client, address: &Address, sats: u64) -> Input {
+    let coins: Vec<_> = alice
+        .list_unspent()
+        .unwrap()
+        .0
+        .into_iter()
+        .filter(|u| u.address == address.to_string() && (u.amount * 1e8).round() as u64 == sats)
+        .collect();
+    assert_eq!(coins.len(), 1, "{coins:?}");
+    Input {
+        txid: coins[0].txid.parse().unwrap(),
+        vout: coins[0].vout as u64,
+        sequence: None,
+    }
+}
+
+/// A change address funded by two coins from outside, and a third coin that reaches it from a
+/// change address past the range the scan derives and leaves it to two more such addresses
+/// before a payment spends it with the other two. The receipt of the third coin and its spend
+/// both pay addresses the scan does not derive, so the history shows neither the coin nor its
+/// spend: the wallet's use of addresses past the range is what says the count is short.
+#[test]
+fn a_coin_whose_receipt_and_spend_lie_past_the_derived_range_leaves_a_floor() {
+    let node = node();
+    let da = node.client.new_address().unwrap();
+    mine(&node, 110, &da);
+    let alice = node.create_wallet("alice").unwrap();
+    let bob = node.create_wallet("bob").unwrap();
+    // Change indices 0 and 1 lie in a range ending at 1; 2, 3 and 4 lie past it.
+    let change: Vec<Address> = (0..5).map(|_| change_address(&alice)).collect();
+    let reused = change[0].clone();
+    let external = fund_coins_at(&node, &alice, vec![reused.clone(); 2], 1_000_000);
+    let funds = fund_coins_at(&node, &alice, vec![alice.new_address().unwrap()], 1_000_000);
+    let payment = [
+        Output::new(bob.new_address().unwrap(), Amount::from_sat(400_000)),
+        Output::new(change[2].clone(), Amount::from_sat(590_000)),
+    ];
+    spend(&node, &[&alice], &funds, &payment);
+    let moved = coin_of(&alice, &change[2], 590_000);
+    merge_into(&node, &[&alice], &[moved], reused.clone(), 590_000);
+    let third = coin_of(&alice, &reused, 580_000);
+    merge_into(&node, &[&alice], &[third], change[3].clone(), 580_000);
+    let moved = coin_of(&alice, &change[3], 570_000);
+    merge_into(&node, &[&alice], &[moved], change[4].clone(), 570_000);
+    let last = coin_of(&alice, &change[4], 560_000);
+    let inputs: Vec<Input> = [last].into_iter().chain(external).collect();
+    let payment = [Output::new(
+        bob.new_address().unwrap(),
+        Amount::from_sat(2_500_000),
+    )];
+    spend(&node, &[&alice], &inputs, &payment);
+    let short = EngineSettings {
+        config: stealth_engine::config::AnalysisConfig {
+            derivation_range_end: 1,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let gateway = gateway_for(&node).with_max_ancestor_depth(1);
+    let details = reuse_details_with(&gateway, &alice, short);
+    assert_eq!(details["signed_inputs"], 2, "{details}");
+    assert_eq!(details["signed_inputs_at_least"], true, "{details}");
+    let details = reuse_details(&gateway_for(&node), &alice);
+    assert_eq!(details["signed_inputs"], 3, "{details}");
+    assert_eq!(details["signed_inputs_at_least"], false, "{details}");
 }

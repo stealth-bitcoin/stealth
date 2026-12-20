@@ -137,6 +137,7 @@ fn history(spend_vout1: bool) -> WalletHistory {
         derived_addresses: HashSet::from([own]),
         ranged_addresses: HashSet::new(),
         left_out: Default::default(),
+        used_past_derived_range: false,
     }
 }
 
@@ -265,6 +266,7 @@ fn attack_graph(chain_unspent: Option<bool>) -> TxGraph {
         derived_addresses: HashSet::from([own]),
         ranged_addresses: HashSet::new(),
         left_out: Default::default(),
+        used_past_derived_range: false,
     };
     let mut graph = TxGraph::from_wallet_history(history);
     if let Some(unspent) = chain_unspent {

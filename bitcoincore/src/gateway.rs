@@ -260,16 +260,20 @@ struct DescriptorInfo {
 }
 
 #[derive(Debug, Deserialize)]
-struct ListDescriptorsResponse {
-    descriptors: Vec<DescriptorRecord>,
+pub(crate) struct ListDescriptorsResponse {
+    pub(crate) descriptors: Vec<DescriptorRecord>,
 }
 
 #[derive(Debug, Deserialize)]
-struct DescriptorRecord {
-    desc: String,
+pub(crate) struct DescriptorRecord {
+    pub(crate) desc: String,
     internal: Option<bool>,
     active: Option<bool>,
     range: Option<DescriptorRange>,
+    /// The index after the highest one the wallet has seen used, as Core 25.0 and later name it.
+    pub(crate) next_index: Option<u32>,
+    /// The same, under the name Core has given it since 22.0.
+    pub(crate) next: Option<u32>,
 }
 
 #[derive(Debug, Deserialize)]

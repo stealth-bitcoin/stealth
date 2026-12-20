@@ -89,6 +89,8 @@ impl<'a, G: BlockchainGateway + ?Sized> AnalysisEngine<'a, G> {
         let mut graph = TxGraph::from_wallet_history(history);
         // Without a ranged descriptor the scan knows only the scripts it was given.
         graph.partial_scan = !expanded.iter().any(|d| is_ranged(d));
+        // The scan wallet watches every address the scan counts as the user's.
+        graph.own_history_complete = true;
         self.ask_dust_status(&mut graph, false);
         Ok(graph.detect_all(
             &self.settings.config.thresholds,
@@ -332,6 +334,7 @@ impl<'a, G: BlockchainGateway + ?Sized> AnalysisEngine<'a, G> {
             derived_addresses,
             ranged_addresses,
             left_out: Default::default(),
+            used_past_derived_range: false,
         })
     }
 

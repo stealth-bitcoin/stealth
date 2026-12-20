@@ -158,6 +158,7 @@ fn history(txs: Vec<DecodedTransaction>) -> WalletHistory {
         derived_addresses,
         ranged_addresses: HashSet::new(),
         left_out: Default::default(),
+        used_past_derived_range: false,
     }
 }
 
@@ -592,6 +593,7 @@ fn a_very_long_chain_is_scanned_in_linear_time() {
         derived_addresses: HashSet::from([us]),
         ranged_addresses: HashSet::new(),
         left_out: Default::default(),
+        used_past_derived_range: false,
     };
     let graph = TxGraph::from_wallet_history(history);
     let started = std::time::Instant::now();
@@ -781,6 +783,7 @@ fn many_chains_merging_into_one_tail_are_one_finding() {
         derived_addresses: HashSet::from([us]),
         ranged_addresses: HashSet::new(),
         left_out: Default::default(),
+        used_past_derived_range: false,
     };
     let graph = TxGraph::from_wallet_history(history);
     let started = std::time::Instant::now();

@@ -126,7 +126,11 @@ the history of the pasted outputs' addresses the same way. The count comes
 from `getwalletinfo`; an RPC user restricted with `rpcwhitelist` needs it
 allowed, or the limit is not checked. With a cache wallet, a repeat scan loads
 the existing cache wallet into `bitcoind` before the count, so its history is
-already in the node's memory when the limit is checked.
+already in the node's memory when the limit is checked. A descriptor scan also
+calls `listdescriptors` to tell whether the wallet used addresses past the
+range it derives; an RPC user restricted with `rpcwhitelist` needs it allowed,
+or the counts of coins spent from an address are floors (and a repeat scan
+with a cache wallet fails).
 
 ### Transfers between your own addresses
 

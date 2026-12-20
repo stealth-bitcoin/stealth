@@ -16,6 +16,7 @@ fn empty_history() -> WalletHistory {
         derived_addresses: HashSet::new(),
         ranged_addresses: HashSet::new(),
         left_out: Default::default(),
+        used_past_derived_range: false,
     }
 }
 

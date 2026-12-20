@@ -322,6 +322,7 @@ fn build_history() -> WalletHistory {
         ranged_addresses: derived_addresses.clone(),
         derived_addresses,
         left_out: Default::default(),
+        used_past_derived_range: false,
     }
 }
 
@@ -470,6 +471,7 @@ fn spend_history(
         derived_addresses: ours.iter().cloned().collect(),
         ranged_addresses: ours.iter().cloned().collect(),
         left_out: Default::default(),
+        used_past_derived_range: false,
     }
 }
 

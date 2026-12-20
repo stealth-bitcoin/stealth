@@ -99,6 +99,7 @@ fn spend_of(
         derived_addresses: HashSet::new(),
         ranged_addresses: HashSet::new(),
         left_out: Default::default(),
+        used_past_derived_range: false,
     }
 }
 
@@ -266,6 +267,7 @@ fn unspent_dust_advice_freezes_first_then_offers_a_standard_fee_only_spend() {
         derived_addresses: HashSet::new(),
         ranged_addresses: HashSet::new(),
         left_out: Default::default(),
+        used_past_derived_range: false,
     };
     let mut findings = Vec::new();
     TxGraph::from_wallet_history(history)
@@ -424,6 +426,7 @@ fn spent_dust_with(
         derived_addresses: HashSet::new(),
         ranged_addresses: HashSet::new(),
         left_out: Default::default(),
+        used_past_derived_range: false,
     };
     let mut findings = Vec::new();
     TxGraph::from_wallet_history(history)
@@ -863,6 +866,7 @@ fn own_change(
         derived_addresses: HashSet::new(),
         ranged_addresses: HashSet::new(),
         left_out: Default::default(),
+        used_past_derived_range: false,
     }
 }
 
@@ -964,6 +968,7 @@ fn received(sats: u64, recipients: u8) -> WalletHistory {
         derived_addresses: HashSet::new(),
         ranged_addresses: HashSet::new(),
         left_out: Default::default(),
+        used_past_derived_range: false,
     }
 }
 
@@ -1520,6 +1525,7 @@ fn an_intended_small_output_of_an_own_spend_is_not_told_to_go_to_the_fee() {
         derived_addresses: HashSet::new(),
         ranged_addresses: HashSet::new(),
         left_out: Default::default(),
+        used_past_derived_range: false,
     };
     let findings = dust_in(history, false);
     let f = only(&findings);
@@ -2042,6 +2048,7 @@ fn the_dust_walk_visits_each_spend_of_a_diamond_once() {
         derived_addresses: HashSet::new(),
         ranged_addresses: HashSet::new(),
         left_out: Default::default(),
+        used_past_derived_range: false,
     };
     let graph = TxGraph::from_wallet_history(history);
     let mut lineages = super::Lineages::default();

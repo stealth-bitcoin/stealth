@@ -181,6 +181,7 @@ impl Chain {
             derived_addresses: ours.clone(),
             ranged_addresses: if partial { HashSet::new() } else { ours },
             left_out: Default::default(),
+            used_past_derived_range: false,
         });
         graph.partial_scan = partial;
         graph

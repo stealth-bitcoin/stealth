@@ -24,7 +24,47 @@ const clusterMerge = {
   },
 }
 
+// Frozen, so a card that writes to its props fails the test.
+const reuse = (signed, atLeast) => Object.freeze({
+  type: 'ADDRESS_REUSE',
+  severity: 'HIGH',
+  description: 'Address bcrt1qreused (receive) reused across 2 transactions',
+  details: Object.freeze({
+    address: 'bcrt1qreused',
+    role: 'receive',
+    tx_count: 2,
+    signed_inputs: signed,
+    signed_inputs_at_least: atLeast,
+  }),
+})
+
+function openCard(finding) {
+  render(<FindingCard finding={finding} />)
+  fireEvent.click(screen.getByRole('button'))
+}
+
 describe('FindingCard', () => {
+  it('shows the coins spent as one row, a floor as at least', () => {
+    openCard(reuse(3, true))
+    expect(screen.getByText('coins spent').nextElementSibling.textContent).toBe('at least 3')
+    for (const key of ['signed inputs', 'signed inputs at least']) {
+      expect(screen.queryByText(key)).toBeNull()
+    }
+    cleanup()
+    openCard(reuse(3, false))
+    expect(screen.getByText('coins spent').nextElementSibling.textContent).toBe('3')
+  })
+
+  it('shows no coins-spent row for a floor of 0, and shows an exact 0', () => {
+    openCard(reuse(0, true))
+    for (const key of ['coins spent', 'signed inputs', 'signed inputs at least']) {
+      expect(screen.queryByText(key)).toBeNull()
+    }
+    cleanup()
+    openCard(reuse(0, false))
+    expect(screen.getByText('coins spent').nextElementSibling.textContent).toBe('0')
+  })
+
   it('lists the inputs of each funding chain under its own heading', () => {
     render(<FindingCard finding={clusterMerge} />)
     fireEvent.click(screen.getByRole('button'))

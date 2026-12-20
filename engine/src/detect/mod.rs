@@ -17,6 +17,10 @@ mod dust;
 mod linkage;
 mod origins;
 mod payjoin;
+mod signatures;
+
+#[cfg(test)]
+pub(crate) use signatures::tests::spent_from;
 
 /// Most addresses a description names before "and N more"; details keep them all.
 const MAX_LISTED_ADDRESSES: usize = 5;
@@ -45,7 +49,9 @@ impl TxGraph {
         let mut findings = Vec::new();
         let mut warnings = Vec::new();
 
-        self.detect_address_reuse(&mut findings);
+        let signed = self.signed_inputs();
+        let exact = self.signed_inputs_exact();
+        self.detect_address_reuse(&signed, exact, &mut findings);
         self.detect_cioh(&mut findings);
         self.detect_dust(thresholds, &mut findings);
         self.detect_dust_spending(thresholds, &mut findings);
