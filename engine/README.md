@@ -102,6 +102,47 @@ cargo test -p stealth-engine detect_address_reuse -- --nocapture
 > **Note:** The integration tests create ephemeral regtest nodes that are
 > automatically cleaned up. Each test takes a few seconds due to block mining.
 
+### Detector-correctness harness
+
+`tests/harness/` checks the detectors against random wallet stories. A story is
+1 to 12 pieces (`ReceiveReused`, `Consolidate`, `PeelChain:3`, ...), each adding
+transactions of known effect to an in-memory `WalletHistory` and recording what it
+planted. The oracle then compares the report with the plan: a planted failure that
+is missing, a finding no piece planted that the implication map does not explain,
+or a warning that came out as a finding (or the reverse) fails the test. It runs in
+memory, 512 stories per run, under `cargo test`.
+
+```bash
+# The property, the per-piece tests and the implication-map tests
+cargo test -p stealth-engine --test harness
+
+# More stories, or a fixed seed for the whole run
+PROPTEST_CASES=20000 cargo test -p stealth-engine --test harness
+PROPTEST_RNG_SEED=42 cargo test -p stealth-engine --test harness
+```
+
+On failure the property prints the shrunk story and its replay command, and
+proptest records the case in `tests/harness/main.proptest-regressions`; commit
+that file, so every later run replays the story before drawing new ones. No such
+file exists yet: no failure has happened on this code; it appears with the first. To
+replay a story by hand and print its report:
+
+```bash
+STEALTH_STORY='SpendDust,PeelChain:3' cargo test -p stealth-engine --test harness \
+  replay_story_from_env -- --ignored --nocapture
+```
+
+To add a piece: add a variant to `Piece` in `tests/harness/pieces.rs`, list it in
+`Piece::all()` and `name()`, and write its arm in `plant()`: build the transactions
+with the `Builder` (`own`, `receive`, `spend`, `external_tx`, ...) and call
+`b.expect(...)` for each finding or warning it must produce, with any `Check` on
+the details. Pay non-round amounts, keep change above the toxic band and make sure
+every input is needed, unless that is the point of the piece. If the piece
+legitimately brings another finding along, add a row to `MAP` in
+`tests/harness/implications.rs` with its justification and a `row_*` test in
+`main.rs` showing the row is needed. `every_piece_alone_is_reported_exactly`
+then covers the new piece and the property starts drawing it.
+
 ## Project structure
 
 ```
