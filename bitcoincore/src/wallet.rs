@@ -10,7 +10,7 @@ use bitcoin::hashes::{sha256, Hash};
 use reqwest::blocking::Client;
 use serde::Deserialize;
 use serde_json::{json, Value};
-use stealth_model::error::AnalysisError;
+use stealth_model::error::{AnalysisError, HistoryUnavailableReason, InputRef};
 use stealth_model::gateway::{BlockchainGateway, ResolvedDescriptor};
 use stealth_model::progress::{ScanPhase, ScanProgress};
 
@@ -45,11 +45,21 @@ impl BitcoinCoreRpc {
                         .any(|cause| error.message.contains(cause))
             });
         if all_unservable {
-            return Err(AnalysisError::HistoryUnavailable(format!(
-                "importdescriptors: {messages}"
-            )));
+            // Core names one cause per failure; any assumeutxo one means the sync is not done.
+            let reason = if failures
+                .iter()
+                .any(|error| error.message.contains(RESCAN_BLOCKS_MISSING[1]))
+            {
+                HistoryUnavailableReason::AssumeUtxo
+            } else {
+                HistoryUnavailableReason::Pruned
+            };
+            return Err(AnalysisError::history_unavailable(
+                reason,
+                format!("importdescriptors: {messages}"),
+            ));
         }
-        Err(AnalysisError::EnvironmentUnavailable(format!(
+        Err(AnalysisError::environment_unavailable(format!(
             "importdescriptors: {messages}"
         )))
     }
@@ -140,8 +150,8 @@ impl BitcoinCoreRpc {
     ) -> Result<(), AnalysisError> {
         self.import_descriptors(wallet_name, descriptors, sink)?;
         if sink.as_ref().is_some_and(ScanProgress::cancel_requested) {
-            return Err(AnalysisError::EnvironmentUnavailable(
-                "scan cancelled before the cache wallet was complete".into(),
+            return Err(AnalysisError::environment_unavailable(
+                "scan cancelled before the cache wallet was complete",
             ));
         }
         let marker = self.marker_address(descriptors)?;
@@ -183,15 +193,16 @@ impl BitcoinCoreRpc {
         let first = descriptors
             .iter()
             .min_by(|a, b| a.desc.cmp(&b.desc))
-            .ok_or(AnalysisError::EmptyDescriptor)?;
+            .ok_or(AnalysisError::empty_descriptor(InputRef::Unplaced))?;
         let mut params = vec![json!(first.desc)];
         if first.desc.contains('*') {
             params.push(json!([0, 0]));
         }
         let addresses: Vec<String> = self.call(None, "deriveaddresses", params)?;
-        addresses.into_iter().next().ok_or_else(|| {
-            AnalysisError::EnvironmentUnavailable("descriptor derives no address".into())
-        })
+        addresses
+            .into_iter()
+            .next()
+            .ok_or_else(|| AnalysisError::environment_unavailable("descriptor derives no address"))
     }
 
     // Import the descriptors into an already-created wallet, forwarding
@@ -511,7 +522,7 @@ mod tests {
     fn a_rescan_over_pruned_or_unsynced_blocks_is_history_unavailable() {
         for suffix in [PRUNED, ASSUMEUTXO] {
             match BitcoinCoreRpc::check_imports(&[rescan_failure(suffix)]) {
-                Err(AnalysisError::HistoryUnavailable(message)) => assert!(
+                Err(AnalysisError::HistoryUnavailable { message, .. }) => assert!(
                     message.starts_with("importdescriptors: Rescan failed"),
                     "{message}"
                 ),
@@ -523,7 +534,7 @@ mod tests {
     #[test]
     fn a_rescan_failure_from_corruption_fails_the_scan() {
         match BitcoinCoreRpc::check_imports(&[rescan_failure(CORRUPTION)]) {
-            Err(AnalysisError::EnvironmentUnavailable(message)) => {
+            Err(AnalysisError::EnvironmentUnavailable { message, .. }) => {
                 assert!(message.starts_with("importdescriptors: "), "{message}");
                 assert!(
                     message.contains("potentially caused by data corruption"),
@@ -542,7 +553,7 @@ mod tests {
                 import(code, "bad descriptor"),
             ]);
             match result {
-                Err(AnalysisError::EnvironmentUnavailable(message)) => {
+                Err(AnalysisError::EnvironmentUnavailable { message, .. }) => {
                     assert!(message.starts_with("importdescriptors: "), "{message}");
                     assert!(message.contains("bad descriptor"), "{message}");
                 }
@@ -577,7 +588,7 @@ mod tests {
             )
             .expect_err("the import call failed");
         match error {
-            AnalysisError::EnvironmentUnavailable(message) => {
+            AnalysisError::EnvironmentUnavailable { message, .. } => {
                 assert_eq!(message, "importdescriptors: Wallet is currently rescanning")
             }
             other => panic!("{other:?}"),
@@ -594,7 +605,7 @@ mod tests {
             assert!(
                 matches!(
                     BitcoinCoreRpc::check_imports(&[result]),
-                    Err(AnalysisError::EnvironmentUnavailable(_))
+                    Err(AnalysisError::EnvironmentUnavailable { .. })
                 ),
                 "must fail the scan"
             );

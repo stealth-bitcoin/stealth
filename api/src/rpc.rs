@@ -44,7 +44,7 @@ pub fn build_gateway(
     // A URL the gateway would read otherwise is refused before anything logs or searches
     // with it; what is logged is exactly what the gateway connects to.
     let shown_url =
-        canonical_rpc_url(&settings.url).map_err(AnalysisError::EnvironmentUnavailable)?;
+        canonical_rpc_url(&settings.url).map_err(AnalysisError::environment_unavailable)?;
     let auth = select_auth(settings, bitcoin_conf, detect_cookie);
     // Fail at startup on an unreadable cookie, as before; the gateway reads its own copy.
     if let RpcAuth::CookieFile(path) = &auth {

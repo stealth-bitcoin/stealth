@@ -60,7 +60,9 @@
 //! #         Ok(HashSet::new())
 //! #     }
 //! #     fn get_transaction(&self, txid: Txid) -> Result<DecodedTransaction, AnalysisError> {
-//! #         self.0.transactions.get(&txid).cloned().ok_or_else(|| AnalysisError::TransactionNotFound(txid.to_string()))
+//! #         self.0.transactions.get(&txid).cloned().ok_or_else(|| {
+//! #             AnalysisError::transaction_not_found(txid, None, txid.to_string())
+//! #         })
 //! #     }
 //! #     fn outputs_in_utxo_set(&self, outpoints: &[OutPoint]) -> Result<UtxoSetResults, AnalysisError> {
 //! #         Ok(outpoints.iter().map(|outpoint| (*outpoint, Ok(false))).collect())

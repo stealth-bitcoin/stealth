@@ -34,12 +34,11 @@ impl BlockchainGateway for BitcoinCoreRpc {
         match response.multipath_expansion {
             Some(paths) if !paths.is_empty() => Ok(paths),
             // `descriptor` alone would be the first path, a partial scan.
-            _ if is_multipath(&canonical) => Err(AnalysisError::DescriptorNormalization {
-                descriptor: descriptor.to_string(),
-                message: "this node does not expand multipath descriptors (Bitcoin Core 29.0 \
-                          or later does); pass each path as its own descriptor"
-                    .into(),
-            }),
+            _ if is_multipath(&canonical) => Err(AnalysisError::descriptor_normalization(
+                descriptor.to_string(),
+                "this node does not expand multipath descriptors (Bitcoin Core 29.0 \
+                          or later does); pass each path as its own descriptor",
+            )),
             _ => Ok(vec![response.descriptor]),
         }
     }
@@ -58,7 +57,7 @@ impl BlockchainGateway for BitcoinCoreRpc {
             .into_iter()
             .map(|s| {
                 s.parse::<Address<NetworkUnchecked>>().map_err(|e| {
-                    AnalysisError::EnvironmentUnavailable(format!(
+                    AnalysisError::environment_unavailable(format!(
                         "deriveaddresses: invalid address '{s}': {e}"
                     ))
                 })
@@ -122,7 +121,7 @@ impl BlockchainGateway for BitcoinCoreRpc {
             let wallet_name = scan_wallet_name(
                 SystemTime::now()
                     .duration_since(UNIX_EPOCH)
-                    .map_err(|error| AnalysisError::EnvironmentUnavailable(error.to_string()))?
+                    .map_err(|error| AnalysisError::environment_unavailable(error.to_string()))?
                     .as_millis(),
             );
             self.create_watch_only_wallet(&wallet_name)?;
@@ -301,9 +300,7 @@ mod tests {
             .expect_err("the node is warming up");
         assert_eq!(
             error,
-            AnalysisError::EnvironmentUnavailable(
-                "getdescriptorinfo: Loading block index...".into()
-            )
+            AnalysisError::environment_unavailable("getdescriptorinfo: Loading block index...")
         );
     }
 
@@ -367,6 +364,7 @@ mod tests {
         let AnalysisError::DescriptorNormalization {
             descriptor,
             message,
+            ..
         } = error
         else {
             panic!("{error:?}");

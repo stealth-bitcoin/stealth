@@ -40,14 +40,14 @@ impl BitcoinCoreRpc {
             .map(|(txid, envelope)| match (envelope.result, envelope.error) {
                 (_, Some(error)) => {
                     match fetch_error(txid, RpcError::Node("getrawtransaction".into(), error)) {
-                        not_found @ AnalysisError::TransactionNotFound(_) => {
+                        not_found @ AnalysisError::TransactionNotFound { .. } => {
                             Ok((txid, Err(not_found)))
                         }
                         other => Err(other),
                     }
                 }
                 (Some(raw), None) => Ok((txid, Ok(Self::convert_raw_transaction(raw)?))),
-                (None, None) => Err(AnalysisError::EnvironmentUnavailable(format!(
+                (None, None) => Err(AnalysisError::environment_unavailable(format!(
                     "getrawtransaction {txid} returned no result"
                 ))),
             })
@@ -137,7 +137,7 @@ pub(crate) fn parse_address(
     place: impl Fn() -> String,
 ) -> Result<Address<NetworkUnchecked>, AnalysisError> {
     s.parse().map_err(|e| {
-        AnalysisError::EnvironmentUnavailable(format!(
+        AnalysisError::environment_unavailable(format!(
             "{method}: invalid wallet address '{s}' in {}: {e}",
             place()
         ))
@@ -151,7 +151,7 @@ pub(crate) fn node_amount(
 ) -> Result<Amount, AnalysisError> {
     // btc_to_amount's error only restates the value; the place is what helps.
     btc_to_amount(btc).map_err(|_| {
-        AnalysisError::EnvironmentUnavailable(format!(
+        AnalysisError::environment_unavailable(format!(
             "{method}: invalid amount {btc} BTC in {}",
             place()
         ))
@@ -160,7 +160,7 @@ pub(crate) fn node_amount(
 
 pub(crate) fn parse_txid(method: &str, s: &str) -> Result<Txid, AnalysisError> {
     s.parse::<Txid>().map_err(|e| {
-        AnalysisError::EnvironmentUnavailable(format!("{method}: invalid txid '{s}': {e}"))
+        AnalysisError::environment_unavailable(format!("{method}: invalid txid '{s}': {e}"))
     })
 }
 
@@ -313,7 +313,7 @@ mod tests {
         .unwrap();
         assert!(matches!(
             results[0].1,
-            Err(AnalysisError::TransactionNotFound(_))
+            Err(AnalysisError::TransactionNotFound { .. })
         ));
     }
 
@@ -335,7 +335,7 @@ mod tests {
         }));
         assert!(matches!(
             result,
-            Err(AnalysisError::EnvironmentUnavailable(_))
+            Err(AnalysisError::EnvironmentUnavailable { .. })
         ));
     }
 
@@ -346,7 +346,7 @@ mod tests {
         }));
         assert!(matches!(
             result,
-            Err(AnalysisError::EnvironmentUnavailable(_))
+            Err(AnalysisError::EnvironmentUnavailable { .. })
         ));
     }
 
@@ -355,7 +355,7 @@ mod tests {
         let result = fetch(json!({ "id": 0, "result": null, "error": null }));
         assert!(matches!(
             result,
-            Err(AnalysisError::EnvironmentUnavailable(_))
+            Err(AnalysisError::EnvironmentUnavailable { .. })
         ));
     }
 

@@ -10,10 +10,7 @@ use stealth_engine::error::{AnalysisError, HistoryOf};
 
 /// Whose history a stop at the limit counted, as the API names it.
 pub(crate) fn history_of_name(of: HistoryOf) -> &'static str {
-    match of {
-        HistoryOf::Wallet => "wallet",
-        HistoryOf::PastedAddresses => "pasted_addresses",
-    }
+    of.name()
 }
 
 #[derive(Debug, Error)]
@@ -43,16 +40,16 @@ impl ApiError {
         match self {
             Self::BadRequest(_) => StatusCode::BAD_REQUEST,
             Self::NotFound(_) => StatusCode::NOT_FOUND,
-            Self::Analysis(AnalysisError::EmptyDescriptor)
+            Self::Analysis(AnalysisError::EmptyDescriptor { .. })
             | Self::Analysis(AnalysisError::DescriptorNormalization { .. }) => {
                 StatusCode::BAD_REQUEST
             }
             Self::Analysis(AnalysisError::HistoryTooLarge { .. }) => {
                 StatusCode::UNPROCESSABLE_ENTITY
             }
-            Self::Analysis(AnalysisError::EnvironmentUnavailable(_))
-            | Self::Analysis(AnalysisError::TransactionNotFound(_))
-            | Self::Analysis(AnalysisError::HistoryUnavailable(_))
+            Self::Analysis(AnalysisError::EnvironmentUnavailable { .. })
+            | Self::Analysis(AnalysisError::TransactionNotFound { .. })
+            | Self::Analysis(AnalysisError::HistoryUnavailable { .. })
             | Self::Analysis(AnalysisError::RpcForbidden { .. }) => StatusCode::BAD_GATEWAY,
             Self::Analysis(_) => StatusCode::INTERNAL_SERVER_ERROR,
             Self::ScannerNotConfigured => StatusCode::SERVICE_UNAVAILABLE,
@@ -82,6 +79,7 @@ impl IntoResponse for ApiError {
                 of,
                 tx_count,
                 limit,
+                ..
             }) => (Some(history_of_name(of)), Some(tx_count), Some(limit)),
             _ => (None, None, None),
         };
@@ -119,17 +117,22 @@ struct ErrorDetails {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bitcoin::hashes::Hash;
 
     #[test]
     fn node_side_failures_are_bad_gateway() {
         for error in [
-            AnalysisError::EnvironmentUnavailable("down".into()),
-            AnalysisError::TransactionNotFound("gone".into()),
-            AnalysisError::HistoryUnavailable("pruned".into()),
-            AnalysisError::RpcForbidden {
-                method: "listunspent".into(),
-                detail: String::new(),
-            },
+            AnalysisError::environment_unavailable("down"),
+            AnalysisError::transaction_not_found(
+                bitcoin::Txid::from_byte_array([7; 32]),
+                None,
+                "gone",
+            ),
+            AnalysisError::history_unavailable(
+                stealth_engine::error::HistoryUnavailableReason::Pruned,
+                "pruned",
+            ),
+            AnalysisError::rpc_forbidden("listunspent", String::new()),
         ] {
             assert_eq!(ApiError::from(error).status_code(), StatusCode::BAD_GATEWAY);
         }
@@ -137,7 +140,7 @@ mod tests {
 
     #[test]
     fn invalid_thresholds_are_the_servers_fault_as_no_request_sets_them() {
-        let error = ApiError::from(AnalysisError::InvalidThresholds("43 >= 43".into()));
+        let error = ApiError::from(AnalysisError::invalid_thresholds("43 >= 43"));
         assert_eq!(error.status_code(), StatusCode::INTERNAL_SERVER_ERROR);
         assert_eq!(error.error_code(), "scan_failed");
     }

@@ -69,10 +69,10 @@ impl BitcoinCoreConfig {
     pub fn from_ini_file(path: impl AsRef<Path>) -> Result<Self, AnalysisError> {
         let path = path.as_ref();
         let ini = Ini::load_from_file(path)
-            .map_err(|error| AnalysisError::EnvironmentUnavailable(error.to_string()))?;
-        let section = ini.section(Some("bitcoin")).ok_or_else(|| {
-            AnalysisError::EnvironmentUnavailable("missing [bitcoin] section".into())
-        })?;
+            .map_err(|error| AnalysisError::environment_unavailable(error.to_string()))?;
+        let section = ini
+            .section(Some("bitcoin"))
+            .ok_or_else(|| AnalysisError::environment_unavailable("missing [bitcoin] section"))?;
 
         let network = section
             .get("network")
@@ -124,7 +124,7 @@ impl BitcoinCoreConfig {
             return read_cookie_file(path);
         }
         let datadir = self.datadir.as_ref().ok_or_else(|| {
-            AnalysisError::EnvironmentUnavailable("missing datadir for cookie auth".into())
+            AnalysisError::environment_unavailable("missing datadir for cookie auth")
         })?;
         for candidate in default_cookie_candidates(datadir, &self.network) {
             if !candidate.exists() {
@@ -135,8 +135,8 @@ impl BitcoinCoreConfig {
             }
         }
 
-        Err(AnalysisError::EnvironmentUnavailable(
-            "could not locate a readable Bitcoin Core cookie file".into(),
+        Err(AnalysisError::environment_unavailable(
+            "could not locate a readable Bitcoin Core cookie file",
         ))
     }
 }
@@ -178,7 +178,7 @@ pub fn default_cookie_candidates(datadir: &Path, network: &str) -> Vec<PathBuf> 
 /// The cookie format is a single line of `__cookie__:hex_password`.
 pub fn read_cookie_file(path: &Path) -> Result<(String, String), AnalysisError> {
     let contents = fs::read_to_string(path).map_err(|e| {
-        AnalysisError::EnvironmentUnavailable(format!(
+        AnalysisError::environment_unavailable(format!(
             "cannot read cookie file {}: {e}",
             path.display()
         ))
@@ -188,14 +188,20 @@ pub fn read_cookie_file(path: &Path) -> Result<(String, String), AnalysisError> 
         .next()
         .filter(|s| !s.is_empty())
         .ok_or_else(|| {
-            AnalysisError::EnvironmentUnavailable(format!("invalid cookie file {}", path.display()))
+            AnalysisError::environment_unavailable(format!(
+                "invalid cookie file {}",
+                path.display()
+            ))
         })?
         .to_string();
     let pass = parts
         .next()
         .filter(|s| !s.is_empty())
         .ok_or_else(|| {
-            AnalysisError::EnvironmentUnavailable(format!("invalid cookie file {}", path.display()))
+            AnalysisError::environment_unavailable(format!(
+                "invalid cookie file {}",
+                path.display()
+            ))
         })?
         .to_string();
     Ok((user, pass))
@@ -373,7 +379,7 @@ pub fn refuse_old_misreads(url: &str) -> Result<(), String> {
 }
 
 pub(crate) fn parse_host_port_from_url(url: &str) -> Result<(String, u16), AnalysisError> {
-    let (host, port) = rpc_url_host_port(url).map_err(AnalysisError::EnvironmentUnavailable)?;
+    let (host, port) = rpc_url_host_port(url).map_err(AnalysisError::environment_unavailable)?;
     Ok((host, port.unwrap_or(8332)))
 }
 

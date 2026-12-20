@@ -12,7 +12,7 @@ use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use stealth_model::config::AnalysisConfig;
-use stealth_model::error::AnalysisError;
+use stealth_model::error::{AnalysisError, HistoryUnavailableReason};
 use stealth_model::gateway::UtxoSetResults;
 use stealth_model::progress::ScanProgress;
 
@@ -65,7 +65,7 @@ impl BitcoinCoreRpc {
         let client = Client::builder()
             .timeout(None)
             .build()
-            .map_err(|error| AnalysisError::EnvironmentUnavailable(error.to_string()))?;
+            .map_err(|error| AnalysisError::environment_unavailable(error.to_string()))?;
         Ok(Self {
             config,
             client,
@@ -266,7 +266,7 @@ impl BitcoinCoreRpc {
 
         let mut envelopes = decode_reply::<Vec<JsonRpcBatchEnvelope<T>>>(response, method)?;
         if envelopes.len() != params_list.len() {
-            return Err(AnalysisError::EnvironmentUnavailable(format!(
+            return Err(AnalysisError::environment_unavailable(format!(
                 "{method}: rpc batch returned {} responses for {} requests",
                 envelopes.len(),
                 params_list.len()
@@ -363,7 +363,7 @@ impl From<RpcError> for AnalysisError {
     fn from(error: RpcError) -> Self {
         match error {
             RpcError::Node(method, error) => {
-                AnalysisError::EnvironmentUnavailable(format!("{method}: {}", error.message))
+                AnalysisError::environment_unavailable(format!("{method}: {}", error.message))
             }
             RpcError::Other(error) => error,
         }
@@ -393,8 +393,12 @@ pub(crate) fn fetch_error(txid: Txid, error: RpcError) -> AnalysisError {
                 code: Some(RPC_INVALID_ADDRESS_OR_KEY),
                 message,
             },
-        ) => AnalysisError::TransactionNotFound(format!("getrawtransaction {txid}: {message}")),
-        RpcError::Node(_, error) => AnalysisError::EnvironmentUnavailable(format!(
+        ) => AnalysisError::transaction_not_found(
+            txid,
+            None,
+            format!("getrawtransaction {txid}: {message}"),
+        ),
+        RpcError::Node(_, error) => AnalysisError::environment_unavailable(format!(
             "getrawtransaction {txid}: {}",
             error.message
         )),
@@ -411,10 +415,7 @@ pub(crate) fn descriptor_info_error(descriptor: &str, error: RpcError) -> Analys
                 code: Some(RPC_INVALID_ADDRESS_OR_KEY),
                 message,
             },
-        ) => AnalysisError::DescriptorNormalization {
-            descriptor: descriptor.to_string(),
-            message,
-        },
+        ) => AnalysisError::descriptor_normalization(descriptor.to_string(), message),
         other => other.into(),
     }
 }
@@ -429,7 +430,10 @@ pub(crate) fn import_call_error(error: RpcError) -> AnalysisError {
                 code: Some(RPC_METHOD_NOT_FOUND),
                 message,
             },
-        ) => AnalysisError::HistoryUnavailable(format!("importdescriptors: {message}")),
+        ) => AnalysisError::history_unavailable(
+            HistoryUnavailableReason::NoWalletSupport,
+            format!("importdescriptors: {message}"),
+        ),
         other => other.into(),
     }
 }
@@ -443,7 +447,10 @@ pub(crate) fn history_unavailable(error: RpcError) -> AnalysisError {
                 code: Some(RPC_METHOD_NOT_FOUND | RPC_WALLET_ERROR),
                 message,
             },
-        ) => AnalysisError::HistoryUnavailable(format!("createwallet: {message}")),
+        ) => AnalysisError::history_unavailable(
+            HistoryUnavailableReason::NoWalletSupport,
+            format!("createwallet: {message}"),
+        ),
         other => other.into(),
     }
 }
@@ -458,7 +465,7 @@ fn unreachable_node(method: &str, error: reqwest::Error) -> AnalysisError {
         reason.push_str(&format!(": {cause}"));
         source = cause.source();
     }
-    AnalysisError::EnvironmentUnavailable(format!("{method}: could not reach the node: {reason}"))
+    AnalysisError::environment_unavailable(format!("{method}: could not reach the node: {reason}"))
 }
 
 fn decode_reply<T: DeserializeOwned>(
@@ -466,10 +473,10 @@ fn decode_reply<T: DeserializeOwned>(
     method: &str,
 ) -> Result<T, AnalysisError> {
     let body = response.text().map_err(|error| {
-        AnalysisError::EnvironmentUnavailable(format!("{method}: unreadable reply: {error}"))
+        AnalysisError::environment_unavailable(format!("{method}: unreadable reply: {error}"))
     })?;
     serde_json::from_str(&body).map_err(|error| {
-        AnalysisError::EnvironmentUnavailable(with_body(
+        AnalysisError::environment_unavailable(with_body(
             format!("{method}: undecodable reply ({error})"),
             &body,
         ))
@@ -511,12 +518,10 @@ fn rpc_error_from_body(status: reqwest::StatusCode, body: &str, method: &str) ->
         }) => RpcError::Node(method.to_string(), error),
         // Core answers a call -rpcwhitelist denies, or a client outside
         // -rpcallowip, with a bare 403.
-        _ if status == reqwest::StatusCode::FORBIDDEN => AnalysisError::RpcForbidden {
-            method: method.to_string(),
-            detail: body_excerpt(body),
+        _ if status == reqwest::StatusCode::FORBIDDEN => {
+            AnalysisError::rpc_forbidden(method.to_string(), body_excerpt(body)).into()
         }
-        .into(),
-        _ => AnalysisError::EnvironmentUnavailable(with_body(format!("{method}: {status}"), body))
+        _ => AnalysisError::environment_unavailable(with_body(format!("{method}: {status}"), body))
             .into(),
     }
 }
@@ -543,9 +548,9 @@ fn reply_result<T: DeserializeOwned>(reply: JsonRpcReply, method: &str) -> Resul
     match (reply.result, reply.error) {
         (_, Some(error)) => Err(RpcError::Node(method.to_string(), error)),
         (Some(result), None) => serde_json::from_value(result).map_err(|error| {
-            AnalysisError::EnvironmentUnavailable(format!("{method}: rpc result: {error}")).into()
+            AnalysisError::environment_unavailable(format!("{method}: rpc result: {error}")).into()
         }),
-        (None, None) => Err(AnalysisError::EnvironmentUnavailable(format!(
+        (None, None) => Err(AnalysisError::environment_unavailable(format!(
             "{method}: rpc returned neither result nor error"
         ))
         .into()),
@@ -581,7 +586,7 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
-    use stealth_model::error::AnalysisError;
+    use stealth_model::error::{AnalysisError, HistoryUnavailableReason};
 
     const AUTH_A: &str = "Basic X19jb29raWVfXzph"; // __cookie__:a
     const AUTH_B: &str = "Basic X19jb29raWVfXzpi"; // __cookie__:b
@@ -839,7 +844,7 @@ mod tests {
         let result = ping(&rpc);
         std::fs::remove_dir_all(datadir).unwrap();
         assert!(
-            matches!(&result, Err(AnalysisError::EnvironmentUnavailable(m)) if m.starts_with("getblockcount: 401")),
+            matches!(&result, Err(AnalysisError::EnvironmentUnavailable { message: m, .. }) if m.starts_with("getblockcount: 401")),
             "a 401 that persists must name the method: {result:?}"
         );
         assert_eq!(node.seen(), vec![AUTH_A, AUTH_B]);
@@ -875,7 +880,7 @@ mod tests {
         let result = ping(&rpc);
         std::fs::remove_dir_all(datadir).unwrap();
         assert!(
-            matches!(&result, Err(AnalysisError::EnvironmentUnavailable(m)) if m == "getblockcount: No such transaction"),
+            matches!(&result, Err(AnalysisError::EnvironmentUnavailable { message: m, .. }) if m == "getblockcount: No such transaction"),
             "the node's RPC error must surface: {result:?}"
         );
         assert_eq!(node.seen(), vec![AUTH_A]);
@@ -890,7 +895,7 @@ mod tests {
         let result = ping(&rpc);
         std::fs::remove_dir_all(datadir).unwrap();
         assert!(
-            matches!(&result, Err(AnalysisError::EnvironmentUnavailable(m)) if m.starts_with("getblockcount: 401")),
+            matches!(&result, Err(AnalysisError::EnvironmentUnavailable { message: m, .. }) if m.starts_with("getblockcount: 401")),
             "a failed re-read must not hide the node's 401: {result:?}"
         );
         assert_eq!(node.seen(), vec![AUTH_A]);
@@ -935,7 +940,7 @@ mod tests {
                 "mempool spends must not count: {params:?}"
             );
             if params[0][1] == json!(RPC_BATCH_SIZE) {
-                return Err(AnalysisError::EnvironmentUnavailable("timeout".into()));
+                return Err(AnalysisError::environment_unavailable("timeout"));
             }
             Ok(params
                 .iter()
@@ -958,7 +963,7 @@ mod tests {
         let items: Vec<u32> = (0..5).collect();
         let answers = per_chunk(&items, 2, |chunk| {
             if chunk.contains(&2) {
-                Err(AnalysisError::EnvironmentUnavailable("timeout".into()))
+                Err(AnalysisError::environment_unavailable("timeout"))
             } else {
                 Ok(chunk.iter().map(|&i| Ok(i * 10)).collect())
             }
@@ -992,7 +997,7 @@ mod tests {
         let error = batch_answer("gettxout", envelope).expect_err("error answer");
         assert_eq!(
             error,
-            AnalysisError::EnvironmentUnavailable("gettxout: Work queue depth exceeded".into())
+            AnalysisError::environment_unavailable("gettxout: Work queue depth exceeded")
         );
     }
 
@@ -1015,8 +1020,8 @@ mod tests {
         ));
         assert_eq!(
             error,
-            AnalysisError::EnvironmentUnavailable(
-                "createwallet: 503 Service Unavailable: Work queue depth exceeded".into()
+            AnalysisError::environment_unavailable(
+                "createwallet: 503 Service Unavailable: Work queue depth exceeded"
             )
         );
     }
@@ -1037,7 +1042,10 @@ mod tests {
             ));
             assert_eq!(
                 error,
-                AnalysisError::HistoryUnavailable("createwallet: no wallet".into()),
+                AnalysisError::history_unavailable(
+                    HistoryUnavailableReason::NoWalletSupport,
+                    "createwallet: no wallet"
+                ),
                 "{code}"
             );
         }
@@ -1050,7 +1058,7 @@ mod tests {
             r#"{"result": null, "error": {"message": "no code"}}"#,
         ] {
             match classify(body) {
-                AnalysisError::EnvironmentUnavailable(message) => {
+                AnalysisError::EnvironmentUnavailable { message, .. } => {
                     assert!(message.starts_with("createwallet: "), "{message}")
                 }
                 other => panic!("{body}: {other:?}"),
@@ -1072,13 +1080,16 @@ mod tests {
         );
         assert_eq!(
             missing,
-            AnalysisError::HistoryUnavailable("importdescriptors: Method not found".into())
+            AnalysisError::history_unavailable(
+                HistoryUnavailableReason::NoWalletSupport,
+                "importdescriptors: Method not found"
+            )
         );
         let busy = classify(
             r#"{"result": null, "error": {"code": -4, "message": "Wallet is currently rescanning"}}"#,
         );
         match busy {
-            AnalysisError::EnvironmentUnavailable(message) => {
+            AnalysisError::EnvironmentUnavailable { message, .. } => {
                 assert_eq!(message, "importdescriptors: Wallet is currently rescanning")
             }
             other => panic!("{other:?}"),

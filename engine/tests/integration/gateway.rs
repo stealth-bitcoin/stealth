@@ -131,7 +131,7 @@ fn a_single_fetch_of_an_unknown_txid_is_not_found_and_names_it() {
     assert!(
         matches!(
             err,
-            stealth_engine::error::AnalysisError::TransactionNotFound(_)
+            stealth_engine::error::AnalysisError::TransactionNotFound { .. }
         ),
         "a lookup miss must be classified like the batch fetch, got: {err:?}"
     );
