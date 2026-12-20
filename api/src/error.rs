@@ -58,6 +58,7 @@ impl ApiError {
             | Self::Analysis(AnalysisError::CookieUnreadable { .. })
             | Self::Analysis(AnalysisError::NoCredentials { .. })
             | Self::Analysis(AnalysisError::TransactionNotFound { .. })
+            | Self::Analysis(AnalysisError::WalletTransactionMissing { .. })
             | Self::Analysis(AnalysisError::HistoryUnavailable { .. })
             | Self::Analysis(AnalysisError::RpcForbidden { .. }) => StatusCode::BAD_GATEWAY,
             Self::Analysis(_) => StatusCode::INTERNAL_SERVER_ERROR,
@@ -159,6 +160,10 @@ mod tests {
             AnalysisError::unexpected_reply("not JSON"),
             AnalysisError::cancelled(true),
             AnalysisError::internal("system clock"),
+            AnalysisError::wallet_transaction_missing(
+                bitcoin::Txid::from_byte_array([7; 32]),
+                "listed, then gone",
+            ),
         ] {
             let label = format!("{error:?}");
             let error = ApiError::from(error);

@@ -209,6 +209,22 @@ impl BlockchainGateway for BitcoinCoreRpc {
         self.decode_transaction(txid)
     }
 
+    fn pruned(&self) -> Result<bool, AnalysisError> {
+        match self.call_rpc::<Value>(None, "getblockchaininfo", vec![]) {
+            Ok(info) => Ok(info["pruned"] == json!(true)),
+            // A node that will not tell counts as not pruned, as for the txindex.
+            Err(RpcError::Node(
+                _,
+                JsonRpcError {
+                    code: Some(RPC_METHOD_NOT_FOUND),
+                    ..
+                },
+            ))
+            | Err(RpcError::Other(AnalysisError::RpcForbidden { .. })) => Ok(false),
+            Err(error) => Err(error.into()),
+        }
+    }
+
     fn txindex_synced(&self) -> Result<bool, AnalysisError> {
         match self.call_rpc::<Value>(None, "getindexinfo", vec![json!("txindex")]) {
             Ok(info) => Ok(info["txindex"]["synced"] == json!(true)),
@@ -431,6 +447,20 @@ mod tests {
             json!({ "code": -28, "message": "Loading block index..." }),
         );
         assert!(rpc.txindex_synced().is_err());
+    }
+
+    #[test]
+    fn a_node_says_whether_it_is_pruned_and_one_that_will_not_tell_counts_as_not() {
+        use stealth_model::gateway::BlockchainGateway;
+        for (pruned, says) in [(json!(true), true), (json!(false), false)] {
+            let rpc = answering_node(vec![("getblockchaininfo", json!({ "pruned": pruned }))]);
+            assert_eq!(rpc.pruned(), Ok(says));
+        }
+        let rpc = fake_node(
+            "getblockchaininfo",
+            json!({ "code": -32601, "message": "Method not found" }),
+        );
+        assert_eq!(rpc.pruned(), Ok(false));
     }
 
     #[test]

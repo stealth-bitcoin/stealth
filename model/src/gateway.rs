@@ -67,6 +67,13 @@ pub trait BlockchainGateway {
         Ok(false)
     }
 
+    /// Whether the node is pruned. A pruned node cannot run `-txindex`, so a
+    /// confirmed transaction it cannot look up is history it cannot serve for
+    /// that reason. Asked only after a lookup fails. Default: false (unknown).
+    fn pruned(&self) -> Result<bool, AnalysisError> {
+        Ok(false)
+    }
+
     /// Whether each output is in the confirmed UTXO set: a spend only in the
     /// mempool leaves it present. Absent covers spent in a block, created by
     /// a tx not yet confirmed, and never created (an evicted or replaced

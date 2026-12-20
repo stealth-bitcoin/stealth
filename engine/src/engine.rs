@@ -10,7 +10,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use bitcoin::{Amount, OutPoint, Txid};
 
 use crate::descriptor::{expand_input, is_ranged, normalize_descriptors};
-use crate::error::{AnalysisError, HistoryOf, InputRef};
+use crate::error::{AnalysisError, HistoryOf, HistoryUnavailableReason, InputRef};
 use crate::gateway::{
     BlockchainGateway, DecodedTransaction, DescriptorType, ResolvedDescriptor, Utxo, WalletHistory,
     WalletTxCategory, WalletTxEntry,
@@ -208,19 +208,11 @@ impl<'a, G: BlockchainGateway + ?Sized> AnalysisEngine<'a, G> {
         });
         match fetched {
             Ok(full) => Ok((0, merge_chain_history(history, full))),
-            // A user whose rpcwhitelist leaves out a call this load needs
-            // cannot have the history served either.
+            // A node without a synced txindex cannot look up the address's older txs, and a
+            // user whose rpcwhitelist leaves out a call this load needs cannot have the
+            // history served either; a tx the node lists and cannot return fails the scan.
             Err(AnalysisError::HistoryUnavailable { .. } | AnalysisError::RpcForbidden { .. }) => {
                 Ok((addresses.len(), HashSet::new()))
-            }
-            // Without a synced txindex the node cannot look up the address's
-            // older txs; with one, a missing wallet tx is a real failure.
-            Err(missing @ AnalysisError::TransactionNotFound { .. }) => {
-                if self.gateway.txindex_synced()? {
-                    Err(missing)
-                } else {
-                    Ok((addresses.len(), HashSet::new()))
-                }
             }
             Err(error) => Err(error),
         }
@@ -240,7 +232,7 @@ impl<'a, G: BlockchainGateway + ?Sized> AnalysisEngine<'a, G> {
                 let tx = self
                     .gateway
                     .get_transaction(utxo.txid)
-                    .map_err(|error| name_pasted_output(error, utxo))?;
+                    .or_else(|error| Err(self.pasted_output_missing(error, utxo)?))?;
                 fetch_queue.extend(
                     tx.vin
                         .iter()
@@ -334,6 +326,41 @@ impl<'a, G: BlockchainGateway + ?Sized> AnalysisEngine<'a, G> {
             left_out: Default::default(),
             used_past_derived_range: false,
         })
+    }
+
+    /// A pasted output's lookup failed: name the output, and tell a txid the node does
+    /// not know from one a node without a synced txindex cannot look up at all.
+    fn pasted_output_missing(
+        &self,
+        error: AnalysisError,
+        utxo: &UtxoInput,
+    ) -> Result<AnalysisError, AnalysisError> {
+        match name_pasted_output(error, utxo) {
+            AnalysisError::TransactionNotFound { txid, vout, .. }
+                if !self.gateway.txindex_synced()? =>
+            {
+                let place = vout.map_or_else(|| txid.to_string(), |vout| format!("{txid}:{vout}"));
+                if self.gateway.pruned()? {
+                    return Ok(AnalysisError::history_unavailable(
+                        HistoryUnavailableReason::Pruned,
+                        format!(
+                            "pasted output {place}: the node is pruned, and a pruned node cannot \
+                             run the -txindex it needs to look up a confirmed transaction, so it \
+                             cannot tell one from a txid it does not know"
+                        ),
+                    ));
+                }
+                Ok(AnalysisError::history_unavailable(
+                    HistoryUnavailableReason::NoTxindex,
+                    format!(
+                        "pasted output {place}: without a synced -txindex the node cannot \
+                         look up a confirmed transaction, so it cannot tell one from a txid it \
+                         does not know"
+                    ),
+                ))
+            }
+            other => Ok(other),
+        }
     }
 
     /// Derive the addresses of `ownership_descriptors` so `is_ours()` can

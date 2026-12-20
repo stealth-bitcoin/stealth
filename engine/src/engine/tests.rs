@@ -99,6 +99,7 @@ struct FakeGateway {
     broken: HashSet<Txid>,
     normalize_error: Option<AnalysisError>,
     txindex: Result<bool, AnalysisError>,
+    pruned: Result<bool, AnalysisError>,
     history: Result<WalletHistory, AnalysisError>,
     scanned: RefCell<Vec<String>>,
     persisted: RefCell<Vec<bool>>,
@@ -121,6 +122,7 @@ impl FakeGateway {
             broken: HashSet::new(),
             normalize_error: None,
             txindex: Ok(false),
+            pruned: Ok(false),
             history,
             scanned: RefCell::new(Vec::new()),
             persisted: RefCell::new(Vec::new()),
@@ -189,6 +191,10 @@ impl BlockchainGateway for FakeGateway {
 
     fn txindex_synced(&self) -> Result<bool, AnalysisError> {
         self.txindex.clone()
+    }
+
+    fn pruned(&self) -> Result<bool, AnalysisError> {
+        self.pruned.clone()
     }
 
     fn get_transaction(&self, txid: Txid) -> Result<DecodedTransaction, AnalysisError> {
@@ -474,7 +480,9 @@ fn invalid_data_in_the_address_history_fails_the_scan() {
 
 #[test]
 fn a_pasted_output_the_node_cannot_find_is_named_in_the_error() {
-    let gateway = FakeGateway::new(Ok(chain_history(1, 1)));
+    let mut gateway = FakeGateway::new(Ok(chain_history(1, 1)));
+    // With a synced txindex, a miss is a txid the node does not know.
+    gateway.txindex = Ok(true);
     let missing = UtxoInput {
         txid: txid(7),
         vout: 3,
@@ -610,23 +618,103 @@ fn a_pasted_output_the_node_fails_on_is_named_in_the_error() {
     );
 }
 
+fn lost(message: &str) -> AnalysisError {
+    AnalysisError::wallet_transaction_missing(txid(9), message)
+}
+
 #[test]
-fn an_address_history_the_node_cannot_look_up_is_counted_not_fatal() {
-    let gateway = FakeGateway::new(Err(not_found(
-        txid(9),
-        "No such mempool transaction. Use -txindex",
+fn a_pasted_output_a_node_without_txindex_cannot_find_is_history_it_cannot_serve() {
+    // Without a txindex Core finds no confirmed transaction, so the miss says nothing
+    // about the txid: it may be right and confirmed.
+    let gateway = FakeGateway::new(Ok(chain_history(1, 1)));
+    let missing = UtxoInput {
+        txid: txid(7),
+        vout: 3,
+        value: None,
+        address: None,
+    };
+    let error = AnalysisEngine::new(&gateway, EngineSettings::default())
+        .analyze(ScanTarget::Utxos(vec![missing]))
+        .expect_err("the node cannot look the output up");
+    assert!(
+        matches!(
+            &error,
+            AnalysisError::HistoryUnavailable {
+                reason: HistoryUnavailableReason::NoTxindex,
+                message, .. } if message.contains(&format!("{}:3", txid(7))) && message.contains("-txindex")
+        ),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn a_pasted_output_a_pruned_node_cannot_find_is_history_a_pruned_node_cannot_serve() {
+    let mut gateway = FakeGateway::new(Ok(chain_history(1, 1)));
+    gateway.pruned = Ok(true);
+    let missing = UtxoInput {
+        txid: txid(7),
+        vout: 3,
+        value: None,
+        address: None,
+    };
+    let error = AnalysisEngine::new(&gateway, EngineSettings::default())
+        .analyze(ScanTarget::Utxos(vec![missing]))
+        .expect_err("a pruned node cannot look the output up");
+    assert!(
+        matches!(
+            &error,
+            AnalysisError::HistoryUnavailable {
+                reason: HistoryUnavailableReason::Pruned,
+                message, .. } if message.contains(&format!("{}:3", txid(7))) && message.contains("pruned")
+        ),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn a_failed_txindex_probe_for_a_pasted_output_fails_with_its_error() {
+    let mut gateway = FakeGateway::new(Ok(chain_history(1, 1)));
+    let busy = AnalysisError::node_busy("getindexinfo: Loading", Some(-28));
+    gateway.txindex = Err(busy.clone());
+    let missing = UtxoInput {
+        txid: txid(7),
+        vout: 3,
+        value: None,
+        address: None,
+    };
+    let error = AnalysisEngine::new(&gateway, EngineSettings::default())
+        .analyze(ScanTarget::Utxos(vec![missing]))
+        .expect_err("the probe failed");
+    assert_eq!(error, busy);
+}
+
+#[test]
+fn an_address_history_a_node_without_txindex_cannot_look_up_is_counted_not_fatal() {
+    let gateway = FakeGateway::new(Err(AnalysisError::history_unavailable(
+        HistoryUnavailableReason::NoTxindex,
+        "needs -txindex",
     )));
     let report = scan(&gateway);
     assert_eq!(report.stats.addresses_without_history, 1);
 }
 
 #[test]
-fn a_descriptor_scan_still_fails_on_a_wallet_tx_the_node_cannot_find() {
-    let missing = not_found(txid(9), "No such mempool transaction");
+fn a_descriptor_scan_still_fails_on_a_wallet_tx_the_node_cannot_return() {
+    let missing = lost("No such mempool transaction");
     let gateway = FakeGateway::new(Err(missing.clone()));
     let result = AnalysisEngine::new(&gateway, EngineSettings::default())
         .analyze(ScanTarget::Descriptor(format!("addr({ADDR})")));
     assert_eq!(result.err(), Some(missing));
+}
+
+#[test]
+fn an_unknown_txid_in_the_address_history_fails_the_utxo_scan() {
+    // Only history the node cannot serve is counted; a lookup miss fails.
+    let unknown = not_found(txid(9), "gone");
+    let gateway = FakeGateway::new(Err(unknown.clone()));
+    let result = AnalysisEngine::new(&gateway, EngineSettings::default())
+        .analyze(ScanTarget::Utxos(vec![pasted()]));
+    assert_eq!(result.err(), Some(unknown));
 }
 
 #[test]
@@ -645,10 +733,9 @@ fn a_node_error_while_normalizing_the_address_history_keeps_its_variant() {
 }
 
 #[test]
-fn a_wallet_tx_a_synced_txindex_cannot_find_fails_the_utxo_scan() {
-    let missing = not_found(txid(9), "evicted");
-    let mut gateway = FakeGateway::new(Err(missing.clone()));
-    gateway.txindex = Ok(true);
+fn a_wallet_tx_the_node_lists_and_cannot_return_fails_the_utxo_scan() {
+    let missing = lost("evicted");
+    let gateway = FakeGateway::new(Err(missing.clone()));
     let result = AnalysisEngine::new(&gateway, EngineSettings::default())
         .analyze(ScanTarget::Utxos(vec![pasted()]));
     assert_eq!(result.err(), Some(missing));
@@ -662,16 +749,6 @@ fn a_call_the_whitelist_forbids_during_the_address_history_is_counted_not_fatal(
     )));
     let report = scan(&gateway);
     assert_eq!(report.stats.addresses_without_history, 1);
-}
-
-#[test]
-fn a_failed_index_probe_fails_the_utxo_scan() {
-    let mut gateway = FakeGateway::new(Err(not_found(txid(9), "gone")));
-    let busy = AnalysisError::rpc("getindexinfo", String::new(), -28, "Loading");
-    gateway.txindex = Err(busy.clone());
-    let result = AnalysisEngine::new(&gateway, EngineSettings::default())
-        .analyze(ScanTarget::Utxos(vec![pasted()]));
-    assert_eq!(result.err(), Some(busy));
 }
 
 const XPUB: &str = "tpubD6NzVbkrYhZ4XgiXtGrdW5XDAPFCL9h7we1vwNCpn8tGbBcgfVYjXyhWo4E1xkh56hjod1RhGjxbaTLV3X4FyWuejifB9jusQ46QzG87VKp";

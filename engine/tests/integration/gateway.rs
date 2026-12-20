@@ -413,3 +413,64 @@ fn a_scan_of_addresses_gets_the_same_history_with_or_without_the_walk() {
     // Every transaction paying one of the addresses is listed, so the walk finds nothing more.
     assert_eq!(txids(Some(DEFAULT_MAX_OWN_TRANSFERS)), txids(Some(0)));
 }
+
+// ─── A node without -txindex (Core's default) ──────────────────────────────
+
+fn node_without_txindex() -> Node {
+    let exe = corepc_node::exe_path().expect("bitcoind not found");
+    Node::with_conf(exe, &corepc_node::Conf::default()).expect("failed to start bitcoind")
+}
+
+#[test]
+fn without_txindex_a_confirmed_history_is_one_the_node_cannot_serve() {
+    use stealth_engine::error::{AnalysisError, HistoryUnavailableReason};
+    let node = node_without_txindex();
+    let da = node.client.new_address().expect("default address");
+    mine(&node, 101, &da);
+    let alice = node.create_wallet("alice").expect("create alice");
+    let aa = alice.new_address().expect("alice address");
+    let paid = node
+        .client
+        .send_to_address(&aa, Amount::ONE_BTC)
+        .expect("fund alice")
+        .txid()
+        .expect("txid");
+    mine(&node, 1, &da);
+    let gateway = gateway_for(&node);
+
+    // A descriptor scan: the wallet lists the payment, the node cannot look it up.
+    let error = AnalysisEngine::new(&gateway, EngineSettings::default())
+        .analyze(ScanTarget::Descriptor(format!("addr({aa})")))
+        .expect_err("no txindex to look the payment up");
+    assert!(
+        matches!(
+            &error,
+            AnalysisError::HistoryUnavailable {
+                reason: HistoryUnavailableReason::NoTxindex,
+                ..
+            }
+        ),
+        "{error:?}"
+    );
+
+    // A UTXO scan: the pasted output's own confirmed transaction is out of reach too.
+    let pasted = stealth_engine::engine::UtxoInput {
+        txid: paid.to_string().parse().expect("txid"),
+        vout: 0,
+        value: None,
+        address: None,
+    };
+    let error = AnalysisEngine::new(&gateway, EngineSettings::default())
+        .analyze(ScanTarget::Utxos(vec![pasted]))
+        .expect_err("no txindex to look the pasted output up");
+    assert!(
+        matches!(
+            &error,
+            AnalysisError::HistoryUnavailable {
+                reason: HistoryUnavailableReason::NoTxindex,
+                ..
+            }
+        ),
+        "{error:?}"
+    );
+}
