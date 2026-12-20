@@ -41,6 +41,25 @@ pub struct BitcoinCoreRpc {
     pub(crate) warn: Box<dyn Fn(&str) + Send + Sync>,
 }
 
+// By hand: the config holds credentials, which must never reach a log. Only
+// the node's address is shown, without any `user:password@` in the host.
+impl std::fmt::Debug for BitcoinCoreRpc {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let host = self
+            .config
+            .rpchost
+            .rsplit_once('@')
+            .map_or(self.config.rpchost.as_str(), |(_, host)| host);
+        f.debug_struct("BitcoinCoreRpc")
+            .field("network", &self.config.network)
+            .field("rpchost", &host)
+            .field("rpcport", &self.config.rpcport)
+            .field("max_ancestor_depth", &self.max_ancestor_depth)
+            .field("tx_page_size", &self.tx_page_size)
+            .finish_non_exhaustive()
+    }
+}
+
 impl BitcoinCoreRpc {
     pub fn new(config: BitcoinCoreConfig) -> Result<Self, AnalysisError> {
         // No timeout: descriptor imports block on Core's synchronous rescan.
@@ -568,6 +587,75 @@ mod tests {
     const AUTH_A: &str = "Basic X19jb29raWVfXzph"; // __cookie__:a
     const AUTH_B: &str = "Basic X19jb29raWVfXzpi"; // __cookie__:b
     const AUTH_USERPASS: &str = "Basic dTpw"; // u:p
+
+    #[test]
+    fn debug_names_the_node_and_never_the_credentials() {
+        // A free-text rpchost (stealth.ini) can carry `user:password@`, and a
+        // password can hold an `@`: the host is what follows the last one.
+        // (rpchost, host shown, user, password, cookie, never shown)
+        let configs: [(&str, &str, _, _, _, &[&str]); 7] = [
+            (
+                "alice:hunter2@127.0.0.1",
+                "127.0.0.1",
+                Some("alice"),
+                Some("hunter2"),
+                None,
+                &["alice", "hunter2"],
+            ),
+            (
+                "u:p@ss@h",
+                "h",
+                Some("u"),
+                Some("p@ss"),
+                None,
+                &["p@ss", "ss@"],
+            ),
+            (
+                "alice:hunter2@[::1]",
+                "[::1]",
+                None,
+                None,
+                None,
+                &["alice", "hunter2"],
+            ),
+            (
+                "[::1]",
+                "[::1]",
+                None,
+                None,
+                Some("/secret/dir/.cookie"),
+                &["secret", ".cookie"],
+            ),
+            (
+                "alice:hunter2@",
+                "",
+                Some("alice"),
+                Some("hunter2"),
+                None,
+                &["alice", "hunter2"],
+            ),
+            ("@", "", None, None, None, &["@"]),
+            ("", "", None, Some("hunter2"), None, &["hunter2"]),
+        ];
+        for (rpchost, host, user, password, cookie, secrets) in configs {
+            let rpc = BitcoinCoreRpc::new(crate::config::BitcoinCoreConfig {
+                network: "regtest".to_owned(),
+                datadir: None,
+                rpchost: rpchost.to_owned(),
+                rpcport: 18443,
+                rpcuser: user.map(str::to_owned),
+                rpcpassword: password.map(str::to_owned),
+                cookie_file: cookie.map(PathBuf::from),
+            })
+            .unwrap();
+            for shown in [format!("{rpc:?}"), format!("{rpc:#?}")] {
+                assert!(shown.contains(&format!("rpchost: {host:?},")), "{shown}");
+                for secret in secrets {
+                    assert!(!shown.contains(secret), "{secret} in {shown}");
+                }
+            }
+        }
+    }
 
     // Fake node: 401 unless the auth header matches `accepted` (None accepts all).
     struct FakeNode {

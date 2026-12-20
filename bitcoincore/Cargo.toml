@@ -16,3 +16,6 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 stealth-model = { workspace = true }
 urlencoding = "2.1"
+
+[lints]
+workspace = true
