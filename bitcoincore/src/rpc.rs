@@ -266,7 +266,7 @@ impl BitcoinCoreRpc {
 
         let mut envelopes = decode_reply::<Vec<JsonRpcBatchEnvelope<T>>>(response, method)?;
         if envelopes.len() != params_list.len() {
-            return Err(AnalysisError::environment_unavailable(format!(
+            return Err(AnalysisError::unexpected_reply(format!(
                 "{method}: rpc batch returned {} responses for {} requests",
                 envelopes.len(),
                 params_list.len()
@@ -362,11 +362,29 @@ impl From<AnalysisError> for RpcError {
 impl From<RpcError> for AnalysisError {
     fn from(error: RpcError) -> Self {
         match error {
-            RpcError::Node(method, error) => {
-                AnalysisError::environment_unavailable(format!("{method}: {}", error.message))
-            }
+            RpcError::Node(method, error) => node_error(method, String::new(), error),
             RpcError::Other(error) => error,
         }
+    }
+}
+
+// Core's answer while it starts up: loading the block index, verifying blocks.
+pub(crate) const RPC_IN_WARMUP: i64 = -28;
+
+/// The node's JSON-RPC error to `method`, its code kept; one starting up is a
+/// busy node, one without a code no Core reply.
+pub(crate) fn node_error(method: String, context: String, error: JsonRpcError) -> AnalysisError {
+    let call = if context.is_empty() {
+        method.clone()
+    } else {
+        format!("{context}: {method}")
+    };
+    match error.code {
+        Some(RPC_IN_WARMUP) => {
+            AnalysisError::node_busy(format!("{call}: {}", error.message), Some(RPC_IN_WARMUP))
+        }
+        Some(code) => AnalysisError::rpc(method, context, code, error.message),
+        None => AnalysisError::unexpected_reply(format!("{call}: {}", error.message)),
     }
 }
 
@@ -396,12 +414,9 @@ pub(crate) fn fetch_error(txid: Txid, error: RpcError) -> AnalysisError {
         ) => AnalysisError::transaction_not_found(
             txid,
             None,
-            format!("getrawtransaction {txid}: {message}"),
+            format!("getrawtransaction: {message}"),
         ),
-        RpcError::Node(_, error) => AnalysisError::environment_unavailable(format!(
-            "getrawtransaction {txid}: {}",
-            error.message
-        )),
+        RpcError::Node(method, error) => node_error(method, format!("transaction {txid}"), error),
         other => other.into(),
     }
 }
@@ -420,8 +435,14 @@ pub(crate) fn descriptor_info_error(descriptor: &str, error: RpcError) -> Analys
     }
 }
 
+// What Core answers, with -4, while a wallet rescan is running.
+const WALLET_RESCANNING: &str = "Wallet is currently rescanning";
+// What Core answers, with -1, when abortrescan stopped the import's rescan.
+const RESCAN_ABORTED: &str = "Rescan aborted by user";
+
 // Only a node without wallet support makes the whole import call unserved
-// history; -4 here is a wallet state (e.g. already rescanning), not a node limit.
+// history; a wallet still rescanning is a busy node; any other -4 is a wallet
+// state, not a node limit.
 pub(crate) fn import_call_error(error: RpcError) -> AnalysisError {
     match error {
         RpcError::Node(
@@ -433,6 +454,23 @@ pub(crate) fn import_call_error(error: RpcError) -> AnalysisError {
         ) => AnalysisError::history_unavailable(
             HistoryUnavailableReason::NoWalletSupport,
             format!("importdescriptors: {message}"),
+        ),
+        RpcError::Node(
+            _,
+            JsonRpcError {
+                code: Some(RPC_MISC_ERROR),
+                message,
+            },
+        ) if message.starts_with(RESCAN_ABORTED) => AnalysisError::cancelled(true),
+        RpcError::Node(
+            _,
+            JsonRpcError {
+                code: Some(RPC_WALLET_ERROR),
+                message,
+            },
+        ) if message.starts_with(WALLET_RESCANNING) => AnalysisError::node_busy(
+            format!("importdescriptors: {message}"),
+            Some(RPC_WALLET_ERROR),
         ),
         other => other.into(),
     }
@@ -465,7 +503,7 @@ fn unreachable_node(method: &str, error: reqwest::Error) -> AnalysisError {
         reason.push_str(&format!(": {cause}"));
         source = cause.source();
     }
-    AnalysisError::environment_unavailable(format!("{method}: could not reach the node: {reason}"))
+    AnalysisError::transport(format!("{method}: could not reach the node: {reason}"))
 }
 
 fn decode_reply<T: DeserializeOwned>(
@@ -473,10 +511,10 @@ fn decode_reply<T: DeserializeOwned>(
     method: &str,
 ) -> Result<T, AnalysisError> {
     let body = response.text().map_err(|error| {
-        AnalysisError::environment_unavailable(format!("{method}: unreadable reply: {error}"))
+        AnalysisError::transport(format!("{method}: unreadable reply: {error}"))
     })?;
     serde_json::from_str(&body).map_err(|error| {
-        AnalysisError::environment_unavailable(with_body(
+        AnalysisError::unexpected_reply(with_body(
             format!("{method}: undecodable reply ({error})"),
             &body,
         ))
@@ -521,8 +559,14 @@ fn rpc_error_from_body(status: reqwest::StatusCode, body: &str, method: &str) ->
         _ if status == reqwest::StatusCode::FORBIDDEN => {
             AnalysisError::rpc_forbidden(method.to_string(), body_excerpt(body)).into()
         }
-        _ => AnalysisError::environment_unavailable(with_body(format!("{method}: {status}"), body))
-            .into(),
+        _ if status == reqwest::StatusCode::UNAUTHORIZED => {
+            AnalysisError::auth(with_body(format!("{method}: {status}"), body)).into()
+        }
+        // Core's HTTP server answers a full work queue with a bare 503.
+        _ if status == reqwest::StatusCode::SERVICE_UNAVAILABLE => {
+            AnalysisError::node_busy(with_body(format!("{method}: {status}"), body), None).into()
+        }
+        _ => AnalysisError::unexpected_reply(with_body(format!("{method}: {status}"), body)).into(),
     }
 }
 
@@ -548,9 +592,9 @@ fn reply_result<T: DeserializeOwned>(reply: JsonRpcReply, method: &str) -> Resul
     match (reply.result, reply.error) {
         (_, Some(error)) => Err(RpcError::Node(method.to_string(), error)),
         (Some(result), None) => serde_json::from_value(result).map_err(|error| {
-            AnalysisError::environment_unavailable(format!("{method}: rpc result: {error}")).into()
+            AnalysisError::unexpected_reply(format!("{method}: rpc result: {error}")).into()
         }),
-        (None, None) => Err(AnalysisError::environment_unavailable(format!(
+        (None, None) => Err(AnalysisError::unexpected_reply(format!(
             "{method}: rpc returned neither result nor error"
         ))
         .into()),
@@ -844,7 +888,7 @@ mod tests {
         let result = ping(&rpc);
         std::fs::remove_dir_all(datadir).unwrap();
         assert!(
-            matches!(&result, Err(AnalysisError::EnvironmentUnavailable { message: m, .. }) if m.starts_with("getblockcount: 401")),
+            matches!(&result, Err(AnalysisError::Auth { message: m, .. }) if m.starts_with("getblockcount: 401")),
             "a 401 that persists must name the method: {result:?}"
         );
         assert_eq!(node.seen(), vec![AUTH_A, AUTH_B]);
@@ -880,7 +924,13 @@ mod tests {
         let result = ping(&rpc);
         std::fs::remove_dir_all(datadir).unwrap();
         assert!(
-            matches!(&result, Err(AnalysisError::EnvironmentUnavailable { message: m, .. }) if m == "getblockcount: No such transaction"),
+            result
+                == Err(AnalysisError::rpc(
+                    "getblockcount",
+                    String::new(),
+                    -5,
+                    "No such transaction"
+                )),
             "the node's RPC error must surface: {result:?}"
         );
         assert_eq!(node.seen(), vec![AUTH_A]);
@@ -895,7 +945,7 @@ mod tests {
         let result = ping(&rpc);
         std::fs::remove_dir_all(datadir).unwrap();
         assert!(
-            matches!(&result, Err(AnalysisError::EnvironmentUnavailable { message: m, .. }) if m.starts_with("getblockcount: 401")),
+            matches!(&result, Err(AnalysisError::Auth { message: m, .. }) if m.starts_with("getblockcount: 401")),
             "a failed re-read must not hide the node's 401: {result:?}"
         );
         assert_eq!(node.seen(), vec![AUTH_A]);
@@ -940,7 +990,7 @@ mod tests {
                 "mempool spends must not count: {params:?}"
             );
             if params[0][1] == json!(RPC_BATCH_SIZE) {
-                return Err(AnalysisError::environment_unavailable("timeout"));
+                return Err(AnalysisError::transport("timeout"));
             }
             Ok(params
                 .iter()
@@ -963,7 +1013,7 @@ mod tests {
         let items: Vec<u32> = (0..5).collect();
         let answers = per_chunk(&items, 2, |chunk| {
             if chunk.contains(&2) {
-                Err(AnalysisError::environment_unavailable("timeout"))
+                Err(AnalysisError::transport("timeout"))
             } else {
                 Ok(chunk.iter().map(|&i| Ok(i * 10)).collect())
             }
@@ -997,7 +1047,23 @@ mod tests {
         let error = batch_answer("gettxout", envelope).expect_err("error answer");
         assert_eq!(
             error,
-            AnalysisError::environment_unavailable("gettxout: Work queue depth exceeded")
+            AnalysisError::unexpected_reply("gettxout: Work queue depth exceeded")
+        );
+    }
+
+    #[test]
+    fn a_per_call_error_keeps_cores_code() {
+        let envelope = JsonRpcBatchEnvelope::<u32> {
+            id: 0,
+            result: None,
+            error: Some(JsonRpcError {
+                code: Some(-8),
+                message: "vout cannot be negative".into(),
+            }),
+        };
+        assert_eq!(
+            batch_answer("gettxout", envelope).expect_err("error answer"),
+            AnalysisError::rpc("gettxout", String::new(), -8, "vout cannot be negative")
         );
     }
 
@@ -1020,8 +1086,9 @@ mod tests {
         ));
         assert_eq!(
             error,
-            AnalysisError::environment_unavailable(
-                "createwallet: 503 Service Unavailable: Work queue depth exceeded"
+            AnalysisError::node_busy(
+                "createwallet: 503 Service Unavailable: Work queue depth exceeded",
+                None
             )
         );
     }
@@ -1055,15 +1122,46 @@ mod tests {
     fn other_node_errors_while_creating_the_scan_wallet_fail_the_scan() {
         for body in [
             r#"{"result": null, "error": {"code": -28, "message": "Loading wallet..."}}"#,
+            r#"{"result": null, "error": {"code": -1, "message": "boom"}}"#,
             r#"{"result": null, "error": {"message": "no code"}}"#,
         ] {
             match classify(body) {
-                AnalysisError::EnvironmentUnavailable { message, .. } => {
-                    assert!(message.starts_with("createwallet: "), "{message}")
+                error @ (AnalysisError::Rpc { .. }
+                | AnalysisError::NodeBusy { .. }
+                | AnalysisError::UnexpectedReply { .. }) => {
+                    assert!(
+                        error
+                            .to_string()
+                            .starts_with("environment unavailable: createwallet: "),
+                        "{error}"
+                    )
                 }
                 other => panic!("{body}: {other:?}"),
             }
         }
+    }
+
+    #[test]
+    fn a_rescan_aborted_on_the_node_is_a_cancelled_scan() {
+        let error = super::import_call_error(super::rpc_error_from_body(
+            reqwest::StatusCode::INTERNAL_SERVER_ERROR,
+            r#"{"result": null, "error": {"code": -1, "message": "Rescan aborted by user."}}"#,
+            "importdescriptors",
+        ));
+        assert_eq!(error, AnalysisError::cancelled(true));
+    }
+
+    #[test]
+    fn a_node_starting_up_is_busy_and_keeps_cores_code() {
+        let error = AnalysisError::from(super::rpc_error_from_body(
+            reqwest::StatusCode::INTERNAL_SERVER_ERROR,
+            r#"{"result": null, "error": {"code": -28, "message": "Loading block index..."}}"#,
+            "getblockcount",
+        ));
+        assert_eq!(
+            error,
+            AnalysisError::node_busy("getblockcount: Loading block index...", Some(-28))
+        );
     }
 
     #[test]
@@ -1086,14 +1184,27 @@ mod tests {
             )
         );
         let busy = classify(
-            r#"{"result": null, "error": {"code": -4, "message": "Wallet is currently rescanning"}}"#,
+            r#"{"result": null, "error": {"code": -4, "message": "Wallet is currently rescanning. Abort existing rescan or wait."}}"#,
         );
-        match busy {
-            AnalysisError::EnvironmentUnavailable { message, .. } => {
-                assert_eq!(message, "importdescriptors: Wallet is currently rescanning")
-            }
-            other => panic!("{other:?}"),
-        }
+        assert_eq!(
+            busy,
+            AnalysisError::node_busy(
+                "importdescriptors: Wallet is currently rescanning. Abort existing rescan or wait.",
+                Some(-4)
+            )
+        );
+        let other = classify(
+            r#"{"result": null, "error": {"code": -4, "message": "Error: This wallet has no available keys"}}"#,
+        );
+        assert_eq!(
+            other,
+            AnalysisError::rpc(
+                "importdescriptors",
+                String::new(),
+                -4,
+                "Error: This wallet has no available keys"
+            )
+        );
     }
 
     #[test]
@@ -1140,23 +1251,63 @@ mod tests {
     fn an_undecodable_reply_names_the_method_and_shows_the_body() {
         use stealth_model::gateway::BlockchainGateway;
         let rpc = fake_node("getdescriptorinfo", json!("<html>proxy error</html>"));
-        let message = rpc
+        let error = rpc
             .normalize_descriptor(&format!("addr({ADDR})"))
-            .expect_err("not JSON")
-            .to_string();
+            .expect_err("not JSON");
+        assert!(
+            matches!(error, AnalysisError::UnexpectedReply { .. }),
+            "{error:?}"
+        );
+        let message = error.to_string();
         assert!(message.contains("getdescriptorinfo: "), "{message}");
         assert!(message.contains("<html>proxy error</html>"), "{message}");
     }
 
     #[test]
+    fn a_reply_cut_off_before_its_body_ends_is_a_transport_error() {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            while reader.read_line(&mut line).unwrap_or(0) > 0 && line != "\r\n" {
+                line.clear();
+            }
+            let mut stream = stream;
+            // Promises 100 bytes, sends one and hangs up.
+            let _ = write!(stream, "HTTP/1.1 200 OK\r\ncontent-length: 100\r\n\r\n{{");
+        });
+        let rpc = BitcoinCoreRpc::from_url(
+            &format!("http://127.0.0.1:{port}"),
+            Some("u".into()),
+            Some("p".into()),
+        )
+        .unwrap();
+        let error = rpc
+            .call::<Value>(None, "getblockcount", Vec::new())
+            .expect_err("the body never arrived");
+        assert!(
+            matches!(&error, AnalysisError::Transport { message: m, .. } if m.starts_with("getblockcount: unreadable reply")),
+            "{error:?}"
+        );
+    }
+
+    #[test]
     fn a_long_reply_body_is_cut() {
         let body = "x".repeat(10_000);
-        let message = AnalysisError::from(super::rpc_error_from_body(
+        let error = AnalysisError::from(super::rpc_error_from_body(
             reqwest::StatusCode::BAD_GATEWAY,
             &body,
             "listunspent",
-        ))
-        .to_string();
+        ));
+        // A status Core never answers with on its own is a reply that cannot be read.
+        assert!(
+            matches!(error, AnalysisError::UnexpectedReply { .. }),
+            "{error:?}"
+        );
+        let message = error.to_string();
         assert!(message.len() < 400, "{}", message.len());
     }
 
@@ -1170,6 +1321,10 @@ mod tests {
         let error = rpc
             .normalize_descriptor(&format!("addr({ADDR})"))
             .expect_err("empty reply");
+        assert!(
+            matches!(error, AnalysisError::UnexpectedReply { .. }),
+            "{error:?}"
+        );
         assert_eq!(
             error.to_string(),
             "environment unavailable: getdescriptorinfo: rpc returned neither result nor error"
@@ -1192,6 +1347,10 @@ mod tests {
             .call::<Vec<String>>(None, "setlabel", Vec::new())
             .expect_err("a null result is not a list");
         assert!(
+            matches!(error, AnalysisError::UnexpectedReply { .. }),
+            "{error:?}"
+        );
+        assert!(
             error
                 .to_string()
                 .starts_with("environment unavailable: setlabel: rpc result: "),
@@ -1205,6 +1364,10 @@ mod tests {
         let rpc = fake_node("getrawtransaction", json!("[]"));
         let txid: Txid = TXID.parse().unwrap();
         let error = rpc.get_transactions(&[txid]).expect_err("short batch");
+        assert!(
+            matches!(error, AnalysisError::UnexpectedReply { .. }),
+            "{error:?}"
+        );
         assert_eq!(
             error.to_string(),
             "environment unavailable: getrawtransaction: rpc batch returned 0 responses for 1 requests"
@@ -1222,8 +1385,12 @@ mod tests {
         .unwrap();
         let single = rpc
             .normalize_descriptor(&format!("addr({ADDR})"))
-            .expect_err("nothing listens on port 1")
-            .to_string();
+            .expect_err("nothing listens on port 1");
+        assert!(
+            matches!(single, AnalysisError::Transport { .. }),
+            "connection refused is a transport error: {single:?}"
+        );
+        let single = single.to_string();
         let txid: Txid = TXID.parse().unwrap();
         let batch = rpc
             .get_transactions(&[txid])

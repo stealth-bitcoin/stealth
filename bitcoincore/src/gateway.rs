@@ -37,7 +37,7 @@ impl BlockchainGateway for BitcoinCoreRpc {
             _ if is_multipath(&canonical) => Err(AnalysisError::descriptor_normalization(
                 descriptor.to_string(),
                 "this node does not expand multipath descriptors (Bitcoin Core 29.0 \
-                          or later does); pass each path as its own descriptor",
+                         or later does); pass each path as its own descriptor",
             )),
             _ => Ok(vec![response.descriptor]),
         }
@@ -57,7 +57,7 @@ impl BlockchainGateway for BitcoinCoreRpc {
             .into_iter()
             .map(|s| {
                 s.parse::<Address<NetworkUnchecked>>().map_err(|e| {
-                    AnalysisError::environment_unavailable(format!(
+                    AnalysisError::unexpected_reply(format!(
                         "deriveaddresses: invalid address '{s}': {e}"
                     ))
                 })
@@ -289,6 +289,24 @@ mod tests {
     use stealth_model::error::AnalysisError;
 
     #[test]
+    fn an_address_the_node_derives_that_cannot_be_read_is_an_unexpected_reply() {
+        use stealth_model::gateway::{BlockchainGateway, ResolvedDescriptor};
+        let rpc = answering_node(vec![("deriveaddresses", json!(["not-an-address"]))]);
+        let error = rpc
+            .derive_addresses(&ResolvedDescriptor {
+                desc: format!("addr({ADDR})"),
+                internal: false,
+                active: false,
+                range_end: 0,
+            })
+            .expect_err("not an address");
+        assert!(
+            matches!(&error, AnalysisError::UnexpectedReply { message: m, .. } if m.starts_with("deriveaddresses: ")),
+            "{error:?}"
+        );
+    }
+
+    #[test]
     fn a_node_error_from_getdescriptorinfo_is_not_blamed_on_the_descriptor() {
         use stealth_model::gateway::BlockchainGateway;
         let rpc = fake_node(
@@ -300,7 +318,7 @@ mod tests {
             .expect_err("the node is warming up");
         assert_eq!(
             error,
-            AnalysisError::environment_unavailable("getdescriptorinfo: Loading block index...")
+            AnalysisError::node_busy("getdescriptorinfo: Loading block index...", Some(-28))
         );
     }
 

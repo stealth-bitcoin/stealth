@@ -260,8 +260,9 @@ impl BitcoinCoreRpc {
             return Ok(fetched);
         }
         if self.mempool_loaded()? == Some(false) {
-            return Err(AnalysisError::environment_unavailable(
+            return Err(AnalysisError::node_busy(
                 "the node is still loading its mempool; scan again once it has finished",
+                None,
             ));
         }
         let mut again: HashMap<Txid, _> = self.decode_transactions(&missing)?.into_iter().collect();
@@ -465,7 +466,7 @@ impl BitcoinCoreRpc {
             Err(error) => return Err(error.into()),
         };
         let tx_count = info["txcount"].as_u64().ok_or_else(|| {
-            AnalysisError::environment_unavailable("getwalletinfo: no txcount in the reply")
+            AnalysisError::unexpected_reply("getwalletinfo: no txcount in the reply")
         })?;
         limit.check(tx_count)
     }
@@ -938,10 +939,12 @@ mod tests {
             .load_history_for_wallet("bob", &Default::default(), Some(0))
             .expect_err("a mempool still loading cannot tell what is gone");
         assert!(
-            error
-                .to_string()
-                .contains("the node is still loading its mempool; scan again once it has finished"),
-            "{error}"
+            matches!(
+                &error,
+                AnalysisError::NodeBusy { message, rpc_code: None, .. }
+                    if message.contains("the node is still loading its mempool; scan again once it has finished")
+            ),
+            "{error:?}"
         );
     }
 
@@ -1289,7 +1292,7 @@ mod tests {
             .load_history_for_wallet("bob", &Default::default(), Some(0))
             .expect_err("only not found leaves a tx out");
         assert!(
-            matches!(error, AnalysisError::EnvironmentUnavailable { .. }),
+            matches!(error, AnalysisError::Rpc { code: -1, .. }),
             "{error:?}"
         );
     }
@@ -1559,7 +1562,7 @@ mod tests {
                 let error = scan_one_address(&rpc, persist, &HistoryLimit::at_most(0))
                     .expect_err("no count to check");
                 assert!(
-                    matches!(error, AnalysisError::EnvironmentUnavailable { message: ref m, .. } if m.contains("txcount")),
+                    matches!(error, AnalysisError::UnexpectedReply { message: ref m, .. } if m.contains("txcount")),
                     "{info} persist={persist}: {error:?}"
                 );
                 assert!(!fetched_history(&calls), "{info}");

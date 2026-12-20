@@ -48,6 +48,16 @@ impl ApiError {
                 StatusCode::UNPROCESSABLE_ENTITY
             }
             Self::Analysis(AnalysisError::EnvironmentUnavailable { .. })
+            | Self::Analysis(AnalysisError::Rpc { .. })
+            | Self::Analysis(AnalysisError::Transport { .. })
+            | Self::Analysis(AnalysisError::Auth { .. })
+            | Self::Analysis(AnalysisError::Config { .. })
+            | Self::Analysis(AnalysisError::NodeBusy { .. })
+            | Self::Analysis(AnalysisError::UnexpectedReply { .. })
+            | Self::Analysis(AnalysisError::Cancelled { .. })
+            | Self::Analysis(AnalysisError::Internal { .. })
+            | Self::Analysis(AnalysisError::CookieUnreadable { .. })
+            | Self::Analysis(AnalysisError::NoCredentials { .. })
             | Self::Analysis(AnalysisError::TransactionNotFound { .. })
             | Self::Analysis(AnalysisError::HistoryUnavailable { .. })
             | Self::Analysis(AnalysisError::RpcForbidden { .. }) => StatusCode::BAD_GATEWAY,
@@ -118,23 +128,45 @@ struct ErrorDetails {
 mod tests {
     use super::*;
     use bitcoin::hashes::Hash;
+    use stealth_engine::error::{CookieProblem, HistoryUnavailableReason};
 
     #[test]
     fn node_side_failures_are_bad_gateway() {
         for error in [
-            AnalysisError::environment_unavailable("down"),
+            AnalysisError::transport("down"),
             AnalysisError::transaction_not_found(
                 bitcoin::Txid::from_byte_array([7; 32]),
                 None,
                 "gone",
             ),
-            AnalysisError::history_unavailable(
-                stealth_engine::error::HistoryUnavailableReason::Pruned,
-                "pruned",
-            ),
+            AnalysisError::history_unavailable(HistoryUnavailableReason::Pruned, "pruned"),
+            AnalysisError::cookie_unreadable(None, CookieProblem::NotFound),
+            AnalysisError::no_credentials(),
             AnalysisError::rpc_forbidden("listunspent", String::new()),
         ] {
             assert_eq!(ApiError::from(error).status_code(), StatusCode::BAD_GATEWAY);
+        }
+    }
+
+    // The variants split out of the environment error keep its 502 until the
+    // API answers each by its cause.
+    #[test]
+    fn the_variants_split_from_the_environment_error_keep_its_status() {
+        for error in [
+            AnalysisError::rpc("getblockcount", String::new(), -1, "Loading block index..."),
+            AnalysisError::auth("refused"),
+            AnalysisError::config("not http://host:port"),
+            AnalysisError::node_busy("busy", None),
+            AnalysisError::unexpected_reply("not JSON"),
+            AnalysisError::cancelled(true),
+            AnalysisError::internal("system clock"),
+            // What is not split yet, such as a cookie or a setting Stealth cannot use.
+            AnalysisError::environment_unavailable("missing datadir for cookie auth"),
+        ] {
+            let label = format!("{error:?}");
+            let error = ApiError::from(error);
+            assert_eq!(error.status_code(), StatusCode::BAD_GATEWAY, "{label}");
+            assert_eq!(error.error_code(), "scan_failed", "{label}");
         }
     }
 

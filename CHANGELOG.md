@@ -38,5 +38,12 @@ Rust version: 1.93.1.
   `NodeBusy`, `Config`, `UnexpectedReply`, `Cancelled` and `Internal`.
   `Execution`, which nothing returned, is removed. `HistoryOf` is
   `non_exhaustive`.
+- **Breaking** (`stealth-bitcoincore`): the gateway reports each node failure
+  by its cause, where it was `EnvironmentUnavailable`: `Rpc` with the method and
+  Core's code, `Transport` for no answer, `Auth` for a 401, `NodeBusy` for a
+  node starting up (-28), a full work queue, a mempool still loading or a
+  wallet still rescanning, `UnexpectedReply` for a reply that cannot be read,
+  and `Cancelled` for a rescan aborted on the node. A missing transaction names
+  its txid, and a pasted output's miss its vout.
 
 [Unreleased]: https://github.com/stealth-bitcoin/stealth/commits/main

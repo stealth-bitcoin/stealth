@@ -121,9 +121,18 @@ println!("clean: {}", report.summary.clean);
 
 - Descriptor scans create a temporary wallet named `_stealth_scan_<timestamp_ms>`
   and unload it after collection.
-- Most gateway failures are surfaced as
-  `AnalysisError::EnvironmentUnavailable { message }` with the underlying
-  RPC/context message.
+- A node failure is surfaced as an `AnalysisError` variant per cause:
+  `Rpc { method, context, code, message }` keeps Bitcoin Core's JSON-RPC
+  error code, `Transport` is a node that never answered, `Auth` a 401,
+  `RpcForbidden` a 403, `NodeBusy` a node starting up (-28), a full work
+  queue, a mempool still loading or a wallet still rescanning (-4), with
+  Core's code in its `rpc_code`, `UnexpectedReply` a reply that cannot be
+  read, and `DescriptorNormalization` a descriptor the node cannot parse.
+  `getrawtransaction`'s -5 is `TransactionNotFound`, and a rescan aborted on
+  the node `Cancelled`. A cookie that cannot be used, a config file or RPC
+  URL Stealth cannot use, and a failure on this machine are still
+  `EnvironmentUnavailable { message }`. Messages name the call and never
+  carry the credentials.
 - For robust transaction lookups beyond wallet-only data, running `bitcoind`
   with `txindex=1` is recommended.
 
