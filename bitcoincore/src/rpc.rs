@@ -186,14 +186,37 @@ impl BitcoinCoreRpc {
 
     // Core regenerates the cookie on restart, so a 401 on cookie auth earns one re-read and retry.
     fn post(&self, url: &str, method: &str, body: &Value) -> Result<Response, AnalysisError> {
-        let used = self.credentials()?;
+        let used = match self.credentials() {
+            Ok(used) => used,
+            // Nothing is sent with a cookie that cannot be read; a request without credentials
+            // tells a node that is down, as after a first scan, from a cookie that is wrong.
+            // The probe is a harmless call, never the request itself.
+            Err(error @ AnalysisError::CookieUnreadable { .. }) => {
+                let probe = json!({
+                    "jsonrpc": "1.0",
+                    "id": "stealth-probe",
+                    "method": "getblockcount",
+                    "params": [],
+                });
+                self.send(
+                    &self.rpc_url(None),
+                    method,
+                    &(String::new(), String::new()),
+                    &probe,
+                )?;
+                return Err(error);
+            }
+            Err(error) => return Err(error),
+        };
         let response = self.send(url, method, &used, body)?;
         if response.status() != StatusCode::UNAUTHORIZED || self.explicit_credentials().is_some() {
             return Ok(response);
         }
-        // An unreadable or unchanged cookie keeps the node's 401 as the answer.
+        // An unchanged cookie keeps the node's 401 as the answer; one that can no longer be
+        // read, as after a restart on another datadir, is the problem to report.
         match self.reload_cookie(Some(&used)) {
             Ok(fresh) if fresh != used => self.send(url, method, &fresh, body),
+            Err(error @ AnalysisError::CookieUnreadable { .. }) => Err(error),
             _ => Ok(response),
         }
     }
@@ -835,6 +858,107 @@ mod tests {
         rpc.call::<Value>(None, "getblockcount", Vec::new())
     }
 
+    // A node that answers one request, then stops listening.
+    // A node that answers one request, then stops listening; the request's body is kept.
+    fn one_answer_node() -> (u16, Arc<Mutex<Vec<String>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let bodies = Arc::new(Mutex::new(Vec::new()));
+        let kept = Arc::clone(&bodies);
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut length = 0usize;
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                    break;
+                }
+                if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    length = value.trim().parse().unwrap_or(0);
+                }
+            }
+            let mut body = vec![0u8; length];
+            reader.read_exact(&mut body).unwrap();
+            kept.lock()
+                .unwrap()
+                .push(String::from_utf8_lossy(&body).into_owned());
+            let payload = json!({"id": 1, "result": 1, "error": null}).to_string();
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                payload.len()
+            );
+        });
+        (port, bodies)
+    }
+
+    #[test]
+    fn the_probe_for_a_missing_cookie_sends_a_harmless_call_not_the_real_one() {
+        let datadir = temp_dir("cookie-probe");
+        let (port, bodies) = one_answer_node();
+        let mut config = cookie_config(datadir.clone(), "regtest");
+        config.rpcport = port;
+        let rpc = BitcoinCoreRpc::new(config).unwrap();
+        let result = rpc.call::<Value>(None, "importdescriptors", vec![json!("wpkh(secret)")]);
+        std::fs::remove_dir_all(datadir).unwrap();
+        assert!(
+            matches!(&result, Err(AnalysisError::CookieUnreadable { .. })),
+            "{result:?}"
+        );
+        let sent = bodies.lock().unwrap().clone();
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        let request: Value = serde_json::from_str(&sent[0]).unwrap();
+        assert_eq!(request["method"], "getblockcount", "{request}");
+        assert!(!sent[0].contains("secret"), "{sent:?}");
+    }
+
+    #[test]
+    fn a_stopped_node_is_unreachable_before_and_after_a_first_scan() {
+        // Core removes its cookie when it stops. Before a first call no cookie was read,
+        // after it one is cached: both must say the node is down, not the cookie wrong.
+        let datadir = temp_dir("cookie-stopped");
+        let cookie = datadir.join("regtest").join(".cookie");
+        std::fs::create_dir_all(cookie.parent().unwrap()).unwrap();
+        std::fs::write(&cookie, "__cookie__:a").unwrap();
+        let gateway = |port| {
+            let mut config = cookie_config(datadir.clone(), "regtest");
+            config.rpcport = port;
+            BitcoinCoreRpc::new(config).unwrap()
+        };
+        let used = gateway(one_answer_node().0);
+        ping(&used).unwrap();
+        std::fs::remove_file(&cookie).unwrap();
+        let after = ping(&used);
+        let before = ping(&gateway(1));
+        std::fs::remove_dir_all(datadir).unwrap();
+        assert!(
+            matches!(&after, Err(AnalysisError::Transport { .. })),
+            "{after:?}"
+        );
+        assert!(
+            matches!(&before, Err(AnalysisError::Transport { .. })),
+            "{before:?}"
+        );
+    }
+
+    #[test]
+    fn a_cookie_that_cannot_be_read_against_a_running_node_says_so() {
+        let node = FakeNode::start(Some(AUTH_A));
+        let (rpc, cookie, datadir) = cookie_gateway(&node);
+        std::fs::remove_file(&cookie).unwrap();
+        let result = ping(&rpc);
+        std::fs::remove_dir_all(datadir).unwrap();
+        assert!(
+            matches!(&result, Err(AnalysisError::CookieUnreadable { .. })),
+            "{result:?}"
+        );
+        assert!(
+            !result.unwrap_err().to_string().contains("cookie-auth"),
+            "the message names the server's path"
+        );
+    }
+
     #[test]
     fn cookie_is_read_once_not_per_call() {
         let node = FakeNode::start(None);
@@ -937,7 +1061,9 @@ mod tests {
     }
 
     #[test]
-    fn unauthorized_with_the_cookie_gone_keeps_the_401() {
+    fn unauthorized_with_the_cookie_gone_is_the_cookie_problem() {
+        // A node restarted on another datadir, or a cookie removed: the 401 is about a
+        // cookie that is no longer there, which is what the user has to fix.
         let node = FakeNode::start(Some("nobody"));
         let (rpc, cookie, datadir) = cookie_gateway(&node);
         rpc.credentials().unwrap();
@@ -945,8 +1071,8 @@ mod tests {
         let result = ping(&rpc);
         std::fs::remove_dir_all(datadir).unwrap();
         assert!(
-            matches!(&result, Err(AnalysisError::Auth { message: m, .. }) if m.starts_with("getblockcount: 401")),
-            "a failed re-read must not hide the node's 401: {result:?}"
+            matches!(&result, Err(AnalysisError::CookieUnreadable { .. })),
+            "the cookie that cannot be re-read is the problem: {result:?}"
         );
         assert_eq!(node.seen(), vec![AUTH_A]);
     }

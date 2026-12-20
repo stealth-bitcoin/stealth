@@ -129,10 +129,11 @@ println!("clean: {}", report.summary.clean);
   Core's code in its `rpc_code`, `UnexpectedReply` a reply that cannot be
   read, and `DescriptorNormalization` a descriptor the node cannot parse.
   `getrawtransaction`'s -5 is `TransactionNotFound`, and a rescan aborted on
-  the node `Cancelled`. A cookie that cannot be used, a config file or RPC
-  URL Stealth cannot use, and a failure on this machine are still
-  `EnvironmentUnavailable { message }`. Messages name the call and never
-  carry the credentials.
+  the node `Cancelled`. A cookie file that cannot be used is
+  `CookieUnreadable` (no request is sent with it), and no credentials at all
+  `NoCredentials`. A config file or RPC URL Stealth cannot use, and a failure
+  on this machine, are still `EnvironmentUnavailable { message }`. Messages
+  name the call and never carry the credentials or a cookie path.
 - For robust transaction lookups beyond wallet-only data, running `bitcoind`
   with `txindex=1` is recommended.
 

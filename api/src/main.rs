@@ -8,6 +8,7 @@ use ini::Ini;
 use stealth_api::rpc::{self, host_port_from_url, RpcSettings};
 use stealth_api::{app_with_hosts, AllowedHosts, AllowedOrigins};
 use stealth_bitcoincore::BitcoinCoreRpc;
+use stealth_engine::error::AnalysisError;
 use stealth_engine::gateway::BlockchainGateway;
 use tracing_subscriber::EnvFilter;
 
@@ -273,11 +274,16 @@ fn build_gateway() -> Result<BitcoinCoreRpc, Box<dyn std::error::Error>> {
         cookie: std::env::var_os("STEALTH_RPC_COOKIE").map(PathBuf::from),
         url,
     };
-    Ok(rpc::build_gateway(
-        &settings,
-        read_bitcoin_conf_credentials,
-        || detect_cookie_file(&settings.url),
-    )?)
+    rpc::build_gateway(&settings, read_bitcoin_conf_credentials, || {
+        detect_cookie_file(&settings.url)
+    })
+    .map_err(|error| match &error {
+        // At startup the operator reads this, so the file is named; answers never do.
+        AnalysisError::CookieUnreadable {
+            path: Some(path), ..
+        } => format!("{error} ({})", path.display()).into(),
+        _ => error.into(),
+    })
 }
 
 fn init_tracing() {
