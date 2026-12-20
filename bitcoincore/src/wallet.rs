@@ -37,13 +37,20 @@ impl BitcoinCoreRpc {
             .filter_map(|result| result.error.as_ref())
             .collect();
         let inputs: Vec<String> = descriptors.iter().map(|d| d.desc.clone()).collect();
+        // Core gives the same failure once per descriptor; each is said once.
         let messages = failures
             .iter()
             .map(|error| {
                 without_inputs(&error.message, &inputs)
                     .unwrap_or_else(|| refused_by("importdescriptors").to_owned())
             })
-            .collect::<Vec<_>>()
+            .fold(Vec::<String>::new(), |said, message| {
+                if said.contains(&message) {
+                    said
+                } else {
+                    [said, vec![message]].concat()
+                }
+            })
             .join("; ");
         let all_unservable = !failures.is_empty()
             && failures.iter().all(|error| {
@@ -208,10 +215,9 @@ impl BitcoinCoreRpc {
             params.push(json!([0, 0]));
         }
         let addresses: Vec<String> = self.call(None, "deriveaddresses", params)?;
-        let first = addresses
-            .into_iter()
-            .next()
-            .ok_or_else(|| AnalysisError::unexpected_reply("descriptor derives no address"))?;
+        let first = addresses.into_iter().next().ok_or_else(|| {
+            AnalysisError::unexpected_reply("deriveaddresses: the descriptor derives no address")
+        })?;
         // Sent on to setlabel and getaddressinfo, so it must be an address, not whatever a
         // server that is not Core echoed back.
         first
@@ -630,6 +636,15 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn one_rescan_failure_for_every_descriptor_is_said_once() {
+        // Core repeats its long message once per descriptor whose rescan failed.
+        let failures = [rescan_failure(PRUNED), rescan_failure(PRUNED)];
+        let error = BitcoinCoreRpc::check_imports(&failures, &[]).expect_err("pruned");
+        let message = error.to_string();
+        assert_eq!(message.matches("Rescan failed").count(), 1, "{message}");
     }
 
     #[test]

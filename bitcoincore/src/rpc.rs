@@ -66,7 +66,7 @@ impl BitcoinCoreRpc {
         let client = Client::builder()
             .timeout(None)
             .build()
-            .map_err(|error| AnalysisError::internal(error.to_string()))?;
+            .map_err(|error| AnalysisError::internal(format!("HTTP client: {error}")))?;
         Ok(Self {
             config,
             client,
@@ -654,9 +654,10 @@ fn rpc_error_from_body(
             },
         )
         .into(),
-        _ if status == reqwest::StatusCode::UNAUTHORIZED => {
-            AnalysisError::auth(quoted(format!("{method}: {status}"))).into()
-        }
+        _ if status == reqwest::StatusCode::UNAUTHORIZED => AnalysisError::auth(format!(
+            "{method}: the node refused the credentials ({status})"
+        ))
+        .into(),
         // Core's HTTP server answers a full work queue with a bare 503.
         _ if status == reqwest::StatusCode::SERVICE_UNAVAILABLE => {
             AnalysisError::node_busy(quoted(format!("{method}: {status}")), None).into()
@@ -1092,7 +1093,7 @@ mod tests {
         let result = ping(&rpc);
         std::fs::remove_dir_all(datadir).unwrap();
         assert!(
-            matches!(&result, Err(AnalysisError::Auth { message: m, .. }) if m.starts_with("getblockcount: 401")),
+            matches!(&result, Err(AnalysisError::Auth { message: m, .. }) if m == "getblockcount: the node refused the credentials (401 Unauthorized)"),
             "a 401 that persists must name the method: {result:?}"
         );
         assert_eq!(node.seen(), vec![AUTH_A, AUTH_B]);
@@ -1338,12 +1339,7 @@ mod tests {
                 error @ (AnalysisError::Rpc { .. }
                 | AnalysisError::NodeBusy { .. }
                 | AnalysisError::UnexpectedReply { .. }) => {
-                    assert!(
-                        error
-                            .to_string()
-                            .starts_with("environment unavailable: createwallet: "),
-                        "{error}"
-                    )
+                    assert!(error.to_string().starts_with("createwallet: "), "{error}")
                 }
                 other => panic!("{body}: {other:?}"),
             }
@@ -1451,13 +1447,13 @@ mod tests {
     fn a_node_error_names_its_method() {
         let error = AnalysisError::from(super::rpc_error_from_body(
             reqwest::StatusCode::INTERNAL_SERVER_ERROR,
-            r#"{"result": null, "error": {"code": -28, "message": "Loading wallet..."}}"#,
+            r#"{"result": null, "error": {"code": -18, "message": "Requested wallet does not exist"}}"#,
             "listunspent",
             super::Detail::Full,
         ));
         assert_eq!(
             error.to_string(),
-            "environment unavailable: listunspent: Loading wallet..."
+            "listunspent: Requested wallet does not exist (RPC error -18)"
         );
     }
 
@@ -1772,7 +1768,7 @@ mod tests {
         );
         assert_eq!(
             error.to_string(),
-            "environment unavailable: getdescriptorinfo: rpc returned neither result nor error"
+            "getdescriptorinfo: rpc returned neither result nor error"
         );
     }
 
@@ -1796,9 +1792,7 @@ mod tests {
             "{error:?}"
         );
         assert!(
-            error
-                .to_string()
-                .starts_with("environment unavailable: setlabel: rpc result: "),
+            error.to_string().starts_with("setlabel: rpc result: "),
             "{error}"
         );
     }
@@ -1815,7 +1809,7 @@ mod tests {
         );
         assert_eq!(
             error.to_string(),
-            "environment unavailable: getrawtransaction: rpc batch returned 0 responses for 1 requests"
+            "getrawtransaction: rpc batch returned 0 responses for 1 requests"
         );
     }
 
