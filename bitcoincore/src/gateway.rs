@@ -9,7 +9,7 @@ use bitcoin::{Address, OutPoint, Txid};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use stealth_model::descriptor::{is_multipath, is_ranged};
-use stealth_model::error::AnalysisError;
+use stealth_model::error::{AnalysisError, InputRef};
 use stealth_model::gateway::{
     BlockchainGateway, DecodedTransaction, ResolvedDescriptor, TxFetchResults, UtxoSetResults,
     WalletHistory,
@@ -23,6 +23,10 @@ use crate::rpc::{
 };
 use crate::wallet::{cache_wallet_name, scan_wallet_name, CacheState, WalletGuard};
 
+/// deriveaddresses answered with a value that is not an address; the value is never quoted.
+pub(crate) const NOT_AN_ADDRESS: &str =
+    "deriveaddresses: the node answered with a value that is not an address";
+
 impl BlockchainGateway for BitcoinCoreRpc {
     fn normalize_descriptor(&self, descriptor: &str) -> Result<Vec<String>, AnalysisError> {
         // Core keeps the hardened marker it was given; one spelling keeps
@@ -30,12 +34,12 @@ impl BlockchainGateway for BitcoinCoreRpc {
         let canonical = descriptor.replace('\'', "h");
         let response = self
             .call_rpc::<DescriptorInfo>(None, "getdescriptorinfo", vec![json!(canonical)])
-            .map_err(|error| descriptor_info_error(descriptor, error))?;
+            .map_err(descriptor_info_error)?;
         match response.multipath_expansion {
             Some(paths) if !paths.is_empty() => Ok(paths),
             // `descriptor` alone would be the first path, a partial scan.
             _ if is_multipath(&canonical) => Err(AnalysisError::descriptor_normalization(
-                descriptor.to_string(),
+                InputRef::Unplaced,
                 "this node does not expand multipath descriptors (Bitcoin Core 29.0 \
                          or later does); pass each path as its own descriptor",
             )),
@@ -53,14 +57,13 @@ impl BlockchainGateway for BitcoinCoreRpc {
             params.push(json!([0, descriptor.range_end]));
         }
         let strings: Vec<String> = self.call(None, "deriveaddresses", params)?;
+        // The reply to a call that carried the descriptor may be the descriptor itself, from
+        // a server that is not Core: neither it nor the parser's reading of it is quoted.
         strings
             .into_iter()
             .map(|s| {
-                s.parse::<Address<NetworkUnchecked>>().map_err(|e| {
-                    AnalysisError::unexpected_reply(format!(
-                        "deriveaddresses: invalid address '{s}': {e}"
-                    ))
-                })
+                s.parse::<Address<NetworkUnchecked>>()
+                    .map_err(|_| AnalysisError::unexpected_reply(NOT_AN_ADDRESS))
             })
             .collect()
     }
@@ -302,7 +305,7 @@ enum DescriptorRange {
 mod tests {
     use crate::test_support::{answering_node, fake_node, ADDR};
     use serde_json::json;
-    use stealth_model::error::AnalysisError;
+    use stealth_model::error::{AnalysisError, InputRef};
 
     #[test]
     fn an_address_the_node_derives_that_cannot_be_read_is_an_unexpected_reply() {
@@ -396,14 +399,13 @@ mod tests {
             .normalize_descriptor(MULTIPATH)
             .expect_err("only the first path would be scanned");
         let AnalysisError::DescriptorNormalization {
-            descriptor,
-            message,
+            input: InputRef::Unplaced,
+            reason: message,
             ..
         } = error
         else {
             panic!("{error:?}");
         };
-        assert_eq!(descriptor, MULTIPATH);
         assert!(message.contains("multipath"), "{message}");
         assert!(message.contains("29.0"), "{message}");
     }
@@ -421,7 +423,7 @@ mod tests {
         assert!(
             matches!(
                 &error,
-                AnalysisError::DescriptorNormalization { message, .. } if message.contains("multipath")
+                AnalysisError::DescriptorNormalization { reason, .. } if reason.contains("multipath")
             ),
             "{error:?}"
         );
@@ -464,24 +466,49 @@ mod tests {
     }
 
     #[test]
-    fn an_invalid_derived_address_names_deriveaddresses() {
+    fn a_derived_value_that_is_not_an_address_is_never_quoted() {
+        // A server that is not Core may answer with what it was sent: the descriptor,
+        // whose key may be typed in groups.
+        use crate::test_support::{serve_node, PUBLISHED_KEYS};
         use stealth_model::gateway::{BlockchainGateway, ResolvedDescriptor};
-        let rpc = fake_node(
-            "deriveaddresses",
-            json!(r#"{"result": ["bogus"], "error": null}"#),
-        );
-        let message = rpc
+        let key = PUBLISHED_KEYS[1];
+        let chars: Vec<char> = key.chars().collect();
+        let typed = chars
+            .chunks(3)
+            .map(|g| g.iter().collect::<String>())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let desc = format!("wpkh({typed}/0/*)");
+        let echo = desc.clone();
+        let rpc = serve_node(move |_| {
+            (
+                "200 OK",
+                json!({ "result": [echo.clone()], "error": null }).to_string(),
+            )
+        });
+        let error = rpc
             .derive_addresses(&ResolvedDescriptor {
-                desc: format!("addr({ADDR})"),
+                desc,
                 internal: false,
                 active: false,
                 range_end: 0,
             })
-            .expect_err("bogus address")
-            .to_string();
-        assert!(
-            message.contains("deriveaddresses: invalid address 'bogus'"),
-            "{message}"
+            .expect_err("not an address");
+        // The whole message is the fixed sentence: no value, no parser's reading of it.
+        assert_eq!(
+            error,
+            AnalysisError::unexpected_reply(super::NOT_AN_ADDRESS)
         );
+        for text in [error.to_string(), format!("{error:?}")] {
+            assert!(
+                text.starts_with("deriveaddresses: ") || text.contains("deriveaddresses: "),
+                "{text}"
+            );
+            for window in chars.windows(4) {
+                let window: String = window.iter().collect();
+                assert!(!text.contains(&window), "{window:?} in {text}");
+            }
+            assert!(!text.contains("wpkh("), "{text}");
+        }
     }
 }

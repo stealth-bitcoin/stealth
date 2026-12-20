@@ -12,7 +12,7 @@ use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use stealth_model::config::AnalysisConfig;
-use stealth_model::error::{AnalysisError, HistoryUnavailableReason};
+use stealth_model::error::{AnalysisError, HistoryUnavailableReason, InputRef};
 use stealth_model::gateway::UtxoSetResults;
 use stealth_model::progress::ScanProgress;
 
@@ -20,6 +20,7 @@ use crate::config::{
     host_without_userinfo, infer_network_from_port, parse_host_port_from_url, BitcoinCoreConfig,
     RpcAuth,
 };
+use crate::scrub::{masked, refused_by, texts_of, without_inputs, INPUT_METHODS};
 
 pub struct BitcoinCoreRpc {
     config: BitcoinCoreConfig,
@@ -253,20 +254,43 @@ impl BitcoinCoreRpc {
         method: &str,
         params: Vec<Value>,
     ) -> Result<T, RpcError> {
+        // Core quotes the descriptor it refuses, and a descriptor may hold a private key.
+        let inputs = INPUT_METHODS.contains(&method).then(|| texts_of(&params));
         let body = json!({
             "jsonrpc": "1.0",
             "id": "stealth-rust",
             "method": method,
             "params": params,
         });
-        let response = self.post(&self.rpc_url(wallet), method, &body)?;
-
-        if !response.status().is_success() {
-            return Err(rpc_failure(response, method));
-        }
-
-        let reply = decode_reply::<JsonRpcReply>(response, method)?;
-        reply_result(reply, method)
+        // A reply to such a call may echo it: its body and serde's reading of it stay out.
+        // So may a reply to any call of the scan's wallet, from a server that remembers the
+        // descriptor. Core's own JSON-RPC errors are not withheld: only the body and
+        // serde's reading of a reply Core would not send.
+        let detail = match (&inputs, wallet) {
+            (None, None) => Detail::Full,
+            _ => Detail::Withheld,
+        };
+        let answer = self
+            .post(&self.rpc_url(wallet), method, &body)
+            .map_err(RpcError::from)
+            .and_then(|response| {
+                if response.status().is_success() {
+                    decode_reply::<JsonRpcReply>(response, method, detail)
+                        .map_err(RpcError::from)
+                        .and_then(|reply| reply_result(reply, method, detail))
+                } else {
+                    Err(rpc_failure(response, method, detail))
+                }
+            });
+        answer.map_err(|error| match (error, &inputs) {
+            (RpcError::Node(method, error), Some(inputs)) => {
+                let message = without_inputs(&error.message, inputs)
+                    .unwrap_or_else(|| refused_by(&method).to_owned());
+                RpcError::Node(method, JsonRpcError { message, ..error })
+            }
+            (RpcError::Other(error), Some(inputs)) => RpcError::Other(scrubbed(error, inputs)),
+            (other, _) => other,
+        })
     }
 
     pub(crate) fn call_batch<T: DeserializeOwned>(
@@ -284,10 +308,11 @@ impl BitcoinCoreRpc {
         let response = self.post(&self.rpc_url(None), method, &Value::from(batch))?;
 
         if !response.status().is_success() {
-            return Err(rpc_failure(response, method).into());
+            return Err(rpc_failure(response, method, Detail::Full).into());
         }
 
-        let mut envelopes = decode_reply::<Vec<JsonRpcBatchEnvelope<T>>>(response, method)?;
+        let mut envelopes =
+            decode_reply::<Vec<JsonRpcBatchEnvelope<T>>>(response, method, Detail::Full)?;
         if envelopes.len() != params_list.len() {
             return Err(AnalysisError::unexpected_reply(format!(
                 "{method}: rpc batch returned {} responses for {} requests",
@@ -444,7 +469,9 @@ pub(crate) fn fetch_error(txid: Txid, error: RpcError) -> AnalysisError {
     }
 }
 
-pub(crate) fn descriptor_info_error(descriptor: &str, error: RpcError) -> AnalysisError {
+/// The message has no text of the descriptor left: [`BitcoinCoreRpc::call_rpc`]
+/// took it out.
+pub(crate) fn descriptor_info_error(error: RpcError) -> AnalysisError {
     match error {
         // Core rejects a descriptor it cannot parse with -5.
         RpcError::Node(
@@ -453,7 +480,7 @@ pub(crate) fn descriptor_info_error(descriptor: &str, error: RpcError) -> Analys
                 code: Some(RPC_INVALID_ADDRESS_OR_KEY),
                 message,
             },
-        ) => AnalysisError::descriptor_normalization(descriptor.to_string(), message),
+        ) => AnalysisError::descriptor_normalization(InputRef::Unplaced, message),
         other => other.into(),
     }
 }
@@ -529,22 +556,53 @@ fn unreachable_node(method: &str, error: reqwest::Error) -> AnalysisError {
     AnalysisError::transport(format!("{method}: could not reach the node: {reason}"))
 }
 
+/// How much of a reply a failure quotes. A reply to a call that carried the user's
+/// descriptors, or to any call of the scan's wallet, may echo them, so its failure quotes
+/// neither the body nor serde's reading of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Detail {
+    Full,
+    Withheld,
+}
+
+/// A failure of a call that carried the user's descriptors, with every run it shares with
+/// them taken out. Its message holds no body or serde text, which [`Detail::Withheld`]
+/// leaves out; this covers what is left, such as the transport's reason.
+fn scrubbed(error: AnalysisError, inputs: &[String]) -> AnalysisError {
+    let clean = |text: &str| masked(text, inputs);
+    match error {
+        AnalysisError::Transport { message, .. } => AnalysisError::transport(clean(&message)),
+        AnalysisError::Auth { message, .. } => AnalysisError::auth(clean(&message)),
+        AnalysisError::NodeBusy {
+            message, rpc_code, ..
+        } => AnalysisError::node_busy(clean(&message), rpc_code),
+        AnalysisError::UnexpectedReply { message, .. } => {
+            AnalysisError::unexpected_reply(clean(&message))
+        }
+        AnalysisError::RpcForbidden { method, detail, .. } => {
+            AnalysisError::rpc_forbidden(method, clean(&detail))
+        }
+        other => other,
+    }
+}
+
 fn decode_reply<T: DeserializeOwned>(
     response: reqwest::blocking::Response,
     method: &str,
+    detail: Detail,
 ) -> Result<T, AnalysisError> {
     let body = response.text().map_err(|error| {
         AnalysisError::transport(format!("{method}: unreadable reply: {error}"))
     })?;
     serde_json::from_str(&body).map_err(|error| {
-        AnalysisError::unexpected_reply(with_body(
-            format!("{method}: undecodable reply ({error})"),
-            &body,
-        ))
+        AnalysisError::unexpected_reply(match detail {
+            Detail::Full => with_body(format!("{method}: undecodable reply ({error})"), &body),
+            Detail::Withheld => format!("{method}: undecodable reply"),
+        })
     })
 }
 
-/// Append the reply body's excerpt when there is one.
+/// Append the reply body's excerpt when there is one and it may be quoted.
 fn with_body(head: String, body: &str) -> String {
     match body_excerpt(body) {
         excerpt if excerpt.is_empty() => head,
@@ -566,30 +624,44 @@ fn body_excerpt(body: &str) -> String {
 // Core answers an RPC-level error (unknown txid, bad params) with HTTP 500
 // and the JSON-RPC error in the body, so the body is the message, not the
 // status.
-fn rpc_failure(response: reqwest::blocking::Response, method: &str) -> RpcError {
+fn rpc_failure(response: reqwest::blocking::Response, method: &str, detail: Detail) -> RpcError {
     let status = response.status();
     let body = response.text().unwrap_or_default();
-    rpc_error_from_body(status, &body, method)
+    rpc_error_from_body(status, &body, method, detail)
 }
 
-fn rpc_error_from_body(status: reqwest::StatusCode, body: &str, method: &str) -> RpcError {
+fn rpc_error_from_body(
+    status: reqwest::StatusCode,
+    body: &str,
+    method: &str,
+    detail: Detail,
+) -> RpcError {
+    let quoted = |head: String| match detail {
+        Detail::Full => with_body(head, body),
+        Detail::Withheld => head,
+    };
     match serde_json::from_str::<JsonRpcReply>(body) {
         Ok(JsonRpcReply {
             error: Some(error), ..
         }) => RpcError::Node(method.to_string(), error),
         // Core answers a call -rpcwhitelist denies, or a client outside
         // -rpcallowip, with a bare 403.
-        _ if status == reqwest::StatusCode::FORBIDDEN => {
-            AnalysisError::rpc_forbidden(method.to_string(), body_excerpt(body)).into()
-        }
+        _ if status == reqwest::StatusCode::FORBIDDEN => AnalysisError::rpc_forbidden(
+            method.to_string(),
+            match detail {
+                Detail::Full => body_excerpt(body),
+                Detail::Withheld => String::new(),
+            },
+        )
+        .into(),
         _ if status == reqwest::StatusCode::UNAUTHORIZED => {
-            AnalysisError::auth(with_body(format!("{method}: {status}"), body)).into()
+            AnalysisError::auth(quoted(format!("{method}: {status}"))).into()
         }
         // Core's HTTP server answers a full work queue with a bare 503.
         _ if status == reqwest::StatusCode::SERVICE_UNAVAILABLE => {
-            AnalysisError::node_busy(with_body(format!("{method}: {status}"), body), None).into()
+            AnalysisError::node_busy(quoted(format!("{method}: {status}")), None).into()
         }
-        _ => AnalysisError::unexpected_reply(with_body(format!("{method}: {status}"), body)).into(),
+        _ => AnalysisError::unexpected_reply(quoted(format!("{method}: {status}"))).into(),
     }
 }
 
@@ -611,11 +683,19 @@ fn present_value<'de, D: serde::Deserializer<'de>>(
 
 /// A null result is a valid reply; what it deserializes into is up to the
 /// caller's type.
-fn reply_result<T: DeserializeOwned>(reply: JsonRpcReply, method: &str) -> Result<T, RpcError> {
+fn reply_result<T: DeserializeOwned>(
+    reply: JsonRpcReply,
+    method: &str,
+    detail: Detail,
+) -> Result<T, RpcError> {
     match (reply.result, reply.error) {
         (_, Some(error)) => Err(RpcError::Node(method.to_string(), error)),
         (Some(result), None) => serde_json::from_value(result).map_err(|error| {
-            AnalysisError::unexpected_reply(format!("{method}: rpc result: {error}")).into()
+            AnalysisError::unexpected_reply(match detail {
+                Detail::Full => format!("{method}: rpc result: {error}"),
+                Detail::Withheld => format!("{method}: rpc result of an unexpected shape"),
+            })
+            .into()
         }),
         (None, None) => Err(AnalysisError::unexpected_reply(format!(
             "{method}: rpc returned neither result nor error"
@@ -1199,6 +1279,7 @@ mod tests {
             reqwest::StatusCode::INTERNAL_SERVER_ERROR,
             r#"{"result": null, "error": {"message": "proxy says no"}}"#,
             "test",
+            super::Detail::Full,
         ));
         assert!(error.to_string().contains("proxy says no"), "{error}");
     }
@@ -1209,6 +1290,7 @@ mod tests {
             reqwest::StatusCode::SERVICE_UNAVAILABLE,
             "Work queue depth exceeded\n",
             "createwallet",
+            super::Detail::Full,
         ));
         assert_eq!(
             error,
@@ -1224,6 +1306,7 @@ mod tests {
             reqwest::StatusCode::INTERNAL_SERVER_ERROR,
             body,
             "createwallet",
+            super::Detail::Full,
         ))
     }
 
@@ -1273,6 +1356,7 @@ mod tests {
             reqwest::StatusCode::INTERNAL_SERVER_ERROR,
             r#"{"result": null, "error": {"code": -1, "message": "Rescan aborted by user."}}"#,
             "importdescriptors",
+            super::Detail::Full,
         ));
         assert_eq!(error, AnalysisError::cancelled(true));
     }
@@ -1283,6 +1367,7 @@ mod tests {
             reqwest::StatusCode::INTERNAL_SERVER_ERROR,
             r#"{"result": null, "error": {"code": -28, "message": "Loading block index..."}}"#,
             "getblockcount",
+            super::Detail::Full,
         ));
         assert_eq!(
             error,
@@ -1297,6 +1382,7 @@ mod tests {
                 reqwest::StatusCode::INTERNAL_SERVER_ERROR,
                 body,
                 "importdescriptors",
+                super::Detail::Full,
             ))
         };
         let missing = classify(
@@ -1340,6 +1426,7 @@ mod tests {
                 reqwest::StatusCode::FORBIDDEN,
                 "",
                 method,
+                super::Detail::Full,
             ));
             assert_eq!(
                 error.to_string(),
@@ -1366,6 +1453,7 @@ mod tests {
             reqwest::StatusCode::INTERNAL_SERVER_ERROR,
             r#"{"result": null, "error": {"code": -28, "message": "Loading wallet..."}}"#,
             "listunspent",
+            super::Detail::Full,
         ));
         assert_eq!(
             error.to_string(),
@@ -1374,19 +1462,31 @@ mod tests {
     }
 
     #[test]
-    fn an_undecodable_reply_names_the_method_and_shows_the_body() {
+    fn an_undecodable_reply_names_the_method_and_shows_the_body_unless_it_may_echo_input() {
         use stealth_model::gateway::BlockchainGateway;
-        let rpc = fake_node("getdescriptorinfo", json!("<html>proxy error</html>"));
-        let error = rpc
-            .normalize_descriptor(&format!("addr({ADDR})"))
-            .expect_err("not JSON");
+        let rpc = fake_node("getblockcount", json!("<html>proxy error</html>"));
+        let error = AnalysisError::from(
+            rpc.call_rpc::<Value>(None, "getblockcount", vec![])
+                .expect_err("not JSON"),
+        );
         assert!(
             matches!(error, AnalysisError::UnexpectedReply { .. }),
             "{error:?}"
         );
         let message = error.to_string();
-        assert!(message.contains("getdescriptorinfo: "), "{message}");
+        assert!(message.contains("getblockcount: "), "{message}");
         assert!(message.contains("<html>proxy error</html>"), "{message}");
+
+        let rpc = fake_node("getdescriptorinfo", json!("<html>proxy error</html>"));
+        let error = rpc
+            .normalize_descriptor(&format!("addr({ADDR})"))
+            .expect_err("not JSON");
+        let message = error.to_string();
+        assert!(
+            message.contains("getdescriptorinfo: undecodable reply"),
+            "{message}"
+        );
+        assert!(!message.contains("proxy error"), "{message}");
     }
 
     #[test]
@@ -1420,6 +1520,224 @@ mod tests {
         );
     }
 
+    /// `key` whole, and cut into groups of three with a space, a dash and a dot.
+    fn typed_shapes(key: &str) -> Vec<String> {
+        let chars: Vec<char> = key.chars().collect();
+        let groups: Vec<String> = chars.chunks(3).map(|g| g.iter().collect()).collect();
+        vec![
+            key.to_owned(),
+            groups.join(" "),
+            groups.join("-"),
+            groups.join("."),
+        ]
+    }
+
+    fn assert_no_trace(text: &str, key: &str, typed: &str) {
+        assert!(!text.contains(key), "{text}");
+        for source in [key, typed] {
+            let chars: Vec<char> = source.chars().collect();
+            // Four characters: what the scrubber guarantees.
+            for window in chars.windows(4) {
+                let window: String = window.iter().collect();
+                assert!(!text.contains(&window), "{window:?} in {text}");
+            }
+        }
+    }
+
+    /// How a server that is not Core, or a Core reply Stealth cannot read, may echo a
+    /// request: in an HTML page, as the raw body, as a result of the wrong type, or as an
+    /// error that is not an object, behind each status the gateway reads.
+    fn echoing(mode: usize) -> BitcoinCoreRpc {
+        use crate::test_support::serve_requests;
+        serve_requests(move |request| {
+            let raw = request.to_string();
+            let first = request["params"][0].clone();
+            match mode {
+                0 => (
+                    "400 Bad Request",
+                    format!("<html><body>Bad request: {raw}</body></html>"),
+                ),
+                1 => ("200 OK", raw),
+                2 => (
+                    "200 OK",
+                    json!({ "result": first, "error": null }).to_string(),
+                ),
+                3 => (
+                    "500 Internal Server Error",
+                    json!({ "result": null, "error": first }).to_string(),
+                ),
+                4 => ("401 Unauthorized", raw),
+                5 => ("503 Service Unavailable", raw),
+                6 => ("403 Forbidden", raw),
+                _ => ("200 OK", format!("<html><body>{raw}</body></html>")),
+            }
+        })
+    }
+
+    #[test]
+    fn a_wallet_call_quotes_no_reply_a_server_could_replay_the_key_in() {
+        // A server that remembers the descriptor may put it in its answer to any later
+        // call of the scan's wallet.
+        use crate::test_support::{serve_node, PUBLISHED_KEYS};
+        let key = PUBLISHED_KEYS[0];
+        let replay = format!("<html>wpkh({key}/0/*)</html>");
+        for (status, body) in [
+            ("200 OK", replay.clone()),
+            ("500 Internal Server Error", replay.clone()),
+            ("401 Unauthorized", replay.clone()),
+            ("503 Service Unavailable", replay.clone()),
+            ("403 Forbidden", replay.clone()),
+            (
+                "200 OK",
+                json!({ "result": format!("wpkh({key})"), "error": null }).to_string(),
+            ),
+        ] {
+            let rpc = serve_node(move |_| (status, body.clone()));
+            for method in [
+                "setlabel",
+                "getaddressinfo",
+                "listdescriptors",
+                "listunspent",
+            ] {
+                let error = AnalysisError::from(
+                    rpc.call_rpc::<std::collections::BTreeMap<String, Value>>(
+                        Some("_stealth_scan_1"),
+                        method,
+                        vec![],
+                    )
+                    .expect_err("no answer of Core's"),
+                );
+                for text in [error.to_string(), format!("{error:?}")] {
+                    assert!(text.starts_with(method) || text.contains(method), "{text}");
+                    let chars: Vec<char> = key.chars().collect();
+                    for window in chars.windows(4) {
+                        let window: String = window.iter().collect();
+                        assert!(!text.contains(&window), "{method}: {window:?} in {text}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn core_answering_a_wallet_call_with_an_error_keeps_its_message() {
+        let rpc = fake_node(
+            "listdescriptors",
+            json!({ "code": -18, "message": "Requested wallet does not exist or is not loaded" }),
+        );
+        let error = AnalysisError::from(
+            rpc.call_rpc::<Value>(Some("w"), "listdescriptors", vec![])
+                .expect_err("no wallet"),
+        );
+        assert!(
+            error
+                .to_string()
+                .contains("Requested wallet does not exist"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn every_failure_of_a_call_that_carries_the_input_leaves_no_trace() {
+        use crate::test_support::PUBLISHED_KEYS;
+        for key in PUBLISHED_KEYS {
+            for typed in typed_shapes(key) {
+                let descriptor = format!("wpkh({typed}/0/*)");
+                let calls = [
+                    ("getdescriptorinfo", vec![json!(descriptor)]),
+                    ("deriveaddresses", vec![json!(descriptor), json!([0, 0])]),
+                    (
+                        "importdescriptors",
+                        vec![json!([{ "desc": descriptor, "timestamp": 0, "range": [[0, 1]] }])],
+                    ),
+                ];
+                for mode in 0..8 {
+                    let rpc = echoing(mode);
+                    for (method, params) in &calls {
+                        let error = AnalysisError::from(
+                            rpc.call_rpc::<std::collections::BTreeMap<String, Value>>(
+                                None,
+                                method,
+                                params.clone(),
+                            )
+                            .expect_err("the echo is no answer"),
+                        );
+                        for text in [error.to_string(), format!("{error:?}")] {
+                            assert_no_trace(&text, key, &typed);
+                            // No part of the reply is quoted, only the call and its status.
+                            for body in ["<html", "jsonrpc", "stealth-rust", "params"] {
+                                assert!(!text.contains(body), "{body:?} in {text}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn every_message_a_failure_of_such_a_call_holds_is_scrubbed_too() {
+        // What is left once the body and serde's text are out, such as the transport's
+        // reason, goes through the scrubber as well.
+        let inputs = vec!["wpkh(Kx9qWz3pLm7v/0/*)".to_owned()];
+        let echoed = "the call Kx9qWz3pLm7v failed";
+        for error in [
+            AnalysisError::transport(echoed),
+            AnalysisError::auth(echoed),
+            AnalysisError::node_busy(echoed, None),
+            AnalysisError::unexpected_reply(echoed),
+            AnalysisError::rpc_forbidden("getdescriptorinfo", echoed),
+        ] {
+            let shown = format!("{:?}", super::scrubbed(error, &inputs));
+            assert!(!shown.contains("Kx9q"), "{shown}");
+            assert!(!shown.contains("Wz3p"), "{shown}");
+        }
+    }
+
+    #[test]
+    fn a_descriptor_the_node_quotes_back_leaves_no_trace_at_any_stage() {
+        use crate::test_support::{serve_node, PUBLISHED_KEYS};
+        use stealth_model::gateway::{BlockchainGateway, ResolvedDescriptor};
+        for (code, key) in [-5, -1]
+            .into_iter()
+            .flat_map(|c| PUBLISHED_KEYS.map(|k| (c, k)))
+        {
+            for typed in typed_shapes(key) {
+                let descriptor = format!("wpkh({typed}/0/*)");
+                let echo = descriptor.clone();
+                let key_echo = typed.clone();
+                let rpc = serve_node(move |method| {
+                    let message = match method {
+                        "getdescriptorinfo" => {
+                            format!("'{echo}' is not a valid descriptor function")
+                        }
+                        _ => format!("wpkh(): key {key_echo} is not valid in {echo}"),
+                    };
+                    let error = json!({ "code": code, "message": message });
+                    (
+                        "500 Internal Server Error",
+                        json!({ "result": null, "error": error }).to_string(),
+                    )
+                });
+                let resolved = ResolvedDescriptor {
+                    desc: descriptor.clone(),
+                    internal: false,
+                    active: false,
+                    range_end: 0,
+                };
+                let errors = [
+                    rpc.normalize_descriptor(&descriptor).expect_err("refused"),
+                    rpc.derive_addresses(&resolved).expect_err("refused"),
+                ];
+                for error in errors {
+                    for text in [error.to_string(), format!("{error:?}")] {
+                        assert_no_trace(&text, key, &typed);
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn a_long_reply_body_is_cut() {
         let body = "x".repeat(10_000);
@@ -1427,6 +1745,7 @@ mod tests {
             reqwest::StatusCode::BAD_GATEWAY,
             &body,
             "listunspent",
+            super::Detail::Full,
         ));
         // A status Core never answers with on its own is a reply that cannot be read.
         assert!(
@@ -1538,6 +1857,7 @@ mod tests {
                 reqwest::StatusCode::FORBIDDEN,
                 body,
                 "listunspent",
+                super::Detail::Full,
             ))
             .to_string()
         };

@@ -34,6 +34,15 @@ pub(crate) fn cookie_config(datadir: PathBuf, network: &str) -> BitcoinCoreConfi
         cookie_file: None,
     }
 }
+/// Published private keys, safe to embed: BIP-32 test vector 1's master key as
+/// xprv and as tprv, the same key as a testnet WIF, and the Bitcoin wiki's WIF example.
+pub(crate) const PUBLISHED_KEYS: [&str; 4] = [
+    "xprv9s21ZrQH143K3QTDL4LXw2F7HEK3wJUD2nW2nRk4stbPy6cq3jPPqjiChkVvvNKmPGJxWUtg6LnF5kejMRNNU3TGtRBeJgk33yuGBxrMPHi",
+    "tprv8ZgxMBicQKsPeDgjzdC36fs6bMjGApWDNLR9erAXMs5skhMv36j9MV5ecvfavji5khqjWaWSFhN3YcCUUdiKH6isR4Pwy3U5y5egddBr16m",
+    "cVPXTF2TnozE1PenpP3x9huctiATZmp27T9Ue1d8nqLSExoPwfN5",
+    "5HueCGU8rMjxEXxiPuD5BDku4MkFqeZyd4dZ1jvhTVqvbTLvyTJ",
+];
+
 pub(crate) const TXID: &str = "4a5e1e4baab89f3a32518a88c31bc87f618f76673e2cc77ab2127b7afdeda33b";
 pub(crate) const ADDR: &str = "bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080";
 

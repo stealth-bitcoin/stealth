@@ -137,8 +137,8 @@ println!("clean: {}", report.summary.clean);
   without one, as a node without `-txindex` cannot look a confirmed
   transaction up: its reason is `Pruned` on a pruned node, which cannot run
   `-txindex`, and `NoTxindex` on any other. A rescan aborted on the node is
-  `Cancelled`. Messages name the call and never carry the credentials or a
-  cookie path.
+  `Cancelled`. Messages name the call and never carry the credentials, a
+  cookie path or the text of a descriptor.
 - For robust transaction lookups beyond wallet-only data, running `bitcoind`
   with `txindex=1` is recommended.
 

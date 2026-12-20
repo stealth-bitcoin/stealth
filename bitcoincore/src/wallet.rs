@@ -17,12 +17,17 @@ use stealth_model::progress::{ScanPhase, ScanProgress};
 use crate::rpc::{
     history_unavailable, import_call_error, BitcoinCoreRpc, RESCAN_BLOCKS_MISSING, RPC_MISC_ERROR,
 };
+use crate::scrub::{refused_by, without_inputs};
 
 impl BitcoinCoreRpc {
     /// A failed import is unserved history only when Core says the rescan
     /// hit blocks it does not have (pruned, or an assumeutxo background sync
     /// still running); corruption or any other import error fails the scan.
-    fn check_imports(results: &[ImportResult]) -> Result<(), AnalysisError> {
+    /// Core's messages quote the descriptors, so their text is taken out.
+    fn check_imports(
+        results: &[ImportResult],
+        descriptors: &[ResolvedDescriptor],
+    ) -> Result<(), AnalysisError> {
         if results.iter().all(|result| result.success) {
             return Ok(());
         }
@@ -31,9 +36,13 @@ impl BitcoinCoreRpc {
             .filter(|result| !result.success)
             .filter_map(|result| result.error.as_ref())
             .collect();
+        let inputs: Vec<String> = descriptors.iter().map(|d| d.desc.clone()).collect();
         let messages = failures
             .iter()
-            .map(|error| error.message.as_str())
+            .map(|error| {
+                without_inputs(&error.message, &inputs)
+                    .unwrap_or_else(|| refused_by("importdescriptors").to_owned())
+            })
             .collect::<Vec<_>>()
             .join("; ");
         let all_unservable = !failures.is_empty()
@@ -199,10 +208,16 @@ impl BitcoinCoreRpc {
             params.push(json!([0, 0]));
         }
         let addresses: Vec<String> = self.call(None, "deriveaddresses", params)?;
-        addresses
+        let first = addresses
             .into_iter()
             .next()
-            .ok_or_else(|| AnalysisError::unexpected_reply("descriptor derives no address"))
+            .ok_or_else(|| AnalysisError::unexpected_reply("descriptor derives no address"))?;
+        // Sent on to setlabel and getaddressinfo, so it must be an address, not whatever a
+        // server that is not Core echoed back.
+        first
+            .parse::<bitcoin::Address<bitcoin::address::NetworkUnchecked>>()
+            .map(|_| first.clone())
+            .map_err(|_| AnalysisError::unexpected_reply(crate::gateway::NOT_AN_ADDRESS))
     }
 
     // Import the descriptors into an already-created wallet, forwarding
@@ -251,7 +266,7 @@ impl BitcoinCoreRpc {
         if let Some(sink) = sink {
             sink.set_phase(ScanPhase::LoadingHistory);
         }
-        Self::check_imports(&import_results)
+        Self::check_imports(&import_results, descriptors)
     }
 
     // unloadwallet fails while a rescan is running, so the guard aborts first.
@@ -530,7 +545,7 @@ mod tests {
                 stealth_model::error::HistoryUnavailableReason::AssumeUtxo,
             ),
         ] {
-            match BitcoinCoreRpc::check_imports(&[rescan_failure(suffix)]) {
+            match BitcoinCoreRpc::check_imports(&[rescan_failure(suffix)], &[]) {
                 Err(AnalysisError::HistoryUnavailable {
                     reason, message, ..
                 }) => {
@@ -547,7 +562,7 @@ mod tests {
 
     #[test]
     fn a_rescan_failure_from_corruption_fails_the_scan() {
-        match BitcoinCoreRpc::check_imports(&[rescan_failure(CORRUPTION)]) {
+        match BitcoinCoreRpc::check_imports(&[rescan_failure(CORRUPTION)], &[]) {
             Err(AnalysisError::Rpc {
                 method,
                 code: -1,
@@ -567,10 +582,10 @@ mod tests {
     #[test]
     fn other_import_errors_fail_the_scan_with_their_message() {
         for code in [-4, -5, -8] {
-            let result = BitcoinCoreRpc::check_imports(&[
-                rescan_failure(PRUNED),
-                import(code, "bad descriptor"),
-            ]);
+            let result = BitcoinCoreRpc::check_imports(
+                &[rescan_failure(PRUNED), import(code, "bad descriptor")],
+                &[],
+            );
             // The first failure's code is the rescan's -1; the message keeps both.
             match result {
                 Err(AnalysisError::Rpc {
@@ -588,9 +603,39 @@ mod tests {
     }
 
     #[test]
+    fn an_import_error_that_quotes_the_descriptor_leaves_no_key_in_the_error() {
+        use crate::test_support::PUBLISHED_KEYS;
+        for key in PUBLISHED_KEYS {
+            let chars: Vec<char> = key.chars().collect();
+            let groups: Vec<String> = chars.chunks(3).map(|g| g.iter().collect()).collect();
+            for typed in [key.to_owned(), groups.join(" "), groups.join("-")] {
+                let desc = format!("wpkh({typed}/0/*)");
+                let refused = import(-5, &format!("Invalid descriptor {desc}, key {typed}"));
+                let descriptor = ResolvedDescriptor {
+                    desc,
+                    internal: false,
+                    active: false,
+                    range_end: 0,
+                };
+                let error =
+                    BitcoinCoreRpc::check_imports(&[refused], &[descriptor]).expect_err("refused");
+                for text in [error.to_string(), format!("{error:?}")] {
+                    for source in [key, typed.as_str()] {
+                        let chars: Vec<char> = source.chars().collect();
+                        for window in chars.windows(4) {
+                            let window: String = window.iter().collect();
+                            assert!(!text.contains(&window), "{window:?} in {text}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn successful_imports_pass() {
         let ok: super::ImportResult = serde_json::from_value(json!({ "success": true })).unwrap();
-        assert!(BitcoinCoreRpc::check_imports(&[ok]).is_ok());
+        assert!(BitcoinCoreRpc::check_imports(&[ok], &[]).is_ok());
     }
 
     #[test]
@@ -630,11 +675,38 @@ mod tests {
         ] {
             assert!(
                 matches!(
-                    BitcoinCoreRpc::check_imports(&[result]),
+                    BitcoinCoreRpc::check_imports(&[result], &[]),
                     Err(AnalysisError::Rpc { .. })
                 ),
                 "must fail the scan"
             );
+        }
+    }
+
+    #[test]
+    fn a_marker_that_is_not_an_address_is_never_quoted_or_sent_on() {
+        use crate::test_support::PUBLISHED_KEYS;
+        let key = PUBLISHED_KEYS[0];
+        let desc = format!("wpkh({key}/0/*)");
+        let rpc = crate::test_support::answering_node(vec![("deriveaddresses", json!([desc]))]);
+        let descriptor = ResolvedDescriptor {
+            desc: desc.clone(),
+            internal: false,
+            active: false,
+            range_end: 0,
+        };
+        let error = rpc
+            .marker_address(&[descriptor])
+            .expect_err("not an address");
+        assert!(
+            matches!(error, AnalysisError::UnexpectedReply { .. }),
+            "{error:?}"
+        );
+        let shown = format!("{error} {error:?}");
+        let chars: Vec<char> = key.chars().collect();
+        for window in chars.windows(4) {
+            let window: String = window.iter().collect();
+            assert!(!shown.contains(&window), "{window:?} in {shown}");
         }
     }
 
@@ -664,7 +736,7 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(
-            BitcoinCoreRpc::check_imports(&[failure]),
+            BitcoinCoreRpc::check_imports(&[failure], &[]),
             Err(AnalysisError::unexpected_reply(
                 "importdescriptors: no code here"
             ))

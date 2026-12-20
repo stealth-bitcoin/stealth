@@ -527,7 +527,22 @@ fn parse_scan_args(args: &[String]) -> Result<ScanOpts, String> {
 fn read_json<T: serde::de::DeserializeOwned>(path: &PathBuf) -> Result<T, String> {
     let content =
         fs::read_to_string(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-    serde_json::from_str(&content).map_err(|e| format!("invalid JSON in {}: {e}", path.display()))
+    serde_json::from_str(&content).map_err(|e| {
+        // serde quotes the value it could not read, which may be a descriptor with a key.
+        let what = match e.classify() {
+            serde_json::error::Category::Data => "not the expected shape",
+            serde_json::error::Category::Eof => "the JSON ends early",
+            serde_json::error::Category::Syntax | serde_json::error::Category::Io => {
+                "not valid JSON"
+            }
+        };
+        format!(
+            "invalid JSON in {} at line {}, column {}: {what}",
+            path.display(),
+            e.line(),
+            e.column()
+        )
+    })
 }
 
 fn take_value(args: &[String], i: &mut usize, flag: &str) -> Result<String, String> {
