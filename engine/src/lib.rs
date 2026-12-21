@@ -15,6 +15,80 @@
 //! Results are returned as a structured [`Report`] that can be serialised
 //! to JSON.
 //!
+//! ## A minimal scan
+//!
+//! The gateway is where the engine reads the wallet's history. The
+//! `stealth-bitcoincore` crate provides one backed by a Bitcoin Core node;
+//! the one below, hidden in this example, answers from memory with an empty
+//! wallet.
+//!
+//! ```
+//! # use std::collections::{HashMap, HashSet};
+//! # use bitcoin::address::NetworkUnchecked;
+//! # use bitcoin::{Address, OutPoint, Txid};
+//! # use stealth_engine::error::AnalysisError;
+//! # use stealth_engine::gateway::{
+//! #     BlockchainGateway, DecodedTransaction, ResolvedDescriptor, UtxoSetResults, WalletHistory,
+//! # };
+//! # use stealth_engine::engine::HistoryLimit;
+//! # struct MemoryGateway(WalletHistory);
+//! # impl BlockchainGateway for MemoryGateway {
+//! #     fn normalize_descriptor(&self, descriptor: &str) -> Result<Vec<String>, AnalysisError> {
+//! #         Ok(vec![descriptor.to_owned()])
+//! #     }
+//! #     fn derive_addresses(
+//! #         &self,
+//! #         _: &ResolvedDescriptor,
+//! #     ) -> Result<Vec<Address<NetworkUnchecked>>, AnalysisError> {
+//! #         Ok(Vec::new())
+//! #     }
+//! #     fn scan_descriptors(
+//! #         &self,
+//! #         _: &[ResolvedDescriptor],
+//! #         _: bool,
+//! #         _: &HistoryLimit,
+//! #     ) -> Result<WalletHistory, AnalysisError> {
+//! #         Ok(self.0.clone())
+//! #     }
+//! #     fn list_wallet_descriptors(&self, _: &str) -> Result<Vec<ResolvedDescriptor>, AnalysisError> {
+//! #         Ok(Vec::new())
+//! #     }
+//! #     fn scan_wallet(&self, _: &str) -> Result<WalletHistory, AnalysisError> {
+//! #         Ok(self.0.clone())
+//! #     }
+//! #     fn known_wallet_txids(&self, _: &[String]) -> Result<HashSet<Txid>, AnalysisError> {
+//! #         Ok(HashSet::new())
+//! #     }
+//! #     fn get_transaction(&self, txid: Txid) -> Result<DecodedTransaction, AnalysisError> {
+//! #         self.0.transactions.get(&txid).cloned().ok_or_else(|| AnalysisError::TransactionNotFound(txid.to_string()))
+//! #     }
+//! #     fn outputs_in_utxo_set(&self, outpoints: &[OutPoint]) -> Result<UtxoSetResults, AnalysisError> {
+//! #         Ok(outpoints.iter().map(|outpoint| (*outpoint, Ok(false))).collect())
+//! #     }
+//! # }
+//! # let gateway = MemoryGateway(WalletHistory {
+//! #     wallet_txs: Vec::new(),
+//! #     utxos: Vec::new(),
+//! #     transactions: HashMap::new(),
+//! #     internal_addresses: HashSet::new(),
+//! #     derived_addresses: HashSet::new(),
+//! #     ranged_addresses: HashSet::new(),
+//! #     left_out: Default::default(),
+//! #     used_past_derived_range: false,
+//! # });
+//! use stealth_engine::engine::{AnalysisEngine, EngineSettings, ScanTarget};
+//! use stealth_engine::types::Report;
+//!
+//! let engine = AnalysisEngine::new(&gateway, EngineSettings::default());
+//! let descriptor = "wpkh([d34db33f/84h/0h/0h]xpub6DJ2dNUysrn5Vt36jH2KLBT2i1auw1tTSSomg8PhqNiUtx8QX2SvC9nrHu81fT41fvDUnhMjEzQgXnQjKEu3oaqMSzhSrHMxyyoEAmUHQbY/0/*)";
+//! let report: Report = engine.analyze(ScanTarget::Descriptor(descriptor.to_owned()))?;
+//! for finding in &report.findings {
+//!     println!("{}: {}", finding.severity, finding.vulnerability_type);
+//! }
+//! # assert!(report.findings.is_empty());
+//! # Ok::<(), AnalysisError>(())
+//! ```
+//!
 //! ## Detected vulnerabilities
 //!
 //! | # | Vulnerability | Default severity |

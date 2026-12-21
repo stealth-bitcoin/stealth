@@ -6,6 +6,7 @@
 #     takes its lints from there (`[lints]` with only `workspace = true`);
 #   - no crate writes a dependency with a path of its own, and a dependency on
 #     a crate of the workspace is `{ workspace = true }`;
+#   - every crate has a LICENSE file, and lists it when it has an include list;
 #   - every dependency on a crate of the workspace resolves to that crate's
 #     directory and carries the workspace's version, which `cargo package`
 #     needs.
@@ -52,6 +53,12 @@ def dependency_tables(manifest):
 for package in sorted(packages, key=lambda p: p["name"]):
     name = package["name"]
     manifest = tomllib.loads(Path(package["manifest_path"]).read_text())
+    # The licence asks for its text to go with every copy, so each crate ships it.
+    if not (Path(package["manifest_path"]).parent / "LICENSE").is_file():
+        failures.append(f"{name}: has no LICENSE file to ship")
+    include = manifest.get("package", {}).get("include")
+    if include is not None and "/LICENSE" not in include:
+        failures.append(f"{name}: include leaves out /LICENSE")
     if manifest.get("lints") != {"workspace": True}:
         failures.append(f"{name}: take the lints from the workspace ([lints] workspace = true)")
     for kind, table in dependency_tables(manifest):

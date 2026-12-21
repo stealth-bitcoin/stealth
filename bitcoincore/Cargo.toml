@@ -7,6 +7,12 @@ license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
 description = "Bitcoin Core RPC gateway for stealth-engine"
+documentation = "https://docs.rs/stealth-bitcoincore"
+readme = "README.md"
+keywords = ["bitcoin", "privacy", "bitcoin-core", "rpc"]
+categories = ["cryptography::cryptocurrencies", "api-bindings"]
+# Source, readme and licence only: nothing else in the directory ships.
+include = ["/src", "/README.md", "/LICENSE"]
 
 [dependencies]
 bitcoin = { workspace = true }

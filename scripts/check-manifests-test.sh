@@ -14,6 +14,9 @@ make_workspace() {
   rm -rf "$WORK/ws"
   mkdir -p "$WORK/ws/a/src" "$WORK/ws/b/src" "$WORK/ws/b/tests"
   touch "$WORK/ws/a/src/lib.rs" "$WORK/ws/b/src/lib.rs" "$WORK/ws/b/tests/main.rs"
+  echo licence >"$WORK/ws/LICENSE"
+  ln -s ../LICENSE "$WORK/ws/a/LICENSE"
+  ln -s ../LICENSE "$WORK/ws/b/LICENSE"
   cat >"$WORK/ws/Cargo.toml" <<'TOML'
 [workspace]
 members = ["a", "b"]
@@ -44,11 +47,13 @@ TOML
 }
 
 # check <ok|fail> <what the report must say, empty for ok> <description> <file under the
-# workspace> <sed script, or append:<text>>
+# workspace> <sed script, append:<text>, or remove>
 check() {
   local want=$1 says=$2 what=$3 file=$4 edit=$5 got
   make_workspace
-  if [[ $edit == append:* ]]; then
+  if [[ $edit == remove ]]; then
+    rm "$WORK/ws/$file"
+  elif [[ $edit == append:* ]]; then
     printf '%b\n' "${edit#append:}" >>"$WORK/ws/$file"
   elif [[ -n $edit ]]; then
     sed -i "$edit" "$WORK/ws/$file"
@@ -102,5 +107,10 @@ check fail 'must set missing_debug_implementations = "deny"' 'the workspace lint
   Cargo.toml 's/^missing_debug_implementations = .*/missing_debug_implementations = "warn"/'
 check fail 'must set missing_debug_implementations = "deny"' 'the workspace lint is gone' \
   Cargo.toml '/^missing_debug_implementations/d'
+check ok '' 'an include list with the licence' a/Cargo.toml \
+  's/^edition.workspace = true$/edition.workspace = true\ninclude = ["\/src", "\/LICENSE"]/'
+check fail 'ws-a: has no LICENSE file to ship' 'a crate without a licence file' a/LICENSE remove
+check fail 'ws-a: include leaves out /LICENSE' 'an include list without the licence' a/Cargo.toml \
+  's/^edition.workspace = true$/edition.workspace = true\ninclude = ["\/src"]/'
 
 exit "$FAILED"

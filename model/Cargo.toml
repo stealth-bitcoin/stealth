@@ -6,9 +6,13 @@ authors.workspace = true
 license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
-description = "Domain model types for Stealth wallet privacy analysis"
+description = "Types shared by the Stealth crates: reports, findings, scan settings and the gateway trait"
+documentation = "https://docs.rs/stealth-model"
+readme = "README.md"
+keywords = ["bitcoin", "privacy", "wallet", "utxo"]
 categories = ["cryptography::cryptocurrencies"]
-keywords = ["bitcoin", "privacy", "utxo"]
+# Source, readme and licence only: nothing else in the directory ships.
+include = ["/src", "/README.md", "/LICENSE"]
 
 [dependencies]
 serde = { workspace = true }
