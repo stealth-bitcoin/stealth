@@ -50,6 +50,21 @@ jobs:
 
       - run: cargo test --workspace
 
+  package:
+    name: cargo package
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      # Packages every crate as it would be published and builds each from its
+      # package. The crates of the workspace come from the packages of this same
+      # run, even where crates.io has the same version: this proves the packages
+      # build together, not that a crate builds against what is published.
+      - run: cargo package --workspace
+      - run: scripts/check-packages-test.sh
+      - run: scripts/check-packages.sh
+
   commits:
     name: commit messages
     if: github.event_name == 'pull_request'
