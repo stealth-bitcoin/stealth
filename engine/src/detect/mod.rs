@@ -10,13 +10,16 @@ use crate::graph::TxGraph;
 use crate::types::*;
 
 mod address_reuse;
-mod behavior;
 mod change;
 mod coinjoin;
 mod dust;
+mod fingerprint;
 mod linkage;
+mod lookback;
 mod origins;
 mod payjoin;
+mod peel_chain;
+mod script_type;
 mod signatures;
 
 #[cfg(test)]
