@@ -438,15 +438,18 @@ impl Piece {
                 b.external_tx(inputs, &[(a, 1_500_000 - FEE)]);
             }
             Piece::SpendSameChain => {
-                // A self-payment and its change, two outputs of one own transaction,
-                // spent together: one funding chain. A neutral piece; the same-chain
+                // A self-payment and its change, two outputs of one own transaction at
+                // two own addresses, spent together: the co-spend is the CIOH leak, and
+                // one funding chain is no CLUSTER_MERGE (the oracle flags one if it
+                // appears). The same-address shape is SpendSameAddress; the same-chain
                 // regression is SpendSameAddressHop.
                 let z = b.own();
                 let coin = b.receive(&z, 1_300_000);
                 let (w1, w2) = (b.own(), b.own_change());
                 let (_, outs) = b.spend(&[coin], &[(w1, 800_000), (w2, 490_000)]);
                 let payee = b.external();
-                b.spend(&outs, &[(payee, 1_290_000 - FEE)]);
+                let (s, _) = b.spend(&outs, &[(payee, 1_290_000 - FEE)]);
+                b.expect(finding(VulnerabilityType::Cioh, Where::Tx(s)));
             }
             Piece::SpendSameAddressHop => {
                 // The mainnet shape of the cluster-merge same-chain repro, tx dfa822be...:
