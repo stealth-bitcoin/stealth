@@ -154,6 +154,16 @@ impl TxGraph {
             if n_out < batch_threshold || (!labelled && self.coinjoin_shaped(txid)) {
                 continue;
             }
+            let unique_addr_count = recipients
+                .iter()
+                .map(|o| &o.address)
+                .collect::<HashSet<_>>()
+                .len();
+            let many_recipients = unique_addr_count >= batch_threshold;
+            // A batch pays many customers: few addresses is a split or a spray, unless labelled.
+            if !many_recipients && !labelled {
+                continue;
+            }
 
             let our_inputs: Vec<_> = input_addrs
                 .iter()
@@ -178,60 +188,58 @@ impl TxGraph {
                 continue;
             }
 
-            let mut signals = vec![format!("High output count: {}", n_out)];
-
-            let unique_addr_count = recipients
-                .iter()
-                .map(|o| &o.address)
-                .collect::<HashSet<_>>()
-                .len();
-            if unique_addr_count >= batch_threshold {
-                signals.push(format!("{} unique recipient addresses", unique_addr_count));
-            }
-
             // Input-value to median-output-value ratio heuristic.
-            let total_input: Amount = input_addrs.iter().map(|ia| ia.value).sum();
-            let mut output_values: Vec<u64> = recipients.iter().map(|o| o.value.to_sat()).collect();
-            output_values.sort_unstable();
-            if !output_values.is_empty() {
-                let median = output_values[output_values.len() / 2];
-                if median > 0 && total_input.to_sat() > 10 * median {
-                    signals.push(format!(
+            let total_input = input_addrs
+                .iter()
+                .map(|ia| ia.value)
+                .sum::<Amount>()
+                .to_sat();
+            let output_values: Vec<u64> = {
+                let mut values: Vec<u64> = recipients.iter().map(|o| o.value.to_sat()).collect();
+                values.sort_unstable();
+                values
+            };
+            let fan_out = output_values
+                .get(output_values.len() / 2)
+                .filter(|&&median| median > 0 && total_input > 10 * median)
+                .map(|median| {
+                    format!(
                         "Input/median-output ratio: {}x (exchange-like fan-out)",
-                        total_input.to_sat() / median
-                    ));
-                }
-            }
-
-            if let Some(exchange_txids) = known_exchange_txids {
-                if exchange_txids.contains(txid) {
-                    signals.push("TX matches known exchange wallet history".into());
-                }
-            }
-
-            if signals.len() >= 2 {
-                findings.push(Finding {
-                    vulnerability_type: VulnerabilityType::ExchangeOrigin,
-                    severity: Severity::Medium,
-                    description: format!(
-                        "TX {} looks like an exchange batch withdrawal ({} signal(s))",
-                        txid,
-                        signals.len()
-                    ),
-                    details: Some(json!({
-                        "txid": txid,
-                        "signals": signals,
-                        "received_outputs": our_outputs.iter().map(|o| {
-                            json!({"address": o.address.assume_checked_ref().to_string(), "sats": o.value.to_sat()})
-                        }).collect::<Vec<_>>(),
-                    })),
-                    correction: Some(
-                        "Withdraw via Lightning Network to avoid the exchange-origin fingerprint. \
-                         After withdrawal, pass the UTXO through a CoinJoin."
-                            .into(),
-                    ),
+                        total_input / median
+                    )
                 });
-            }
+
+            // Many recipients or the user's label is a second signal, so the tx is reported.
+            let signals: Vec<String> = std::iter::once(format!("High output count: {n_out}"))
+                .chain(
+                    many_recipients
+                        .then(|| format!("{unique_addr_count} unique recipient addresses")),
+                )
+                .chain(fan_out)
+                .chain(labelled.then(|| "TX matches known exchange wallet history".to_owned()))
+                .collect();
+
+            findings.push(Finding {
+                vulnerability_type: VulnerabilityType::ExchangeOrigin,
+                severity: Severity::Medium,
+                description: format!(
+                    "TX {} looks like an exchange batch withdrawal ({} signal(s))",
+                    txid,
+                    signals.len()
+                ),
+                details: Some(json!({
+                    "txid": txid,
+                    "signals": signals,
+                    "received_outputs": our_outputs.iter().map(|o| {
+                        json!({"address": o.address.assume_checked_ref().to_string(), "sats": o.value.to_sat()})
+                    }).collect::<Vec<_>>(),
+                })),
+                correction: Some(
+                    "Withdraw via Lightning Network to avoid the exchange-origin fingerprint. \
+                     After withdrawal, pass the UTXO through a CoinJoin."
+                        .into(),
+                ),
+            });
         }
     }
 

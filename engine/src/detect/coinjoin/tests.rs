@@ -561,6 +561,157 @@ fn an_equal_batch_from_two_addresses_still_looks_like_an_exchange_withdrawal() {
     assert_eq!(findings.len(), 1, "{findings:?}");
 }
 
+/// The exchange-origin findings for a stranger's coin of `input_sats` at `wpkh(201)`
+/// paying `outputs`, the user at `wpkh(11)`; the user labelled the tx as an exchange
+/// withdrawal when `labelled`.
+fn fan_out(input_sats: u64, outputs: &[(&Addr, u64)], labelled: bool) -> Vec<Finding> {
+    fan_out_from(&[(&wpkh(201), input_sats)], outputs, labelled)
+}
+
+/// As [`fan_out`], with strangers' coins `inputs`.
+fn fan_out_from(inputs: &[(&Addr, u64)], outputs: &[(&Addr, u64)], labelled: bool) -> Vec<Finding> {
+    let mut c = chain_of(&[wpkh(11)]);
+    let tx = c.round(inputs, outputs);
+    let labels = HashSet::from([tx]);
+    let report = c.graph(false).detect_all(
+        &DetectorThresholds::default(),
+        None,
+        labelled.then_some(&labels),
+    );
+    report
+        .findings
+        .into_iter()
+        .chain(report.warnings)
+        .filter(|f| f.vulnerability_type == VulnerabilityType::ExchangeOrigin)
+        .collect()
+}
+
+/// The signals of the one finding in `findings`.
+fn signals_of(findings: &[Finding]) -> Vec<String> {
+    assert_eq!(findings.len(), 1, "{findings:?}");
+    serde_json::from_value(findings[0].details.as_ref().expect("details")["signals"].clone())
+        .expect("signals")
+}
+
+#[test]
+fn a_fan_out_to_one_other_address_is_no_exchange_withdrawal_unless_labelled() {
+    // A stranger splits one coin into nine outputs at a single address of theirs and pays
+    // the user one more: ten outputs, but only two recipients, so no batch of customers.
+    // The user's output is dust once (a dust spray aimed at one address) and a payment once.
+    let (user, hoard) = (wpkh(11), wpkh(211));
+    let spray = |ours: u64| -> Vec<(&Addr, u64)> {
+        std::iter::once((&user, ours))
+            .chain((1..10).map(|n| (&hoard, 20_000 + n)))
+            .collect()
+    };
+    for ours in [500, 100_000] {
+        let findings = fan_out(2_000_000, &spray(ours), false);
+        assert!(findings.is_empty(), "{ours} sats: {findings:?}");
+    }
+    // The user's label wins over the shape, and claims no recipients the tx lacks.
+    let findings = fan_out(2_000_000, &spray(100_000), true);
+    assert_eq!(
+        signals_of(&findings),
+        [
+            "High output count: 10",
+            "Input/median-output ratio: 99x (exchange-like fan-out)",
+            "TX matches known exchange wallet history",
+        ]
+    );
+    assert!(
+        findings[0].description.ends_with("(3 signal(s))"),
+        "{}",
+        findings[0].description
+    );
+}
+
+#[test]
+fn four_distinct_recipients_are_no_exchange_batch_and_five_are() {
+    // Five recipient outputs each time, and seven small outputs back to the payer's own
+    // address: they neither count as recipients nor drag the median down to 1,000 sats.
+    let (user, payer) = (wpkh(11), wpkh(201));
+    let strangers: Vec<Addr> = (211..=214).map(wpkh).collect();
+    let back = std::iter::repeat_n((&payer, 1_000), 7);
+    let four: Vec<(&Addr, u64)> = std::iter::once((&user, 150_000))
+        .chain(strangers[..3].iter().map(|a| (a, 150_000)))
+        .chain([(&strangers[0], 150_000)])
+        .chain(back.clone())
+        .collect();
+    let findings = fan_out(1_000_000, &four, false);
+    assert!(findings.is_empty(), "{findings:?}");
+
+    let five: Vec<(&Addr, u64)> = std::iter::once((&user, 150_000))
+        .chain(strangers.iter().map(|a| (a, 150_000)))
+        .chain(back)
+        .collect();
+    assert_eq!(
+        signals_of(&fan_out(1_000_000, &five, false)),
+        ["High output count: 5", "5 unique recipient addresses"]
+    );
+}
+
+#[test]
+fn a_fan_out_to_ten_addresses_is_an_exchange_batch() {
+    let user = wpkh(11);
+    let strangers: Vec<Addr> = (211..=219).map(wpkh).collect();
+    let outputs: Vec<(&Addr, u64)> = std::iter::once((&user, 10_000))
+        .chain(strangers.iter().map(|a| (a, 10_000)))
+        .collect();
+    assert_eq!(
+        signals_of(&fan_out(1_000_000, &outputs, false)),
+        [
+            "High output count: 10",
+            "10 unique recipient addresses",
+            "Input/median-output ratio: 100x (exchange-like fan-out)",
+        ]
+    );
+}
+
+#[test]
+fn the_recipients_signal_counts_addresses_not_outputs() {
+    // Six outputs to five addresses, one stranger paid twice; 7x the median, no ratio.
+    let user = wpkh(11);
+    let strangers: Vec<Addr> = (211..=214).map(wpkh).collect();
+    let outputs: Vec<(&Addr, u64)> = std::iter::once((&user, 100_000))
+        .chain(strangers.iter().map(|a| (a, 100_000)))
+        .chain([(&strangers[0], 100_000)])
+        .collect();
+    assert_eq!(
+        signals_of(&fan_out(700_000, &outputs, false)),
+        ["High output count: 6", "5 unique recipient addresses"]
+    );
+}
+
+#[test]
+fn the_ratio_signal_needs_more_than_ten_times_the_median_of_all_inputs() {
+    // Six recipients listed out of order, so only the sorted fourth value, 80,000 sats, is
+    // the median; two strangers' coins of half the total each pay for them.
+    let user = wpkh(11);
+    let strangers: Vec<Addr> = (211..=215).map(wpkh).collect();
+    let values = [100_000, 20_000, 120_000, 60_000, 80_000, 40_000];
+    let outputs: Vec<(&Addr, u64)> = std::iter::once(&user)
+        .chain(&strangers)
+        .zip(values)
+        .collect();
+    let base = ["High output count: 6", "6 unique recipient addresses"];
+    for (total, ratio) in [
+        (760_000, None),
+        (800_000, None),
+        (
+            840_000,
+            Some("Input/median-output ratio: 10x (exchange-like fan-out)"),
+        ),
+    ] {
+        let inputs = [(&wpkh(201), total / 2), (&wpkh(202), total / 2)];
+        let expected: Vec<&str> = base.into_iter().chain(ratio).collect();
+        assert_eq!(
+            signals_of(&fan_out_from(&inputs, &outputs, false)),
+            expected,
+            "{total} sats in"
+        );
+    }
+}
+
 #[test]
 fn a_coinbase_paying_many_addresses_is_no_exchange_withdrawal_unless_labelled() {
     // A pool paying miners from its coinbase fans out like a batch withdrawal, but it is a

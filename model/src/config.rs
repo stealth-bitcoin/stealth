@@ -37,6 +37,10 @@ pub struct DetectorThresholds {
     pub consolidation_max_outputs: usize,
     pub utxo_age_spread_blocks: u32,
     pub dormant_utxo_blocks: u32,
+    /// Least number of recipient outputs, and of distinct recipient addresses, for
+    /// a transaction to read as an exchange batch withdrawal; outputs back to an
+    /// input address are not recipients. The distinct-address minimum does not
+    /// apply to a transaction the user labelled as an exchange's.
     pub exchange_batch_min_outputs: usize,
     pub dust_attack_min_outputs: usize,
     pub dust_attack_min_dust_outputs: usize,

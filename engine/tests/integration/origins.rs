@@ -311,8 +311,8 @@ fn exchange_batch_output_count_skips_change_to_input_address() {
 
 #[test]
 fn exchange_batch_median_skips_outputs_to_input_address() {
-    // Four distinct recipients (one paid twice) at 150k sats, and seven small
-    // outputs back to the sender that would drag the median down to 1k sats.
+    // Five distinct recipients at 150k sats, and seven small outputs back to the
+    // sender that would drag the median down to 1k sats.
     let node = node();
     let da = node.client.new_address().unwrap();
     mine(&node, 110, &da);
@@ -320,13 +320,12 @@ fn exchange_batch_median_skips_outputs_to_input_address() {
     let alice = node.create_wallet("alice").unwrap();
     let (exchange, exchange_addr) = fund_sender(&node, &da, "exchange", 1_000_000);
 
-    let repeated = node.client.new_address().unwrap();
     let mut outputs = vec![
         (alice.new_address().unwrap(), 150_000),
         (node.client.new_address().unwrap(), 150_000),
         (node.client.new_address().unwrap(), 150_000),
-        (repeated.clone(), 150_000),
-        (repeated, 150_000),
+        (node.client.new_address().unwrap(), 150_000),
+        (node.client.new_address().unwrap(), 150_000),
     ];
     for _ in 0..7 {
         outputs.push((exchange_addr.clone(), 1_000));
@@ -335,10 +334,21 @@ fn exchange_batch_median_skips_outputs_to_input_address() {
     mine(&node, 1, &da);
 
     let report = scan_wallet(&gateway_for(&node), "alice");
+    let signals = report
+        .findings
+        .iter()
+        .find(|f| f.vulnerability_type == VulnerabilityType::ExchangeOrigin)
+        .and_then(|f| f.details.as_ref())
+        .map(|d| d["signals"].to_string())
+        .unwrap_or_default();
     assert!(
-        !has_finding(&report, VulnerabilityType::ExchangeOrigin),
-        "only the output count signal holds on the recipients: {:?}",
+        signals.contains("5 unique recipient addresses"),
+        "five distinct recipients is a batch: {:?}",
         report.findings
+    );
+    assert!(
+        !signals.contains("Input/median-output ratio"),
+        "a 1M-sat input is under ten times the recipients' 150k median: {signals}"
     );
 }
 
