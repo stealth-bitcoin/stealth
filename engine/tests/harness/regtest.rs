@@ -27,7 +27,7 @@ use serde_json::{json, Value};
 use stealth_bitcoincore::BitcoinCoreRpc;
 use stealth_engine::engine::{AnalysisEngine, EngineSettings, ScanTarget};
 use stealth_engine::gateway::DecodedTransaction;
-use stealth_engine::Report;
+use stealth_engine::types::Report;
 
 use crate::implications::MAP;
 use crate::oracle::judge;
@@ -1032,8 +1032,8 @@ const FEE_RATE_PATTERN: &str = "Very consistent fee rate";
 /// align, and a finding made of the fee rate alone is left out. A fingerprint with any
 /// other pattern is judged in full.
 pub fn judged(report: &Report) -> Report {
-    let fee_rate_only = |f: &stealth_engine::Finding| {
-        f.vulnerability_type == stealth_engine::VulnerabilityType::BehavioralFingerprint
+    let fee_rate_only = |f: &stealth_engine::types::Finding| {
+        f.vulnerability_type == stealth_engine::types::VulnerabilityType::BehavioralFingerprint
             && f.details
                 .as_ref()
                 .and_then(|d| d["patterns"].as_array())
@@ -1068,7 +1068,7 @@ mod tests {
         FEE_RATE_PATTERN,
     };
     use serde_json::json;
-    use stealth_engine::{Finding, Report, Severity, Stats, VulnerabilityType};
+    use stealth_engine::types::{Finding, Report, Severity, Stats, VulnerabilityType};
 
     /// A pid past any pid_max, so no process has it.
     const GONE: i32 = 2_000_000_000;
