@@ -1055,6 +1055,8 @@ fn thresholds() -> impl Strategy<Value = DetectorThresholds> {
             prop_oneof![4 => 0u32..10, 1 => any::<u32>()],
             prop_oneof![4 => 0u32..10, 1 => any::<u32>()],
         ),
+        // Unvalidated, so 0 and cuts out of order are tried too.
+        (small(), small()),
     )
         .prop_map(
             |(
@@ -1074,6 +1076,7 @@ fn thresholds() -> impl Strategy<Value = DetectorThresholds> {
                     low_ambiguity_cutoff,
                 ),
                 (peel_chain_max_hops, peel_chain_min_hops, peel_chain_critical_hops),
+                (many_signed_warning_min, many_signed_finding_min),
             )| DetectorThresholds {
                 dust,
                 strict_dust,
@@ -1093,6 +1096,8 @@ fn thresholds() -> impl Strategy<Value = DetectorThresholds> {
                 peel_chain_critical_hops,
                 peel_chain_ratio,
                 low_ambiguity_cutoff,
+                many_signed_warning_min,
+                many_signed_finding_min,
             },
         )
 }

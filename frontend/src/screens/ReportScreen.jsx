@@ -34,6 +34,7 @@ const GROUP_SUMMARIES = {
   DETERMINISTIC_LINK: (n) => `${n} transactions have guessable input→output links`,
   UNNECESSARY_INPUT: (n) => `${n} transactions include unnecessary inputs`,
   TOXIC_CHANGE: (n) => `${n} toxic change outputs were later merged`,
+  MANY_SIGNED_INPUTS: (n) => `${n} addresses with many coins spent`,
 }
 
 function groupSummary(type, count, noun) {

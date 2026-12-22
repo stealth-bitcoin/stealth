@@ -97,7 +97,7 @@ model/src/types.rs
 
 ## Vulnerabilities detected
 
-Stealth currently runs **16 detectors** in `stealth-engine`.
+Stealth currently runs **17 detectors** in `stealth-engine`.
 
 | #   | Type                     | Default severity | What it indicates                                      |
 | --- | ------------------------ | ---------------- | ------------------------------------------------------ |
@@ -117,6 +117,7 @@ Stealth currently runs **16 detectors** in `stealth-engine`.
 | 14  | `DETERMINISTIC_LINK`     | HIGH             | Deterministic input-output mapping                     |
 | 15  | `UNNECESSARY_INPUT`      | MEDIUM           | Extra inputs increasing CIOH exposure                  |
 | 16  | `TOXIC_CHANGE`           | LOW - HIGH (LOW only for a possible PayJoin received; MEDIUM only for possible ties in partial scans) | Toxic change consolidation patterns |
+| 17  | `MANY_SIGNED_INPUTS`     | HIGH (MEDIUM, as a warning, below the finding cut) | Many coins spent from one address of yours, each spend normally signed with the address's key or keys, and for a key hash address (P2PKH, P2WPKH) each one signed under the same key. The count measures exposure: each signature under one key is one more sample for anyone trying to recover that key from a flaw in the device or app that signed. If the signer gives away 8 bits of the secret number each signature uses (its nonce), 32 signatures are enough in theory; if 6 bits, 43 (256 divided by the bits). Published attacks needed more, and a worse flaw needs fewer: a study ([Harvesting Private Keys at Internet Scale](https://arxiv.org/abs/2612.18307)) found keys whose nonces had a 6-bit zero suffix "recoverable from about 52 signatures each". The warning cut of 32 and the finding cut of 43 are Stealth's choice, taken from those counts (`many_signed_warning_min` and `many_signed_finding_min` in `DetectorThresholds`, carried in the finding's details). A sound signer gives away nothing at any count, but such flaws have come to light only after the signatures were on the chain, and Stealth cannot tell which device or app signed. The count alone does not show that a key leaked; the fewer signatures a key has made, the less any flaw can cost. A warning leads with stopping the reuse; a finding leads with moving the account's coins to addresses whose keys have not signed before, a new seed or at least another account, since another script type of the same key keeps the count going. The coin count is exact under the same conditions as in finding 1, and otherwise a floor, at least that many, so such a scan may miss an address |
 
 A CoinJoin round is recognised by its shape: at least three outputs of one value, at least
 as many distinct input addresses as those equal outputs (every party brings a coin; a batch
@@ -166,6 +167,7 @@ for.
 | `DORMANT_UTXOS` | LOW              | Dormant/hoarded UTXO behavior                   |
 | `DIRECT_TAINT`  | HIGH             | Funds directly received from known risky source |
 | `DETERMINISTIC_LINK` | LOW              | Low ambiguity (input→output mapping largely guessable) without a fully deterministic link |
+| `MANY_SIGNED_INPUTS` | MEDIUM           | Coins spent from an address of yours at or above the warning cut and below the finding cut; see finding 17 |
 
 ## How to use the frontend
 

@@ -2,6 +2,8 @@ use std::collections::HashSet;
 
 use bitcoin::Amount;
 
+use crate::error::AnalysisError;
+
 /// Identifies a specific detector for enable/disable configuration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DetectorId {
@@ -60,6 +62,33 @@ pub struct DetectorThresholds {
     /// triggers a deterministic-link warning. Transactions with
     /// `ambiguity >= low_ambiguity_cutoff` emit nothing.
     pub low_ambiguity_cutoff: f64,
+    /// Coins spent from one address from which it gets a many-signed-inputs warning. Each
+    /// signature under one key is one more sample for anyone trying to recover that key from a
+    /// flaw in the signer that gives away bits of each signature's nonce. Both default cuts are
+    /// Stealth's choice, taken from the fewest signatures enough in theory when `b` bits of
+    /// every nonce are given away, 256 divided by `b` and rounded up: 32 for 8 bits, the
+    /// warning, and 43 for 6 bits, the finding. Published attacks needed more, and a worse flaw
+    /// needs fewer: "Harvesting Private Keys at Internet Scale" (Umezulike et al., NDSS 2027,
+    /// <https://arxiv.org/abs/2612.18307>) found Taproot keys whose nonces had a 6-bit zero
+    /// suffix "recoverable from about 52 signatures each". The count alone does not show a leak.
+    pub many_signed_warning_min: usize,
+    /// Coins spent from one address from which the warning becomes a finding.
+    pub many_signed_finding_min: usize,
+}
+
+impl DetectorThresholds {
+    /// Fails on cuts that cannot hold together: the warning must be at least 1 and below the
+    /// finding.
+    pub fn validate(&self) -> Result<(), AnalysisError> {
+        let (warning, finding) = (self.many_signed_warning_min, self.many_signed_finding_min);
+        if warning == 0 || warning >= finding {
+            return Err(AnalysisError::InvalidThresholds(format!(
+                "many_signed_warning_min ({warning}) must be above 0 and below \
+                 many_signed_finding_min ({finding})"
+            )));
+        }
+        Ok(())
+    }
 }
 
 impl Default for DetectorThresholds {
@@ -83,6 +112,9 @@ impl Default for DetectorThresholds {
             peel_chain_critical_hops: 4,
             peel_chain_ratio: 0.3,
             low_ambiguity_cutoff: 0.4,
+            // 256 divided by 8 and by 6 known nonce bits, rounded up; see the fields.
+            many_signed_warning_min: 32,
+            many_signed_finding_min: 43,
         }
     }
 }
@@ -126,6 +158,44 @@ impl Default for AnalysisConfig {
                 DetectorId::ToxicChange,
             ]),
             max_ancestor_depth: 2,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::DetectorThresholds;
+
+    #[test]
+    fn the_default_cuts_are_the_floors_for_8_and_6_known_nonce_bits() {
+        let defaults = DetectorThresholds::default();
+        assert_eq!(defaults.many_signed_warning_min, 256usize.div_ceil(8));
+        assert_eq!(defaults.many_signed_finding_min, 256usize.div_ceil(6));
+        assert!(defaults.validate().is_ok());
+    }
+
+    #[test]
+    fn the_many_signed_warning_must_be_at_least_1_and_below_the_finding() {
+        let with = |warning, finding| DetectorThresholds {
+            many_signed_warning_min: warning,
+            many_signed_finding_min: finding,
+            ..DetectorThresholds::default()
+        };
+        for (warning, finding, valid) in [
+            (32, 43, true),
+            (42, 43, true),
+            (1, 2, true),
+            (43, 43, false),
+            (44, 43, false),
+            (0, 43, false),
+            (0, 0, false),
+            (1, 1, false),
+        ] {
+            assert_eq!(
+                with(warning, finding).validate().is_ok(),
+                valid,
+                "{warning}, {finding}"
+            );
         }
     }
 }

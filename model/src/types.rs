@@ -131,6 +131,8 @@ pub enum VulnerabilityType {
     DeterministicLink,
     UnnecessaryInput,
     ToxicChange,
+    /// Many coins spent from one address, each spend normally signed with its key or keys.
+    ManySignedInputs,
 }
 
 impl core::fmt::Display for VulnerabilityType {
@@ -155,6 +157,7 @@ impl core::fmt::Display for VulnerabilityType {
             Self::DeterministicLink => write!(f, "DETERMINISTIC_LINK"),
             Self::UnnecessaryInput => write!(f, "UNNECESSARY_INPUT"),
             Self::ToxicChange => write!(f, "TOXIC_CHANGE"),
+            Self::ManySignedInputs => write!(f, "MANY_SIGNED_INPUTS"),
         }
     }
 }
@@ -251,6 +254,70 @@ impl Report {
             findings,
             warnings,
             summary,
+        }
+    }
+}
+
+#[cfg(test)]
+mod vulnerability_type_tests {
+    use super::VulnerabilityType::{self, *};
+
+    /// Every variant. The match stops compiling when a variant is added: list it here too.
+    fn every_variant() -> Vec<VulnerabilityType> {
+        let all = vec![
+            AddressReuse,
+            Cioh,
+            Dust,
+            DustSpending,
+            ChangeDetection,
+            Consolidation,
+            ScriptTypeMixing,
+            ClusterMerge,
+            UtxoAgeSpread,
+            DormantUtxos,
+            ExchangeOrigin,
+            TaintedUtxoMerge,
+            DirectTaint,
+            BehavioralFingerprint,
+            DustAttack,
+            PeelChain,
+            DeterministicLink,
+            UnnecessaryInput,
+            ToxicChange,
+            ManySignedInputs,
+        ];
+        all.iter().for_each(|v| match v {
+            AddressReuse
+            | Cioh
+            | Dust
+            | DustSpending
+            | ChangeDetection
+            | Consolidation
+            | ScriptTypeMixing
+            | ClusterMerge
+            | UtxoAgeSpread
+            | DormantUtxos
+            | ExchangeOrigin
+            | TaintedUtxoMerge
+            | DirectTaint
+            | BehavioralFingerprint
+            | DustAttack
+            | PeelChain
+            | DeterministicLink
+            | UnnecessaryInput
+            | ToxicChange
+            | ManySignedInputs => {}
+        });
+        all
+    }
+
+    #[test]
+    fn every_type_has_one_name_in_json_and_in_text() {
+        for v in every_variant() {
+            let name = v.to_string();
+            assert_eq!(serde_json::to_value(v).unwrap(), name.as_str(), "{v:?}");
+            let back: VulnerabilityType = serde_json::from_value(name.clone().into()).unwrap();
+            assert_eq!(back, v, "{name}");
         }
     }
 }

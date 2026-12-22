@@ -271,6 +271,26 @@ describe('ReportScreen — group summaries describe what the findings are', () =
     expect(screen.queryByText(/peel chains detected/i)).toBeNull()
   })
 
+  it('counts the addresses with many coins spent, as the cards say', () => {
+    render(
+      <ReportScreen
+        report={makeReport({
+          txs: 5,
+          findings: [
+            finding('MANY_SIGNED_INPUTS', 'Address bc1qaaa (receive) has 43 coins spent from it, each one signed under the same key: each signature is one more sample for anyone trying to recover a key from a flaw in the device or app that signed', { severity: 'HIGH' }),
+            finding('MANY_SIGNED_INPUTS', 'Address bc1pbbb (receive) has 61 coins spent from it, each spend normally signed with the address\'s key or keys', { severity: 'HIGH' }),
+          ],
+        })}
+        descriptor="tr(x/0/*)"
+        kind="xpub"
+        onReset={() => {}}
+      />,
+    )
+    // A multisig or script address holds more than one key, so the headline names none.
+    expect(screen.getByText('2 addresses with many coins spent')).toBeTruthy()
+    expect(screen.queryByText(/signed many inputs/)).toBeNull()
+  })
+
   // A detector type with no entry in the summary table falls back to a
   // generated sentence. New detectors land here before they get a phrasing.
   it('calls grouped warnings warnings, not findings', () => {

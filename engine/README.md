@@ -31,6 +31,7 @@ with a gateway kept in memory.
 | 15  | Deterministic input-output link         | HIGH             |
 | 16  | Unnecessary input                       | MEDIUM           |
 | 17  | Toxic change                            | LOW – HIGH (LOW only for a possible PayJoin received; MEDIUM only for possible ties in partial scans) |
+| 18  | Many coins spent from one address       | HIGH; a MEDIUM warning below the finding cut |
 
 ## Prerequisites
 
