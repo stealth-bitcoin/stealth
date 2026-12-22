@@ -17,7 +17,8 @@ use stealth_model::gateway::UtxoSetResults;
 use stealth_model::progress::ScanProgress;
 
 use crate::config::{
-    infer_network_from_port, parse_host_port_from_url, BitcoinCoreConfig, RpcAuth,
+    host_without_userinfo, infer_network_from_port, parse_host_port_from_url, BitcoinCoreConfig,
+    RpcAuth,
 };
 
 pub struct BitcoinCoreRpc {
@@ -41,19 +42,17 @@ pub struct BitcoinCoreRpc {
     pub(crate) warn: Box<dyn Fn(&str) + Send + Sync>,
 }
 
-// By hand: the config holds credentials, which must never reach a log. Only
-// the node's address is shown, without any `user:password@` in the host.
+// By hand, as BitcoinCoreConfig's: the user name and the cookie path are
+// shown; the password, a `user:password@` in the host and the cookie's
+// contents never are.
 impl std::fmt::Debug for BitcoinCoreRpc {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let host = self
-            .config
-            .rpchost
-            .rsplit_once('@')
-            .map_or(self.config.rpchost.as_str(), |(_, host)| host);
         f.debug_struct("BitcoinCoreRpc")
             .field("network", &self.config.network)
-            .field("rpchost", &host)
+            .field("rpchost", &host_without_userinfo(&self.config.rpchost))
             .field("rpcport", &self.config.rpcport)
+            .field("rpcuser", &self.config.rpcuser)
+            .field("cookie_file", &self.config.cookie_file)
             .field("max_ancestor_depth", &self.max_ancestor_depth)
             .field("tx_page_size", &self.tx_page_size)
             .finish_non_exhaustive()
@@ -591,53 +590,70 @@ mod tests {
     #[test]
     fn debug_names_the_node_and_never_the_credentials() {
         // A free-text rpchost (stealth.ini) can carry `user:password@`, and a
-        // password can hold an `@`: the host is what follows the last one.
-        // (rpchost, host shown, user, password, cookie, never shown)
-        let configs: [(&str, &str, _, _, _, &[&str]); 7] = [
+        // password can hold an `@`: the host is what follows the last one. The
+        // user name and the cookie path are shown; the password and the
+        // cookie's contents never are.
+        // (rpchost, user, password, cookie path, shown, never shown)
+        type Row<'a> = (
+            &'a str,
+            Option<&'a str>,
+            Option<&'a str>,
+            Option<&'a str>,
+            &'a [&'a str],
+            &'a [&'a str],
+        );
+        let rows: [Row; 7] = [
             (
                 "alice:hunter2@127.0.0.1",
-                "127.0.0.1",
                 Some("alice"),
                 Some("hunter2"),
                 None,
-                &["alice", "hunter2"],
+                &["rpchost: \"127.0.0.1\",", "rpcuser: Some(\"alice\")"],
+                &["hunter2"],
             ),
             (
                 "u:p@ss@h",
-                "h",
                 Some("u"),
                 Some("p@ss"),
                 None,
+                &["rpchost: \"h\","],
                 &["p@ss", "ss@"],
             ),
             (
                 "alice:hunter2@[::1]",
-                "[::1]",
                 None,
                 None,
                 None,
+                &["rpchost: \"[::1]\","],
                 &["alice", "hunter2"],
             ),
             (
                 "[::1]",
-                "[::1]",
                 None,
                 None,
-                Some("/secret/dir/.cookie"),
-                &["secret", ".cookie"],
+                Some("/data/.cookie"),
+                &["rpchost: \"[::1]\",", "\"/data/.cookie\""],
+                &["c00kie-secret"],
             ),
             (
                 "alice:hunter2@",
-                "",
                 Some("alice"),
                 Some("hunter2"),
                 None,
-                &["alice", "hunter2"],
+                &["rpchost: \"\","],
+                &["hunter2"],
             ),
-            ("@", "", None, None, None, &["@"]),
-            ("", "", None, Some("hunter2"), None, &["hunter2"]),
+            ("@", None, None, None, &["rpchost: \"\","], &["@"]),
+            (
+                "",
+                None,
+                Some("hunter2"),
+                None,
+                &["rpchost: \"\","],
+                &["hunter2"],
+            ),
         ];
-        for (rpchost, host, user, password, cookie, secrets) in configs {
+        for (rpchost, user, password, cookie, shown, never) in rows {
             let rpc = BitcoinCoreRpc::new(crate::config::BitcoinCoreConfig {
                 network: "regtest".to_owned(),
                 datadir: None,
@@ -648,10 +664,16 @@ mod tests {
                 cookie_file: cookie.map(PathBuf::from),
             })
             .unwrap();
-            for shown in [format!("{rpc:?}"), format!("{rpc:#?}")] {
-                assert!(shown.contains(&format!("rpchost: {host:?},")), "{shown}");
-                for secret in secrets {
-                    assert!(!shown.contains(secret), "{secret} in {shown}");
+            *rpc.cookie.write().unwrap() =
+                Some(("__cookie__".to_owned(), "c00kie-secret".to_owned()));
+            for text in [format!("{rpc:?}"), format!("{rpc:#?}")] {
+                // Plain and pretty compared alike: no whitespace, no trailing commas.
+                let flat = |t: &str| t.split_whitespace().collect::<String>().replace(",)", ")");
+                for part in shown {
+                    assert!(flat(&text).contains(&flat(part)), "{part} not in {text}");
+                }
+                for secret in never {
+                    assert!(!text.contains(secret), "{secret} in {text}");
                 }
             }
         }
