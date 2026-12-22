@@ -133,6 +133,10 @@ println!("clean: {}", report.summary.clean);
 cargo test -p stealth-bitcoincore
 ```
 
+## Changes
+
+Every release is listed in the [changelog](https://github.com/stealth-bitcoin/stealth/blob/main/CHANGELOG.md).
+
 ## License
 
 [MIT](https://github.com/stealth-bitcoin/stealth/blob/main/LICENSE)

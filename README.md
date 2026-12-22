@@ -354,6 +354,19 @@ You may run tests with:
 cargo test
 ```
 
+## Versions and Rust
+
+The crates are at 0.x: between two 0.x minor releases the public API of any
+crate may change. Following Cargo's reading of Semantic Versioning, a release
+that breaks the API raises the minor number (0.1 to 0.2) and a patch release
+(0.1.0 to 0.1.1) never does, so a dependency written as `"0.1"` takes fixes
+and no breaking change. Every release is listed in [CHANGELOG.md](CHANGELOG.md).
+
+The minimum supported Rust version is 1.93.1, set in `rust-version` for every
+crate, and CI checks that the workspace builds with it. It was not lowered for
+the first release, because no older compiler has been tried. Raising it counts
+as a breaking change and comes in a minor release, with a line in the changelog.
+
 ## Privacy notice
 
 Stealth follows a local-first approach.

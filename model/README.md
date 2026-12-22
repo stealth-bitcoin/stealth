@@ -18,6 +18,10 @@ gateway, or to read reports, without pulling in the detectors.
 | [`stealth-cli`](https://crates.io/crates/stealth-cli) | a command-line scanner |
 | [`stealth-api`](https://crates.io/crates/stealth-api) | an HTTP server for the web interface |
 
+## Changes
+
+Every release is listed in the [changelog](https://github.com/stealth-bitcoin/stealth/blob/main/CHANGELOG.md).
+
 ## License
 
 MIT, see [LICENSE](https://github.com/stealth-bitcoin/stealth/blob/main/LICENSE).
