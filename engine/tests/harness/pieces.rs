@@ -88,6 +88,19 @@ impl Piece {
         ]
     }
 
+    /// Why the regtest tier cannot build this piece, when it cannot.
+    pub fn regtest_skip(&self) -> Option<&'static str> {
+        match self {
+            Piece::ConflictedTx => Some(
+                "a descriptor scan rescans the chain into a fresh watch-only wallet, and a \
+                 conflicted transaction is in no block: only a wallet that saw its broadcast \
+                 knows it (the gateway's conflicted handling is covered by the integration \
+                 tests, in wallet mode and with a cache wallet)",
+            ),
+            _ => None,
+        }
+    }
+
     /// Same piece, whatever its parameters.
     pub fn same_kind(&self, other: &Piece) -> bool {
         std::mem::discriminant(self) == std::mem::discriminant(other)

@@ -2,12 +2,16 @@
 // known effect, scanned by the engine; the oracle checks the report carries
 // exactly the failures the pieces planted, no more and no less.
 //
-// Runs entirely in memory; no bitcoind node required. To replay a story the
-// property printed, see `replay_story_from_env` at the bottom.
+// The property and the per-piece tests run in memory. The regtest tests
+// (regtest.rs) realise stories on a throwaway bitcoind, which must be on PATH
+// or named by BITCOIND_EXE. To replay a story the property printed, see
+// `replay_story_from_env` at the bottom; `replay_story_on_regtest` replays one
+// on a node.
 
 mod implications;
 mod oracle;
 mod pieces;
+mod regtest;
 mod story;
 
 use proptest::prelude::*;
@@ -707,6 +711,100 @@ proptest! {
             found.join("\n")
         );
     }
+}
+
+// ─── the regtest tier ───────────────────────────────────────────────────────
+
+/// One short story end to end on a regtest node: the pieces become real transactions,
+/// the gateway scans the harness wallet's descriptors and the oracle judges the report.
+/// SpreadAges holds coins 15 blocks apart, so its age spread is reported only if the
+/// blocks between two levels of confirmations are mined. A story with a piece the tier
+/// cannot build is refused.
+#[test]
+fn a_short_story_holds_on_regtest() {
+    let mut stage = regtest::Stage::start();
+    let refused = stage
+        .problems(&[Piece::ConflictedTx])
+        .expect_err("a piece the tier cannot build is refused");
+    assert!(
+        refused.starts_with("ConflictedTx cannot be built on regtest"),
+        "{refused}"
+    );
+    let pieces = [
+        Piece::ReceiveReused,
+        Piece::SpendTwoInputs,
+        Piece::SpreadAges,
+    ];
+    let (realized, problems) = stage.problems(&pieces).expect("the story is realised");
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+    assert!(
+        [
+            VulnerabilityType::Cioh,
+            VulnerabilityType::AddressReuse,
+            VulnerabilityType::UtxoAgeSpread,
+        ]
+        .into_iter()
+        .all(|vtype| has(&realized.report, Kind::Finding, vtype)),
+        "{:#?}",
+        realized.report
+    );
+    assert!(realized.elapsed_ms < 60_000, "{} ms", realized.elapsed_ms);
+}
+
+/// The fee rate is the one habit the regtest tier cannot realise (`regtest::judged`):
+/// a wallet whose only habit would be an aligned fee rate is judged clean, and the only
+/// fingerprint the engine may report for it is made of the fee rate alone.
+#[test]
+fn a_varied_wallet_shows_no_fingerprint_on_regtest() {
+    let mut stage = regtest::Stage::start();
+    let (realized, problems) = stage
+        .problems(&[Piece::RepeatPatternVaried])
+        .expect("the story is realised");
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+    assert!(
+        !has(
+            &regtest::judged(&realized.report),
+            Kind::Finding,
+            VulnerabilityType::BehavioralFingerprint
+        ),
+        "{:#?}",
+        realized.report.findings
+    );
+    for finding in realized
+        .report
+        .findings
+        .iter()
+        .filter(|f| f.vulnerability_type == VulnerabilityType::BehavioralFingerprint)
+    {
+        let patterns = finding
+            .details
+            .as_ref()
+            .and_then(|d| d["patterns"].as_array())
+            .cloned()
+            .unwrap_or_default();
+        assert!(
+            !patterns.is_empty()
+                && patterns
+                    .iter()
+                    .all(|p| p.as_str().is_some_and(|p| p.contains("fee rate"))),
+            "only the fee rate is left out: {patterns:?}"
+        );
+    }
+}
+
+/// Realises the story in `STEALTH_STORY` on regtest, prints the report and judges it.
+#[test]
+#[ignore = "run on demand with STEALTH_STORY set"]
+fn replay_story_on_regtest() {
+    let text = std::env::var("STEALTH_STORY").expect("STEALTH_STORY is set");
+    let pieces = parse_story(&text).expect("STEALTH_STORY parses");
+    let mut stage = regtest::Stage::start();
+    let (realized, problems) = stage.problems(&pieces).expect("the story is realised");
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&realized.report).expect("report serialises")
+    );
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
 }
 
 // ─── replay ─────────────────────────────────────────────────────────────────
