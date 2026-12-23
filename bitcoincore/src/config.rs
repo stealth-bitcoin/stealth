@@ -212,19 +212,169 @@ pub(crate) fn default_rpc_port(network: &str) -> u16 {
     }
 }
 
-pub(crate) fn parse_host_port_from_url(url: &str) -> (String, u16) {
-    let without_scheme = url
-        .strip_prefix("http://")
-        .or_else(|| url.strip_prefix("https://"))
-        .unwrap_or(url);
-    let authority = without_scheme.split('/').next().unwrap_or(without_scheme);
-    match authority.rsplit_once(':') {
-        Some((host, port_str)) => {
-            let port = port_str.parse::<u16>().unwrap_or(8332);
-            (host.to_owned(), port)
-        }
-        None => (authority.to_owned(), 8332),
+/// Split a URL into its `scheme://` (empty when it has none) and the rest. A scheme is
+/// letters, digits, `+`, `-` and `.`, starting with a letter, so the `://` of a password
+/// such as `u:a://b@host` is not taken for one.
+pub fn split_url_scheme(url: &str) -> (&str, &str) {
+    let Some(at) = url.find("://") else {
+        return ("", url);
+    };
+    let scheme = &url[..at];
+    let valid = scheme
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic())
+        && scheme
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'));
+    if valid {
+        url.split_at(at + 3)
+    } else {
+        ("", url)
     }
+}
+
+/// The URL's `scheme://`, its authority (`user:password@host:port`, which ends at the
+/// first `/`, `?` or `#`) and what follows.
+pub fn split_url_authority(url: &str) -> (&str, &str, &str) {
+    let (scheme, rest) = split_url_scheme(url);
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let (authority, tail) = rest.split_at(end);
+    (scheme, authority, tail)
+}
+
+const URL_USERINFO_REFUSED: &str = "the RPC URL holds an @, as a user and password would; they are not taken from the URL: remove them and give the user in STEALTH_RPC_USER and the password in STEALTH_RPC_PASS, or use the node's cookie with STEALTH_RPC_COOKIE";
+
+const URL_READ_OTHERWISE: &str = "for now the RPC URL must start with http:// in lower case, or with no scheme, and give a port after a bracketed IPv6 host";
+
+const URL_NOT_PLAIN: &str = "the RPC URL must be http://host:port with a plain host and a port from 1 to 65535, without a path, a query or another scheme such as https, since anything else could make the node connected to differ from the one named";
+
+/// Why [`split_host_port`] refused a value; it never carries the value itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostPortError {
+    /// A character no host has (`@`, `/`, `?`, `\`, `%`, a space...), an unclosed bracket, no
+    /// host, or a number written other than as a plain a.b.c.d.
+    NotAHost,
+    /// A port that is not a number from 1 to 65535.
+    BadPort,
+}
+
+/// `host`, `host:port`, `[v6]` or `[v6]:port`, plus a bare IPv6 address when `bare_v6`
+/// (rpcconnect takes one; a URL cannot). Only host characters pass, so what is logged is
+/// what is connected to.
+pub fn split_host_port(value: &str, bare_v6: bool) -> Result<(String, Option<u16>), HostPortError> {
+    let (host, port) = match value.strip_prefix('[') {
+        Some(rest) => {
+            let (v6, after) = rest.split_once(']').ok_or(HostPortError::NotAHost)?;
+            if v6.is_empty()
+                || !v6
+                    .chars()
+                    .all(|c| c.is_ascii_hexdigit() || matches!(c, ':' | '.'))
+            {
+                return Err(HostPortError::NotAHost);
+            }
+            let port = match after {
+                "" => None,
+                _ => Some(after.strip_prefix(':').ok_or(HostPortError::NotAHost)?),
+            };
+            (format!("[{v6}]"), port)
+        }
+        None => {
+            let host_char =
+                |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ':');
+            if !value.chars().all(host_char) {
+                return Err(HostPortError::NotAHost);
+            }
+            match value.split_once(':') {
+                Some((host, port)) if !port.contains(':') => (host.to_owned(), Some(port)),
+                Some(_) if bare_v6 => (format!("[{value}]"), None),
+                Some(_) => return Err(HostPortError::NotAHost),
+                None => (value.to_owned(), None),
+            }
+        }
+    };
+    // URL parsers read a host ending in a number as IPv4 (127.1, 0x7f.1, 2130706433, 0177...)
+    // and connect where the text does not say, so only a plain a.b.c.d passes.
+    if host.is_empty() || (ends_in_a_number(&host) && !is_plain_ipv4(&host)) {
+        return Err(HostPortError::NotAHost);
+    }
+    match port.map(str::parse::<u16>) {
+        None => Ok((host, None)),
+        Some(Ok(port)) if port != 0 => Ok((host, Some(port))),
+        Some(_) => Err(HostPortError::BadPort),
+    }
+}
+
+// WHATWG's "ends in a number": the last label is decimal digits or 0x and hex digits.
+fn ends_in_a_number(host: &str) -> bool {
+    let last = host.trim_end_matches('.').rsplit('.').next().unwrap_or("");
+    let hex = last
+        .strip_prefix("0x")
+        .or_else(|| last.strip_prefix("0X"))
+        .is_some_and(|digits| digits.chars().all(|c| c.is_ascii_hexdigit()));
+    hex || (!last.is_empty() && last.chars().all(|c| c.is_ascii_digit()))
+}
+
+// Four decimal parts from 0 to 255, without leading zeros.
+fn is_plain_ipv4(host: &str) -> bool {
+    let parts: Vec<&str> = host.split('.').collect();
+    parts.len() == 4
+        && parts.iter().all(|part| {
+            !part.is_empty()
+                && part.len() <= 3
+                && part.chars().all(|c| c.is_ascii_digit())
+                && (part.len() == 1 || !part.starts_with('0'))
+                && part.parse::<u16>().is_ok_and(|value| value <= 255)
+        })
+}
+
+/// Host and port of an RPC URL: `http://` or no scheme, a plain host, an optional port
+/// (`None` means none was given) and at most a trailing `/`. Anything else is refused,
+/// a user and password with their own message; the error never repeats the URL.
+pub fn rpc_url_host_port(url: &str) -> Result<(String, Option<u16>), String> {
+    let (scheme, authority, tail) = split_url_authority(url);
+    // A user and password in the URL would silently beat the ones given where they belong
+    // (reqwest sends them first), and an @ past the host part can only be such a pair cut
+    // short: refuse any @.
+    if authority.contains('@') || tail.contains('@') {
+        return Err(URL_USERINFO_REFUSED.to_owned());
+    }
+    if !(scheme.is_empty() || scheme.eq_ignore_ascii_case("http://")) {
+        return Err(URL_NOT_PLAIN.to_owned());
+    }
+    let rest = &url[scheme.len()..];
+    let host_port = rest.strip_suffix('/').unwrap_or(rest);
+    split_host_port(host_port, false).map_err(|_| URL_NOT_PLAIN.to_owned())
+}
+
+/// The URL the gateway connects to, `http://host:port`, for logs.
+pub fn canonical_rpc_url(url: &str) -> Result<String, String> {
+    let (host, port) = rpc_url_host_port(url)?;
+    Ok(format!("http://{host}:{}", port.unwrap_or(8332)))
+}
+
+/// Refuses, for now, the two URL forms the gateway read as another URL before
+/// [`rpc_url_host_port`]: a scheme not in lower case (`HTTP://h:p` went to a host named `http`
+/// on port 8332) and a bracketed IPv6 host without a port (`http://[::1]` became no URL at all).
+/// Read as written, they would take a credential still picked the old way to the node they
+/// name, where the old code sent nothing. Each binary calls it until it picks credentials as
+/// its final code does. A URL [`rpc_url_host_port`] refuses passes, so that its own error is
+/// the one given.
+pub fn refuse_old_misreads(url: &str) -> Result<(), String> {
+    if rpc_url_host_port(url).is_err() {
+        return Ok(());
+    }
+    let (scheme, rest) = split_url_scheme(url);
+    let bare_v6 = rest.strip_suffix('/').unwrap_or(rest).ends_with(']');
+    if (!scheme.is_empty() && scheme != "http://") || bare_v6 {
+        return Err(URL_READ_OTHERWISE.to_owned());
+    }
+    Ok(())
+}
+
+pub(crate) fn parse_host_port_from_url(url: &str) -> Result<(String, u16), AnalysisError> {
+    let (host, port) = rpc_url_host_port(url).map_err(AnalysisError::EnvironmentUnavailable)?;
+    Ok((host, port.unwrap_or(8332)))
 }
 
 pub(crate) fn infer_network_from_port(port: u16) -> String {
@@ -389,5 +539,122 @@ mod tests {
             default_cookie_candidates(dir, "mainnet"),
             vec![dir.join(".cookie")]
         );
+    }
+
+    #[test]
+    fn the_logged_url_is_the_one_the_gateway_connects_to() {
+        use super::{canonical_rpc_url, parse_host_port_from_url};
+        for (url, canonical) in [
+            ("http://127.0.0.1:18443", "http://127.0.0.1:18443"),
+            ("http://127.0.0.1:18443/", "http://127.0.0.1:18443"),
+            ("127.0.0.1:18443", "http://127.0.0.1:18443"),
+            ("HTTP://node.lan:19000", "http://node.lan:19000"),
+            ("http://1node.lan:19000", "http://1node.lan:19000"),
+            ("http://10.0.0.255:19000", "http://10.0.0.255:19000"),
+            ("http://node", "http://node:8332"),
+            ("http://[::1]:18443", "http://[::1]:18443"),
+            ("http://[::1]", "http://[::1]:8332"),
+        ] {
+            assert_eq!(canonical_rpc_url(url).as_deref(), Ok(canonical), "{url}");
+            let rpc = crate::BitcoinCoreRpc::from_url(url, None, None).unwrap();
+            assert_eq!(rpc.rpc_url(None), canonical, "{url}");
+            assert!(parse_host_port_from_url(url).is_ok(), "{url}");
+        }
+    }
+
+    #[test]
+    fn a_bare_ipv6_host_is_taken_only_where_asked() {
+        use super::{split_host_port, HostPortError};
+        assert_eq!(split_host_port("::1", true), Ok(("[::1]".to_owned(), None)));
+        assert_eq!(split_host_port("::1", false), Err(HostPortError::NotAHost));
+    }
+
+    #[test]
+    fn a_url_that_is_not_http_and_a_plain_host_port_is_refused_without_echoing_it() {
+        for url in [
+            "http://127.0.0.2:9999\\.zq:18443",
+            "https://127.0.0.1:18443",
+            "ftp://127.0.0.1:18443",
+            "http://127.0.0.1:18443/wallet/zq",
+            "http://127.0.0.1:18443?zq",
+            "http://127.0.0.1:0",
+            "http://127.0.0.1:",
+            "http://127.0.0.1:zq",
+            "http://::1:18443",
+            "http://zq zq:18443",
+            "http://zq%2e:18443",
+            // URL parsers read these as IPv4 and connect elsewhere than the text says.
+            "http://0x7f.1:18443",
+            "http://2130706433:18443",
+            "http://0177.0.0.1:18443",
+            "http://127.1:18443",
+            "http://127.0.0.01:18443",
+            "http://1.2.3.256:18443",
+            "http://node.0x1:18443",
+            "http://0X7F000001:18443",
+            "http://127.1.:18443",
+            "http://[zq:18443",
+            "http://[fe80::1%25zq]:18443",
+            "http://",
+        ] {
+            let error = super::canonical_rpc_url(url).unwrap_err();
+            assert!(!error.contains("zq") && !error.contains("9999"), "{error}");
+            assert!(
+                crate::BitcoinCoreRpc::from_url(url, None, None).is_err(),
+                "{url}"
+            );
+        }
+    }
+
+    #[test]
+    fn any_at_in_the_url_is_refused_without_echoing_it() {
+        for url in [
+            // The path is not used to connect, so any @ past the host part is refused.
+            "http://127.0.0.1:18443/wallet/zq@xy",
+            "http://127.0.0.1:18443/?zq=b@xy",
+            "http://127.0.0.1:18443#zq@xy",
+            "http://alice:12/zqxy@127.0.0.1:18999",
+            "alice:zq@n/xy@127.0.0.1:18443",
+            "http://u:zq/xy@127.0.0.1:18443",
+            "http://u:zq?xy@127.0.0.1:18443",
+            "http://u:zq#xy@127.0.0.1:18443",
+            "u:zq://xy@host:18443",
+            // A user and password, even percent-encoded, are not taken from the URL.
+            "http://zq:xy@127.0.0.1:18443",
+            "http://zq:xy%2F@127.0.0.1:18443",
+        ] {
+            let error = crate::BitcoinCoreRpc::from_url(url, None, None)
+                .map(|_| ())
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("STEALTH_RPC_PASS"), "{error}");
+            assert!(!error.contains("zq") && !error.contains("xy"), "{error}");
+        }
+    }
+
+    #[test]
+    fn the_forms_read_otherwise_before_are_refused_for_now() {
+        use super::refuse_old_misreads;
+        for url in [
+            "HTTP://127.0.0.1:18443",
+            "Http://node.lan:19000",
+            "http://[::1]",
+            "http://[2001:db8::5]/",
+            "[::1]",
+        ] {
+            let error = refuse_old_misreads(url).unwrap_err();
+            assert!(error.contains("for now"), "{url}: {error}");
+        }
+        for url in [
+            "http://127.0.0.1:18443",
+            "127.0.0.1:18443",
+            "http://[::1]:18443",
+            "http://node.lan",
+            "http://[::ffff:127.0.0.1]:18443",
+        ] {
+            assert_eq!(refuse_old_misreads(url), Ok(()), "{url}");
+        }
+        // A URL the rule refuses gets the rule's own error.
+        assert_eq!(refuse_old_misreads("https://127.0.0.1:18443"), Ok(()));
     }
 }

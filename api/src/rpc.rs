@@ -3,7 +3,8 @@
 use std::path::{Path, PathBuf};
 
 use stealth_bitcoincore::{
-    default_cookie_candidates, network_for_rpc_port, read_cookie_file, BitcoinCoreRpc, RpcAuth,
+    canonical_rpc_url, default_cookie_candidates, network_for_rpc_port, read_cookie_file,
+    rpc_url_host_port, BitcoinCoreRpc, RpcAuth,
 };
 use stealth_engine::error::AnalysisError;
 
@@ -40,6 +41,10 @@ pub fn build_gateway(
     bitcoin_conf: impl FnOnce() -> Option<(String, String)>,
     detect_cookie: impl FnOnce() -> Option<PathBuf>,
 ) -> Result<BitcoinCoreRpc, AnalysisError> {
+    // A URL the gateway would read otherwise is refused before anything logs or searches
+    // with it; what is logged is exactly what the gateway connects to.
+    let shown_url =
+        canonical_rpc_url(&settings.url).map_err(AnalysisError::EnvironmentUnavailable)?;
     let auth = select_auth(settings, bitcoin_conf, detect_cookie);
     // Fail at startup on an unreadable cookie, as before; the gateway reads its own copy.
     if let RpcAuth::CookieFile(path) = &auth {
@@ -50,7 +55,7 @@ pub fn build_gateway(
         RpcAuth::CookieFile(_) => "cookie",
         RpcAuth::None => "none",
     };
-    tracing::info!(rpc_url = %settings.url, rpc_auth = kind, "stealth-api RPC configured");
+    tracing::info!(rpc_url = %shown_url, rpc_auth = kind, "stealth-api RPC configured");
     BitcoinCoreRpc::from_url_auth(&settings.url, auth)
 }
 
@@ -63,6 +68,15 @@ pub fn cookie_candidates_for_port(bitcoin_dir: &Path, port: u16) -> Vec<PathBuf>
         candidates.insert(1, bitcoin_dir.join("testnet4").join(".cookie"));
     }
     candidates
+}
+
+/// Host and port the gateway connects to for an RPC URL (no port is 8332); `None` when
+/// the URL is refused.
+pub fn host_port_from_url(url: &str) -> Option<(String, u16)> {
+    // The gateway's own parser and default, so both agree on which node a URL names.
+    rpc_url_host_port(url)
+        .ok()
+        .map(|(host, port)| (host, port.unwrap_or(8332)))
 }
 
 #[cfg(test)]
@@ -168,5 +182,58 @@ mod tests {
     #[test]
     fn nothing_configured_means_no_auth() {
         assert_eq!(select_auth(&settings(), no_conf, no_cookie), RpcAuth::None);
+    }
+
+    #[test]
+    fn credentials_in_the_url_are_refused_and_never_echoed() {
+        for password in [
+            "hunter2",
+            "pa/ss",
+            "pa?ss",
+            "pa#ss",
+            "p/a?s#s@x:y",
+            "p@ss",
+            "p:ss",
+            "pa%2Fss",
+        ] {
+            let settings = RpcSettings {
+                url: format!("http://alice:{password}@127.0.0.1:18443"),
+                ..RpcSettings::default()
+            };
+            let error = build_gateway(&settings, no_conf, no_cookie)
+                .err()
+                .map(|error| error.to_string())
+                .unwrap_or_default();
+            assert!(
+                !error.contains(password) && !error.contains("alice"),
+                "{error}"
+            );
+            assert!(error.contains("STEALTH_RPC_PASS"), "{password}: {error}");
+        }
+    }
+
+    #[test]
+    fn urls_give_their_port() {
+        assert_eq!(
+            host_port_from_url("http://127.0.0.1:18443/"),
+            Some(("127.0.0.1".to_owned(), 18443))
+        );
+        // The path is never used to connect, so a URL with one is refused.
+        assert_eq!(host_port_from_url("http://127.0.0.1:18443/wallet/x"), None);
+        // No port is 8332, as the gateway connects.
+        assert_eq!(
+            host_port_from_url("http://node.lan"),
+            Some(("node.lan".to_owned(), 8332))
+        );
+        assert_eq!(host_port_from_url("http://u:pa/ss@127.0.0.1:18443"), None);
+        for url in [
+            "http://127.0.0.1:18443/wallet/my@w",
+            "http://127.0.0.1:18443/?a=b@c",
+            "http://127.0.0.1:18443#f@x",
+            "http://alice:12/hunter2@127.0.0.1:18999",
+        ] {
+            assert_eq!(host_port_from_url(url), None, "{url} must be refused");
+        }
+        assert_eq!(host_port_from_url("http://u:pa%2Fss@127.0.0.1:18443"), None);
     }
 }

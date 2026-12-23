@@ -105,7 +105,7 @@ impl BitcoinCoreRpc {
         user: Option<String>,
         password: Option<String>,
     ) -> Result<Self, AnalysisError> {
-        let (host, port) = parse_host_port_from_url(url);
+        let (host, port) = parse_host_port_from_url(url)?;
         let config = BitcoinCoreConfig {
             network: infer_network_from_port(port),
             datadir: None,
@@ -124,7 +124,7 @@ impl BitcoinCoreRpc {
             RpcAuth::UserPass(user, password) => Self::from_url(url, Some(user), Some(password)),
             RpcAuth::None => Self::from_url(url, None, None),
             RpcAuth::CookieFile(path) => {
-                let (host, port) = parse_host_port_from_url(url);
+                let (host, port) = parse_host_port_from_url(url)?;
                 Self::new(BitcoinCoreConfig {
                     network: infer_network_from_port(port),
                     datadir: None,
@@ -1204,7 +1204,7 @@ mod tests {
     fn an_unreachable_node_names_the_method_and_never_the_password() {
         use stealth_model::gateway::BlockchainGateway;
         let rpc = BitcoinCoreRpc::from_url(
-            "http://alice:s3cret@127.0.0.1:1",
+            "http://127.0.0.1:1",
             Some("alice".into()),
             Some("s3cret".into()),
         )
