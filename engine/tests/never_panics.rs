@@ -388,8 +388,9 @@ fn dust_attack() -> impl Strategy<Value = DustAttackSpec> {
 
 // An external batch paying 5-8 outputs to 1-6 pool addresses, the first
 // ours; sometimes all outputs but the first are zero, so the median is 0.
-// Few addresses keep the unique-recipient signal off, so the large input
-// (input/median ratio) or the exchange tag decide the finding.
+// Fewer distinct addresses than the batch threshold make no batch unless the
+// exchange tag says otherwise; then the large input (input/median ratio) only
+// adds a signal.
 #[derive(Debug, Clone)]
 struct ExchangeBatchSpec {
     addrs: Vec<usize>,
