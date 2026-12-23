@@ -21,6 +21,7 @@ stealth-model = { workspace = true }
 
 [dev-dependencies]
 corepc-node = { workspace = true }
+libc = "0.2.191"
 proptest = { workspace = true }
 stealth-bitcoincore = { workspace = true }
 

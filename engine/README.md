@@ -139,17 +139,25 @@ harness wallet, whose descriptors the engine then scans through the gateway, and
 "others", who hold every address that is not the wallet's), funds every payer the
 in-memory story knows nothing about from the miner, mines between levels of
 confirmations so a coin's age holds, and judges the report with the oracle on the
-translated ids. Under `cargo test` two short stories run on regtest; any other
-story is replayed on demand:
+translated ids. Under `cargo test` two short stories run on regtest; the tier
+itself is an ignored test:
 
 ```bash
+# Every piece alone, every piece once, then 40 random stories (about 1.5 s each)
+cargo test -p stealth-engine --test harness regtest_tier -- --ignored --nocapture
+
+# More random stories, a fixed seed, and a report file on failure
+STEALTH_REGTEST_CASES=300 STEALTH_REGTEST_SEED=42 STEALTH_REPORT_DIR=/tmp/harness \
+  cargo test -p stealth-engine --test harness regtest_tier -- --ignored --nocapture
+
 # One story on regtest, with its report
 STEALTH_STORY='DustAttack,SpendDust' cargo test -p stealth-engine --test harness \
   replay_story_on_regtest -- --ignored --nocapture
 ```
 
-A story with a piece the tier cannot build is refused, and the piece says why in
-`Piece::regtest_skip`; today that is `ConflictedTx`: a
+A failing story is shrunk by dropping pieces one at a time, and stories that fail
+for one defect share a shrunk case. A piece the tier cannot build says why in
+`Piece::regtest_skip` and stays out of its stories; today that is `ConflictedTx`: a
 descriptor scan rescans the chain into a fresh watch-only wallet, and a conflicted
 transaction is in no block. The fee rate a story plans for each send is the one habit
 the tier does not judge: on regtest the fee is the difference of the amounts the pieces
@@ -157,6 +165,32 @@ chose and every send pays about the same over a similar size, so the rates align
 accident. The sends keep their planned rates and a BEHAVIORAL_FINGERPRINT made of the
 fee rate alone is left out of the report before the oracle sees it (`regtest::judged`);
 the habit stays judged in memory.
+
+The tier does not pass on this code yet, for one piece: on a real node the transaction
+of `DustAttackLowDiversity`, ten outputs to two addresses, six of them dust, reads as an
+exchange batch withdrawal, an EXCHANGE_ORIGIN finding no piece planted. The piece passes
+in memory, every failure of a run shrinks to it, and it holds until the exchange-batch
+detector requires many distinct recipients.
+
+#### The failure report
+
+With `STEALTH_REPORT_DIR` set, a failed tier run writes `<dir>/<date>-regtest.md`
+(`STEALTH_REPORT_DATE` names it; today's date by default) and prints the same text
+without it. The report has the tier, the seed, the number of random stories and one
+`## Failure n` section per failing story: the pieces in order, the shrunk story, the
+findings the pieces planted, the findings the engine reported, the oracle's problems
+and, under `### Replay`, the command that reruns the shrunk story. It ends with two
+empty sections, `## Diagnosis` and `## Follow-up`, for whoever reads it to fill: which
+detector (or which piece, implication row or regtest realisation) is wrong and where,
+and what was done about it. A regtest-only failure whose story passes in memory
+usually means the real node shows the detector something the in-memory story hides,
+such as a resolvable payer. To replay a story on either tier,
+`scripts/harness/replay.sh` runs the report's command:
+
+```bash
+scripts/harness/replay.sh regtest 'DustAttack,SpendDust'
+scripts/harness/replay.sh memory 'DustAttack,SpendDust'
+```
 
 To add a piece: add a variant to `Piece` in `tests/harness/pieces.rs`, list it in
 `Piece::all()` and `name()`, and write its arm in `plant()`: build the transactions

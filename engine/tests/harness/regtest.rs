@@ -7,8 +7,8 @@
 //! a coin the miner funds for others; a coin's age is honoured by mining between
 //! levels of confirmations, oldest first. The fee rate a story plans for each send is
 //! the one habit this tier cannot realise, so it is left out of the judgement (see
-//! [`judged`]). A piece this tier cannot build says so in [`Piece::regtest_skip`], and a
-//! story that carries one is refused.
+//! [`judged`]). A piece this tier cannot build says so in [`Piece::regtest_skip`] and is
+//! left out of its stories.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Instant;

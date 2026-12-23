@@ -12,6 +12,7 @@ mod implications;
 mod oracle;
 mod pieces;
 mod regtest;
+mod report;
 mod story;
 
 use proptest::prelude::*;
@@ -790,6 +791,445 @@ fn a_varied_wallet_shows_no_fingerprint_on_regtest() {
             "only the fee rate is left out: {patterns:?}"
         );
     }
+}
+
+fn env_or<T: std::str::FromStr>(name: &str, default: T) -> T {
+    std::env::var(name)
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(default)
+}
+
+/// The smallest story still failing for the same defect: pieces are dropped one at a
+/// time, front to back, and a drop is kept when the story still fails with the
+/// signature of `problems`. A drop that leaves another failure standing (a piece that
+/// always fails next to one carrying a new defect) is not kept, so no defect is lost.
+fn shrink_with(
+    mut judge: impl FnMut(&[Piece]) -> Option<Vec<String>>,
+    pieces: &[Piece],
+    problems: &[String],
+) -> Vec<Piece> {
+    let wanted = signature(problems);
+    let mut current = pieces.to_vec();
+    let mut index = 0;
+    while current.len() > 1 && index < current.len() {
+        let mut candidate = current.clone();
+        candidate.remove(index);
+        match judge(&candidate) {
+            Some(found) if signature(&found) == wanted => current = candidate,
+            _ => index += 1,
+        }
+    }
+    current
+}
+
+fn shrink_on_regtest(
+    stage: &mut regtest::Stage,
+    pieces: &[Piece],
+    problems: &[String],
+) -> Vec<Piece> {
+    shrink_with(
+        |candidate| {
+            caught(|| stage.problems(candidate))
+                .ok()
+                .map(|(_, found)| found)
+        },
+        pieces,
+        problems,
+    )
+}
+
+#[test]
+fn shrinking_keeps_the_defect_next_to_a_piece_that_always_fails() {
+    // ReceiveDust carries a new defect ("defect A"); DustAttackLowDiversity fails on its
+    // own ("defect B"), whatever the story. Dropping ReceiveDust would still fail, for
+    // B alone: that drop loses A, so the shrunk story keeps both pieces.
+    let judge = |pieces: &[Piece]| {
+        let mut found = Vec::new();
+        if pieces.contains(&Piece::ReceiveDust) {
+            found.push("defect A at tx 1111".to_owned());
+        }
+        if pieces.contains(&Piece::DustAttackLowDiversity) {
+            found.push("defect B at tx 2222".to_owned());
+        }
+        Some(found)
+    };
+    let story = [
+        Piece::ReceiveFresh,
+        Piece::ReceiveDust,
+        Piece::DustAttackLowDiversity,
+        Piece::SpreadAges,
+    ];
+    let problems = judge(&story).expect("judged");
+    assert_eq!(
+        shrink_with(judge, &story, &problems),
+        [Piece::ReceiveDust, Piece::DustAttackLowDiversity]
+    );
+
+    // Alone, a defect met on its own shrinks to the piece that carries it.
+    let story = [Piece::ReceiveFresh, Piece::DustAttackLowDiversity];
+    let problems = judge(&story).expect("judged");
+    assert_eq!(
+        shrink_with(judge, &story, &problems),
+        [Piece::DustAttackLowDiversity]
+    );
+
+    // A candidate that cannot be realised is not a kept drop either.
+    let story = [Piece::ReceiveFresh, Piece::ReceiveDust];
+    let problems = judge(&story).expect("judged");
+    let flaky = |pieces: &[Piece]| (pieces.len() > 1).then(|| judge(pieces)).flatten();
+    assert_eq!(shrink_with(flaky, &story, &problems), story);
+}
+
+#[test]
+fn two_defects_of_one_detector_do_not_share_a_signature() {
+    // Three oracle problems as oracle::judge words them: a wrong severity, dust-attack
+    // evidence where none is due and a finding reported as a warning. Three defects.
+    let severity = [
+        "DUST at output aa:1 (planted by OwnSmallChange): severity HIGH instead of LOW".to_owned(),
+    ];
+    let evidence = [
+        "DUST at output bb:0 (planted by DustAttackLowDiversity): dust-attack evidence where \
+         none is due"
+            .to_owned(),
+    ];
+    let kind = [
+        "DUST at output cc:0 (planted by ReceiveDust) was expected as a finding but reported \
+         as a warning"
+            .to_owned(),
+    ];
+    assert_ne!(signature(&severity), signature(&evidence));
+    assert_ne!(signature(&severity), signature(&kind));
+}
+
+#[test]
+fn shrinking_does_not_trade_a_defect_for_another_of_the_same_detector() {
+    // OwnSmallChange carries a wrong severity; DustAttackLowDiversity, dust-attack evidence
+    // where none is due. The story fails for the first only while both pieces are there.
+    let judge = |pieces: &[Piece]| {
+        if pieces.contains(&Piece::OwnSmallChange)
+            && pieces.contains(&Piece::DustAttackLowDiversity)
+        {
+            Some(vec![
+                "DUST at output aa:1 (planted by OwnSmallChange): severity HIGH instead of LOW"
+                    .to_owned(),
+            ])
+        } else if pieces.contains(&Piece::DustAttackLowDiversity) {
+            Some(vec![
+                "DUST at output bb:0 (planted by DustAttackLowDiversity): dust-attack evidence \
+                 where none is due"
+                    .to_owned(),
+            ])
+        } else {
+            Some(Vec::new())
+        }
+    };
+    let story = [Piece::OwnSmallChange, Piece::DustAttackLowDiversity];
+    let problems = judge(&story).expect("judged");
+    assert_eq!(shrink_with(judge, &story, &problems), story);
+}
+
+#[test]
+fn a_defect_shrinks_through_the_new_ids_of_each_realisation() {
+    // On a node every realisation of a story draws new txids and addresses: the same
+    // defect comes back under other ids, and the drops that keep it are kept.
+    use bitcoin::hashes::Hash as _;
+    let mut realisations = 0u8;
+    let mut judge = |pieces: &[Piece]| {
+        realisations += 1;
+        let txid = format!("{realisations:064x}");
+        let address = bitcoin::Address::from_script(
+            &bitcoin::ScriptBuf::new_p2wpkh(&bitcoin::WPubkeyHash::from_byte_array(
+                [realisations; 20],
+            )),
+            bitcoin::Network::Regtest,
+        )
+        .expect("an address");
+        let mut found = Vec::new();
+        if pieces.contains(&Piece::OwnSmallChange) {
+            found.push(format!(
+                "DUST at output {txid}:1 (planted by OwnSmallChange): severity HIGH instead of LOW"
+            ));
+            found.push(format!(
+                "false positive: finding ADDRESS_REUSE at address {address} that no piece \
+                 planted: Address {address} (receive) reused across 2 transactions"
+            ));
+        }
+        Some(found)
+    };
+    let story = [
+        Piece::ReceiveFresh,
+        Piece::OwnSmallChange,
+        Piece::SpreadAges,
+    ];
+    let problems = judge(&story).expect("judged");
+    assert_eq!(
+        shrink_with(judge, &story, &problems),
+        [Piece::OwnSmallChange]
+    );
+}
+
+#[test]
+fn a_piece_drawn_twice_shrinks_to_one_copy() {
+    // The tier draws pieces with repetition: a piece that always fails, twice in a
+    // story, gives the same problem under two txids.
+    let mut txids = 0u8;
+    let mut judge = |pieces: &[Piece]| {
+        let mut found = Vec::new();
+        for piece in pieces {
+            if *piece == Piece::DustAttackLowDiversity {
+                txids += 1;
+                let txid = format!("{txids:064x}");
+                found.push(format!(
+                    "false positive: finding EXCHANGE_ORIGIN at TX {txid} that no piece \
+                     planted: TX {txid} looks like an exchange batch withdrawal (2 signal(s))"
+                ));
+            }
+        }
+        Some(found)
+    };
+    let story = [
+        Piece::DustAttackLowDiversity,
+        Piece::ReceiveFresh,
+        Piece::DustAttackLowDiversity,
+    ];
+    let problems = judge(&story).expect("judged");
+    assert_eq!(
+        shrink_with(judge, &story, &problems),
+        [Piece::DustAttackLowDiversity]
+    );
+}
+
+#[test]
+fn a_defect_shrinks_when_its_problems_come_back_in_another_order() {
+    // The report sorts a type's findings by their descriptions, ids included, and each
+    // realisation draws new ids: one story's problems can come back in another order.
+    let mut realisations = 0u8;
+    let mut judge = |pieces: &[Piece]| {
+        realisations += 1;
+        let txid = format!("{realisations:064x}");
+        let mut found = Vec::new();
+        if pieces.contains(&Piece::ReceiveDust) {
+            found.push(format!("defect A at tx {txid}"));
+        }
+        if pieces.contains(&Piece::DustAttackLowDiversity) {
+            found.push(format!("defect B at tx {txid}"));
+        }
+        if realisations.is_multiple_of(2) {
+            found.reverse();
+        }
+        Some(found)
+    };
+    let story = [
+        Piece::ReceiveFresh,
+        Piece::ReceiveDust,
+        Piece::DustAttackLowDiversity,
+    ];
+    let problems = judge(&story).expect("judged");
+    assert_eq!(
+        shrink_with(judge, &story, &problems),
+        [Piece::ReceiveDust, Piece::DustAttackLowDiversity]
+    );
+}
+
+/// The pieces the regtest tier builds, and the strategy drawing its stories from them.
+fn regtest_pieces() -> Vec<Piece> {
+    Piece::all()
+        .into_iter()
+        .filter(|p| p.regtest_skip().is_none())
+        .collect()
+}
+
+#[test]
+fn the_tier_draws_every_piece_it_can_build_and_no_other() {
+    let drawn = regtest_pieces();
+    for piece in Piece::all() {
+        assert_eq!(
+            drawn.contains(&piece),
+            piece.regtest_skip().is_none(),
+            "{piece}"
+        );
+    }
+}
+
+/// The outcome of `run`, with a panic inside it turned into an error that carries the
+/// panic message: one story that trips (a builder assertion, a node call) is then its
+/// own failure in the report, and the tier goes on to the next story.
+fn caught<T>(run: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)) {
+        Ok(outcome) => outcome,
+        Err(payload) => {
+            let message = payload
+                .downcast_ref::<String>()
+                .cloned()
+                .or_else(|| payload.downcast_ref::<&str>().map(|s| (*s).to_owned()))
+                .unwrap_or_else(|| "no message".to_owned());
+            Err(format!("panicked: {message}"))
+        }
+    }
+}
+
+#[test]
+fn a_panic_inside_a_story_is_its_failure_not_the_tiers() {
+    let text: Result<(), String> = caught(|| panic!("the builder tripped over {}", 7));
+    assert_eq!(text, Err("panicked: the builder tripped over 7".to_owned()));
+    let literal: Result<(), String> = caught(|| panic!("a literal"));
+    assert_eq!(literal, Err("panicked: a literal".to_owned()));
+    assert_eq!(caught(|| Ok::<u8, String>(3)), Ok(3));
+    assert_eq!(
+        caught(|| Err::<u8, String>("why".into())),
+        Err("why".into())
+    );
+}
+
+fn regtest_story_pieces() -> impl Strategy<Value = Vec<Piece>> {
+    let piece =
+        (prop::sample::select(regtest_pieces()), 2u8..=4).prop_map(|(piece, hops)| match piece {
+            Piece::PeelChain { .. } => Piece::PeelChain { hops },
+            other => other,
+        });
+    prop::collection::vec(piece, 1..=12)
+}
+
+/// What a failure is about: its problems without their ids, which every realisation of a
+/// story draws anew. Two stories with one signature share a shrunk case, so a defect the
+/// run meets again is not shrunk again.
+fn signature(problems: &[String]) -> Vec<String> {
+    let mut masked: Vec<String> = problems.iter().map(|p| without_ids(p)).collect();
+    masked.sort();
+    masked.dedup();
+    masked
+}
+
+/// `text` with each txid in it written `<txid>` and each address `<address>`; every
+/// other word, the detector, the piece and what is wrong, is kept.
+fn without_ids(text: &str) -> String {
+    let mut masked = String::with_capacity(text.len());
+    let mut rest = text;
+    while !rest.is_empty() {
+        let end = rest
+            .find(|c: char| !c.is_ascii_alphanumeric())
+            .unwrap_or(rest.len());
+        let (word, tail) = rest.split_at(end);
+        if word.len() == 64 && word.bytes().all(|b| b.is_ascii_hexdigit()) {
+            masked.push_str("<txid>");
+        } else if !word.is_empty() && word.parse::<story::Addr>().is_ok() {
+            masked.push_str("<address>");
+        } else {
+            masked.push_str(word);
+        }
+        let mut chars = tail.chars();
+        masked.extend(chars.next());
+        rest = chars.as_str();
+    }
+    masked
+}
+
+/// The regtest tier: every piece alone, every piece once, then random stories, each
+/// realised on a throwaway node and judged by the oracle. `STEALTH_REGTEST_CASES` random
+/// stories (40 by default) from `STEALTH_REGTEST_SEED` (the clock by default); a failure
+/// is shrunk and, with `STEALTH_REPORT_DIR` set, written to `<dir>/<date>-regtest.md`.
+#[test]
+#[ignore = "the regtest tier runs on demand: cargo test ... regtest_tier -- --ignored --nocapture"]
+fn regtest_tier() {
+    use proptest::strategy::ValueTree;
+    use proptest::test_runner::{RngAlgorithm, TestRng, TestRunner};
+
+    let cases: usize = env_or("STEALTH_REGTEST_CASES", 40);
+    let seed: u64 = env_or(
+        "STEALTH_REGTEST_SEED",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0),
+    );
+    let mut seed_bytes = [0u8; 32];
+    seed_bytes[..8].copy_from_slice(&seed.to_le_bytes());
+    let mut runner = TestRunner::new_with_rng(
+        ProptestConfig::default(),
+        TestRng::from_seed(RngAlgorithm::ChaCha, &seed_bytes),
+    );
+    for piece in Piece::all() {
+        if let Some(why) = piece.regtest_skip() {
+            println!("skipping {piece}: {why}");
+        }
+    }
+    let mut stories: Vec<Vec<Piece>> = regtest_pieces().into_iter().map(|p| vec![p]).collect();
+    stories.push(regtest_pieces());
+    for _ in 0..cases {
+        let tree = regtest_story_pieces()
+            .new_tree(&mut runner)
+            .expect("a story is drawn");
+        stories.push(tree.current());
+    }
+    println!(
+        "regtest tier: seed {seed}, {} stories ({cases} random)",
+        stories.len()
+    );
+
+    let started = std::time::Instant::now();
+    let mut stage = regtest::Stage::start();
+    let mut failures: Vec<report::Failure> = Vec::new();
+    let mut shrunk_by_signature: Vec<(Vec<String>, Vec<Piece>)> = Vec::new();
+    for (n, pieces) in stories.iter().enumerate() {
+        let label = format!("story {}/{}: {}", n + 1, stories.len(), describe(pieces));
+        match caught(|| stage.problems(pieces)) {
+            Ok((realized, problems)) if problems.is_empty() => {
+                println!("{label}: ok ({} ms)", realized.elapsed_ms);
+            }
+            Ok((realized, problems)) => {
+                println!("{label}: FAILED\n  {}", problems.join("\n  "));
+                let signature = signature(&problems);
+                let shrunk = match shrunk_by_signature.iter().find(|(s, _)| *s == signature) {
+                    Some((_, shrunk)) => shrunk.clone(),
+                    None => {
+                        let shrunk = shrink_on_regtest(&mut stage, pieces, &problems);
+                        shrunk_by_signature.push((signature, shrunk.clone()));
+                        shrunk
+                    }
+                };
+                println!("  shrunk to {}", describe(&shrunk));
+                failures.push(report::Failure::from_realized(
+                    pieces, &shrunk, &realized, &problems,
+                ));
+            }
+            Err(why) => {
+                println!("{label}: could not be realised: {why}");
+                failures.push(report::Failure {
+                    pieces: pieces.clone(),
+                    shrunk: pieces.clone(),
+                    expected: Vec::new(),
+                    reported: Vec::new(),
+                    problems: vec![format!("not realised on regtest: {why}")],
+                });
+            }
+        }
+    }
+    let elapsed = started.elapsed();
+    println!(
+        "regtest tier: {} stories in {:.1} s, {} failed (seed {seed})",
+        stories.len(),
+        elapsed.as_secs_f64(),
+        failures.len()
+    );
+    if failures.is_empty() {
+        return;
+    }
+    let date = report::date(std::env::var("STEALTH_REPORT_DATE").ok());
+    let text = report::render("regtest", &date, seed, cases, &failures);
+    if let Ok(dir) = std::env::var("STEALTH_REPORT_DIR") {
+        let path = report::path(&dir, &date, "regtest");
+        std::fs::create_dir_all(&dir).expect("the report directory exists");
+        std::fs::write(&path, &text).expect("the report is written");
+        println!("report written to {}", path.display());
+    } else {
+        println!("{text}");
+    }
+    panic!(
+        "{} of {} stories failed on regtest",
+        failures.len(),
+        stories.len()
+    );
 }
 
 /// Realises the story in `STEALTH_STORY` on regtest, prints the report and judges it.
