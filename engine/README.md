@@ -192,6 +192,14 @@ scripts/harness/replay.sh regtest 'DustAttack,SpendDust'
 scripts/harness/replay.sh memory 'DustAttack,SpendDust'
 ```
 
+The tier's node keeps its data under the temp dir in `stealth-harness-<pid>-<n>`,
+named by the test binary's pid. A run stopped by SIGTERM or SIGINT stops the node and
+removes that directory before it exits, and every start sweeps the directories whose
+pid is gone. On Linux the sweep also stops a node still running in one, so a run that
+dies some other way leaves nothing behind for longer than the next start; elsewhere it
+cannot tell that node from a process that took its pid, and leaves a directory whose pid
+file names a live process.
+
 To add a piece: add a variant to `Piece` in `tests/harness/pieces.rs`, list it in
 `Piece::all()` and `name()`, and write its arm in `plant()`: build the transactions
 with the `Builder` (`own`, `receive`, `spend`, `external_tx`, ...) and call
