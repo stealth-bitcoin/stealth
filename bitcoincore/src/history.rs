@@ -78,7 +78,7 @@ impl BitcoinCoreRpc {
                 let tx = match fetched {
                     Ok(tx) => tx,
                     // Replaced, double-spent, expired, evicted, never broadcast, or a child of one.
-                    Err(AnalysisError::TransactionNotFound(_))
+                    Err(AnalysisError::TransactionNotFound { .. })
                         if depth == 0 && !confirmed.contains(&txid) =>
                     {
                         left_out.unavailable.insert(txid);
@@ -251,7 +251,7 @@ impl BitcoinCoreRpc {
         let missing: Vec<Txid> = fetched
             .iter()
             .filter(|(txid, result)| {
-                matches!(result, Err(AnalysisError::TransactionNotFound(_)))
+                matches!(result, Err(AnalysisError::TransactionNotFound { .. }))
                     && !confirmed.contains(txid)
             })
             .map(|(txid, _)| *txid)
@@ -260,8 +260,8 @@ impl BitcoinCoreRpc {
             return Ok(fetched);
         }
         if self.mempool_loaded()? == Some(false) {
-            return Err(AnalysisError::EnvironmentUnavailable(
-                "the node is still loading its mempool; scan again once it has finished".into(),
+            return Err(AnalysisError::environment_unavailable(
+                "the node is still loading its mempool; scan again once it has finished",
             ));
         }
         let mut again: HashMap<Txid, _> = self.decode_transactions(&missing)?.into_iter().collect();
@@ -465,7 +465,7 @@ impl BitcoinCoreRpc {
             Err(error) => return Err(error.into()),
         };
         let tx_count = info["txcount"].as_u64().ok_or_else(|| {
-            AnalysisError::EnvironmentUnavailable("getwalletinfo: no txcount in the reply".into())
+            AnalysisError::environment_unavailable("getwalletinfo: no txcount in the reply")
         })?;
         limit.check(tx_count)
     }
@@ -1267,7 +1267,7 @@ mod tests {
             .load_history_for_wallet("bob", &Default::default(), Some(0))
             .expect_err("a confirmed output the node cannot find is a real failure");
         assert!(
-            matches!(error, AnalysisError::TransactionNotFound(_)),
+            matches!(error, AnalysisError::TransactionNotFound { .. }),
             "{error:?}"
         );
     }
@@ -1278,7 +1278,7 @@ mod tests {
             .load_history_for_wallet("bob", &Default::default(), Some(0))
             .expect_err("a confirmed tx the node cannot find is a real failure");
         assert!(
-            matches!(error, AnalysisError::TransactionNotFound(_)),
+            matches!(error, AnalysisError::TransactionNotFound { .. }),
             "{error:?}"
         );
     }
@@ -1289,7 +1289,7 @@ mod tests {
             .load_history_for_wallet("bob", &Default::default(), Some(0))
             .expect_err("only not found leaves a tx out");
         assert!(
-            matches!(error, AnalysisError::EnvironmentUnavailable(_)),
+            matches!(error, AnalysisError::EnvironmentUnavailable { .. }),
             "{error:?}"
         );
     }
@@ -1423,11 +1423,7 @@ mod tests {
             .expect_err("the history is above the limit");
         assert_eq!(
             error,
-            AnalysisError::HistoryTooLarge {
-                of: HistoryOf::Wallet,
-                tx_count: 5_001,
-                limit: 5_000
-            }
+            AnalysisError::history_too_large(HistoryOf::Wallet, 5_001, 5_000)
         );
         assert!(!fetched_history(&calls), "{:?}", calls.lock().unwrap());
         let calls = calls.lock().unwrap();
@@ -1563,7 +1559,7 @@ mod tests {
                 let error = scan_one_address(&rpc, persist, &HistoryLimit::at_most(0))
                     .expect_err("no count to check");
                 assert!(
-                    matches!(error, AnalysisError::EnvironmentUnavailable(ref m) if m.contains("txcount")),
+                    matches!(error, AnalysisError::EnvironmentUnavailable { message: ref m, .. } if m.contains("txcount")),
                     "{info} persist={persist}: {error:?}"
                 );
                 assert!(!fetched_history(&calls), "{info}");

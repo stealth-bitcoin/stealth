@@ -766,11 +766,11 @@ mod history_limit {
 
     #[test]
     fn a_stop_names_the_count_and_the_flags_that_go_on() {
-        let message = scan_error(AnalysisError::HistoryTooLarge {
-            of: HistoryOf::Wallet,
-            tx_count: 12_345,
-            limit: 5_000,
-        });
+        let message = scan_error(AnalysisError::history_too_large(
+            HistoryOf::Wallet,
+            12_345,
+            5_000,
+        ));
         assert!(message.contains("12345 transactions"), "{message}");
         assert!(message.contains("limit of 5000"), "{message}");
         assert!(
@@ -784,11 +784,11 @@ mod history_limit {
 
     #[test]
     fn a_utxo_stop_names_the_addresses_of_the_outputs_in_the_utxo_file() {
-        let message = scan_error(AnalysisError::HistoryTooLarge {
-            of: HistoryOf::PastedAddresses,
-            tx_count: 12_345,
-            limit: 5_000,
-        });
+        let message = scan_error(AnalysisError::history_too_large(
+            HistoryOf::PastedAddresses,
+            12_345,
+            5_000,
+        ));
         assert!(
             message.starts_with(
                 "the history of the addresses of the outputs in the UTXO file holds 12345 \
@@ -802,17 +802,13 @@ mod history_limit {
 
     #[test]
     fn a_wallet_stop_keeps_the_shared_wording() {
-        let error = AnalysisError::HistoryTooLarge {
-            of: HistoryOf::Wallet,
-            tx_count: 12_345,
-            limit: 5_000,
-        };
+        let error = AnalysisError::history_too_large(HistoryOf::Wallet, 12_345, 5_000);
         assert!(scan_error(error.clone()).starts_with(&error.to_string()));
     }
 
     #[test]
     fn any_other_error_keeps_its_message() {
-        let error = AnalysisError::EnvironmentUnavailable("down".into());
+        let error = AnalysisError::environment_unavailable("down");
         assert_eq!(scan_error(error.clone()), error.to_string());
     }
 

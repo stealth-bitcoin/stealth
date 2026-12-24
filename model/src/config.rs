@@ -86,10 +86,12 @@ impl DetectorThresholds {
     pub fn validate(&self) -> Result<(), AnalysisError> {
         let (warning, finding) = (self.many_signed_warning_min, self.many_signed_finding_min);
         if warning == 0 || warning >= finding {
-            return Err(AnalysisError::InvalidThresholds(format!(
-                "many_signed_warning_min ({warning}) must be above 0 and below \
-                 many_signed_finding_min ({finding})"
-            )));
+            return Err(AnalysisError::InvalidThresholds {
+                message: format!(
+                    "many_signed_warning_min ({warning}) must be above 0 and below \
+                     many_signed_finding_min ({finding})"
+                ),
+            });
         }
         Ok(())
     }

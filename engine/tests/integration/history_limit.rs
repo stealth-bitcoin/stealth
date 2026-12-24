@@ -46,11 +46,7 @@ fn a_descriptor_scan_above_the_limit_stops_and_leaves_no_wallet_loaded() {
         .expect_err("five txs are above a limit of three");
     assert_eq!(
         error,
-        AnalysisError::HistoryTooLarge {
-            of: HistoryOf::Wallet,
-            tx_count: 5,
-            limit: 3
-        }
+        AnalysisError::history_too_large(HistoryOf::Wallet, 5, 3)
     );
     assert_eq!(stealth_wallets_loaded(&node), Vec::<String>::new());
 
@@ -132,11 +128,7 @@ fn a_utxo_scan_whose_address_history_is_above_the_limit_stops() {
         .expect_err("the address history is above the limit");
     assert_eq!(
         error,
-        AnalysisError::HistoryTooLarge {
-            of: HistoryOf::PastedAddresses,
-            tx_count: 5,
-            limit: 3
-        }
+        AnalysisError::history_too_large(HistoryOf::PastedAddresses, 5, 3)
     );
     assert!(
         error

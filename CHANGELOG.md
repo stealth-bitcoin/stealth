@@ -16,12 +16,27 @@ Rust version: 1.93.1.
 ### Added
 
 - `stealth-model`: the report, findings, scan settings, configuration, errors
-  and the `BlockchainGateway` trait.
+  and the `BlockchainGateway` trait. It re-exports the `bitcoin` crate its
+  types use (`stealth_model::bitcoin`).
 - `stealth-engine`: `AnalysisEngine` and the privacy detectors listed in its
   readme, over descriptors, extended public keys or a list of UTXOs.
 - `stealth-bitcoincore`: a `BlockchainGateway` backed by Bitcoin Core's
   JSON-RPC.
 - `stealth-cli`: the `stealth-cli scan` command, with text and JSON output.
 - `stealth-api`: the HTTP server the web interface uses.
+
+### Changed
+
+- **Breaking** (`stealth-model`): `AnalysisError` is `non_exhaustive`, and so
+  is each of its variants, all struct variants: outside the crate an error is
+  built with its constructor (`AnalysisError::rpc` and so on) and matched with
+  `..`, so a later field is not a breaking change. `TransactionNotFound`
+  carries the txid and the pasted output's vout, `HistoryUnavailable` its
+  reason, and an input error the input it is about (`InputRef`). The variants
+  a node failure will be reported with are in place: `Rpc`, `Transport`,
+  `Auth`, `CookieUnreadable` (with `CookieProblem`), `NoCredentials`,
+  `NodeBusy`, `Config`, `UnexpectedReply`, `Cancelled` and `Internal`.
+  `Execution`, which nothing returned, is removed. `HistoryOf` is
+  `non_exhaustive`.
 
 [Unreleased]: https://github.com/stealth-bitcoin/stealth/commits/main

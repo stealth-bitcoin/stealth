@@ -152,6 +152,7 @@ async fn scans_create(
                                 of,
                                 tx_count,
                                 limit,
+                                ..
                             },
                         ) => JobOutcome::HistoryTooLarge {
                             message: ApiError::Analysis(error).to_string(),
@@ -538,7 +539,7 @@ mod tests {
             }
 
             fn scan_wallet(&self, _: &str) -> Result<WalletHistory, AnalysisError> {
-                Err(AnalysisError::EnvironmentUnavailable("not used".into()))
+                Err(AnalysisError::environment_unavailable("not used"))
             }
 
             fn known_wallet_txids(&self, _: &[String]) -> Result<HashSet<Txid>, AnalysisError> {

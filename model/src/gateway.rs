@@ -55,7 +55,7 @@ pub trait BlockchainGateway {
         txids
             .iter()
             .map(|&txid| match self.get_transaction(txid) {
-                Err(error @ AnalysisError::TransactionNotFound(_)) => Ok((txid, Err(error))),
+                Err(error @ AnalysisError::TransactionNotFound { .. }) => Ok((txid, Err(error))),
                 fetched => Ok((txid, Ok(fetched?))),
             })
             .collect()

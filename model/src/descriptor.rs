@@ -1,6 +1,6 @@
 use bitcoin::base58;
 
-use crate::error::AnalysisError;
+use crate::error::{AnalysisError, InputRef};
 use crate::gateway::ResolvedDescriptor;
 
 // BIP-32 canonical and SLIP-132 extended public key version bytes.
@@ -72,10 +72,14 @@ pub fn expand_input(raw: &str) -> Result<Vec<String>, AnalysisError> {
     version.copy_from_slice(&payload[..4]);
 
     if PRIVATE_VERSIONS.contains(&version) {
-        return Err(AnalysisError::PrivateKeyDetected);
+        return Err(AnalysisError::PrivateKeyDetected {
+            input: InputRef::Unplaced,
+        });
     }
     if MULTISIG_VERSIONS.contains(&version) {
-        return Err(AnalysisError::MultisigKeyUnsupported);
+        return Err(AnalysisError::MultisigKeyUnsupported {
+            input: InputRef::Unplaced,
+        });
     }
 
     Ok(match version {
@@ -161,7 +165,9 @@ pub fn normalize_descriptors<N: DescriptorNormalizer + ?Sized>(
         let without_checksum = strip_checksum(raw);
 
         if without_checksum.is_empty() {
-            return Err(AnalysisError::EmptyDescriptor);
+            return Err(AnalysisError::EmptyDescriptor {
+                input: InputRef::Unplaced,
+            });
         }
 
         // Core lists every path of a multipath descriptor, so none is inferred.
@@ -544,7 +550,12 @@ mod tests {
             let key = reencode(BIP32_VECTOR1_XPRV, version);
             assert!(key.starts_with(prefix), "bad version bytes for {prefix}");
             let error = expand_input(&key).expect_err("private key must be rejected");
-            assert_eq!(error, AnalysisError::PrivateKeyDetected);
+            assert_eq!(
+                error,
+                AnalysisError::PrivateKeyDetected {
+                    input: InputRef::Unplaced
+                }
+            );
             assert!(!error.to_string().contains(&key), "key echoed for {prefix}");
         }
     }
@@ -553,7 +564,12 @@ mod tests {
     fn private_key_with_derivation_suffix_is_rejected() {
         let with_path = format!("{BIP32_VECTOR1_XPRV}/0/*");
         let error = expand_input(&with_path).expect_err("private key with path must be rejected");
-        assert_eq!(error, AnalysisError::PrivateKeyDetected);
+        assert_eq!(
+            error,
+            AnalysisError::PrivateKeyDetected {
+                input: InputRef::Unplaced
+            }
+        );
         assert!(!error.to_string().contains(BIP32_VECTOR1_XPRV));
     }
 
@@ -569,7 +585,12 @@ mod tests {
             let key = reencode(BIP32_VECTOR1_XPUB, version);
             assert!(key.starts_with(prefix), "bad version bytes for {prefix}");
             let error = expand_input(&key).expect_err("multisig key must be rejected");
-            assert_eq!(error, AnalysisError::MultisigKeyUnsupported);
+            assert_eq!(
+                error,
+                AnalysisError::MultisigKeyUnsupported {
+                    input: InputRef::Unplaced
+                }
+            );
             assert!(error.to_string().contains("multisig"), "{error}");
             assert!(!error.to_string().contains(&key), "key echoed for {prefix}");
         }

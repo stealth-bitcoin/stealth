@@ -122,8 +122,8 @@ println!("clean: {}", report.summary.clean);
 - Descriptor scans create a temporary wallet named `_stealth_scan_<timestamp_ms>`
   and unload it after collection.
 - Most gateway failures are surfaced as
-  `AnalysisError::EnvironmentUnavailable(...)` with the underlying RPC/context
-  message.
+  `AnalysisError::EnvironmentUnavailable { message }` with the underlying
+  RPC/context message.
 - For robust transaction lookups beyond wallet-only data, running `bitcoind`
   with `txindex=1` is recommended.
 

@@ -9,7 +9,7 @@ use bitcoin::{Address, Amount, OutPoint, Txid};
 use crate::engine::{
     merge_chain_history, AnalysisEngine, EngineSettings, HistoryLimit, ScanTarget, UtxoInput,
 };
-use crate::error::{AnalysisError, HistoryOf};
+use crate::error::{AnalysisError, HistoryOf, HistoryUnavailableReason};
 use crate::gateway::{
     BlockchainGateway, DecodedTransaction, DescriptorType, ResolvedDescriptor, TxFetchResults,
     TxInputRef, TxOutput, Utxo, UtxoSetResults, WalletHistory, WalletTxCategory, WalletTxEntry,
@@ -180,7 +180,7 @@ impl BlockchainGateway for FakeGateway {
     }
 
     fn scan_wallet(&self, _: &str) -> Result<WalletHistory, AnalysisError> {
-        Err(AnalysisError::EnvironmentUnavailable("not used".into()))
+        Err(AnalysisError::environment_unavailable("not used"))
     }
 
     fn known_wallet_txids(&self, _: &[String]) -> Result<HashSet<Txid>, AnalysisError> {
@@ -193,31 +193,36 @@ impl BlockchainGateway for FakeGateway {
 
     fn get_transaction(&self, txid: Txid) -> Result<DecodedTransaction, AnalysisError> {
         if self.broken.contains(&txid) {
-            return Err(AnalysisError::EnvironmentUnavailable(format!("bad {txid}")));
+            return Err(AnalysisError::environment_unavailable(format!(
+                "bad {txid}"
+            )));
         }
         // Core answers -5 for a tx that left the chain, which the gateway maps to not found.
         if self.vanished.contains(&txid) {
-            return Err(AnalysisError::TransactionNotFound(format!("gone {txid}")));
+            return Err(AnalysisError::transaction_not_found(
+                txid,
+                None,
+                format!("gone {txid}"),
+            ));
         }
-        self.transactions
-            .get(&txid)
-            .cloned()
-            .ok_or_else(|| AnalysisError::TransactionNotFound(format!("unknown {txid}")))
+        self.transactions.get(&txid).cloned().ok_or_else(|| {
+            AnalysisError::transaction_not_found(txid, None, format!("unknown {txid}"))
+        })
     }
 
     fn get_transactions(&self, txids: &[Txid]) -> Result<TxFetchResults, AnalysisError> {
         self.batches.borrow_mut().push(txids.to_vec());
         self.calls.borrow_mut().push("getrawtransaction");
         if self.fail_batches {
-            return Err(AnalysisError::EnvironmentUnavailable(
-                "getrawtransaction: timeout".into(),
+            return Err(AnalysisError::environment_unavailable(
+                "getrawtransaction: timeout",
             ));
         }
         // As the trait's default: only a tx the node cannot find stays per tx.
         txids
             .iter()
             .map(|&txid| match self.get_transaction(txid) {
-                Err(error @ AnalysisError::TransactionNotFound(_)) => Ok((txid, Err(error))),
+                Err(error @ AnalysisError::TransactionNotFound { .. }) => Ok((txid, Err(error))),
                 fetched => Ok((txid, Ok(fetched?))),
             })
             .collect()
@@ -229,16 +234,14 @@ impl BlockchainGateway for FakeGateway {
         let unspent = self
             .unspent
             .clone()
-            .map_err(AnalysisError::EnvironmentUnavailable)?;
+            .map_err(AnalysisError::environment_unavailable)?;
         Ok(outpoints
             .iter()
             .map(|op| {
                 if self.failing.contains(op) {
                     (
                         *op,
-                        Err(AnalysisError::EnvironmentUnavailable(
-                            "gettxout: busy".into(),
-                        )),
+                        Err(AnalysisError::environment_unavailable("gettxout: busy")),
                     )
                 } else {
                     (*op, Ok(unspent.contains(op)))
@@ -286,8 +289,9 @@ fn the_address_history_comes_through_the_single_address_scan_path() {
 
 #[test]
 fn an_address_whose_history_the_node_cannot_serve_is_counted_not_fatal() {
-    let gateway = FakeGateway::new(Err(AnalysisError::HistoryUnavailable(
-        "Method not found".into(),
+    let gateway = FakeGateway::new(Err(AnalysisError::history_unavailable(
+        HistoryUnavailableReason::NoWalletSupport,
+        "Method not found",
     )));
     let report = scan(&gateway);
     assert_eq!(report.stats.addresses_without_history, 1);
@@ -416,11 +420,7 @@ fn a_descriptor_scan_carries_the_history_limit() {
 
 #[test]
 fn a_utxo_scan_whose_address_history_is_above_the_limit_stops_instead_of_going_on_without_it() {
-    let too_large = AnalysisError::HistoryTooLarge {
-        of: HistoryOf::PastedAddresses,
-        tx_count: 5_001,
-        limit: 5_000,
-    };
+    let too_large = AnalysisError::history_too_large(HistoryOf::PastedAddresses, 5_001, 5_000);
     let gateway = FakeGateway::new(Err(too_large.clone()));
     let error = AnalysisEngine::new(&gateway, EngineSettings::default())
         .analyze(ScanTarget::Utxos(vec![pasted()]))
@@ -434,7 +434,7 @@ fn an_ancestor_the_node_cannot_find_is_skipped() {
     let fetched = gateway.get_transactions(&[txid(1001)]).expect("lookup");
     assert!(matches!(
         fetched[0].1,
-        Err(AnalysisError::TransactionNotFound(_))
+        Err(AnalysisError::TransactionNotFound { .. })
     ));
     scan(&gateway);
 }
@@ -450,7 +450,7 @@ fn an_ancestor_with_invalid_data_fails_the_scan() {
 
 #[test]
 fn invalid_data_in_the_address_history_fails_the_scan() {
-    let bad = AnalysisError::EnvironmentUnavailable("invalid amount -1 BTC in listunspent".into());
+    let bad = AnalysisError::environment_unavailable("invalid amount -1 BTC in listunspent");
     let gateway = FakeGateway::new(Err(bad.clone()));
     let result = AnalysisEngine::new(&gateway, EngineSettings::default())
         .analyze(ScanTarget::Utxos(vec![pasted()]));
@@ -470,7 +470,7 @@ fn a_pasted_output_the_node_cannot_find_is_named_in_the_error() {
         .analyze(ScanTarget::Utxos(vec![missing]))
         .expect_err("an unknown pasted output must fail the scan");
     assert!(
-        matches!(error, AnalysisError::TransactionNotFound(_)),
+        matches!(error, AnalysisError::TransactionNotFound { .. }),
         "{error:?}"
     );
     assert!(
@@ -538,8 +538,9 @@ fn dust_status(report: &crate::types::Report, vout: u64) -> Option<String> {
 }
 
 fn without_history() -> FakeGateway {
-    FakeGateway::new(Err(AnalysisError::HistoryUnavailable(
-        "wallet support is disabled".into(),
+    FakeGateway::new(Err(AnalysisError::history_unavailable(
+        HistoryUnavailableReason::NoWalletSupport,
+        "wallet support is disabled",
     )))
 }
 
@@ -600,8 +601,10 @@ fn a_pasted_output_the_node_fails_on_is_named_in_the_error() {
 
 #[test]
 fn an_address_history_the_node_cannot_look_up_is_counted_not_fatal() {
-    let gateway = FakeGateway::new(Err(AnalysisError::TransactionNotFound(
-        "No such mempool transaction. Use -txindex".into(),
+    let gateway = FakeGateway::new(Err(AnalysisError::transaction_not_found(
+        txid(9),
+        None,
+        "No such mempool transaction. Use -txindex",
     )));
     let report = scan(&gateway);
     assert_eq!(report.stats.addresses_without_history, 1);
@@ -609,7 +612,8 @@ fn an_address_history_the_node_cannot_look_up_is_counted_not_fatal() {
 
 #[test]
 fn a_descriptor_scan_still_fails_on_a_wallet_tx_the_node_cannot_find() {
-    let missing = AnalysisError::TransactionNotFound("No such mempool transaction".into());
+    let missing =
+        AnalysisError::transaction_not_found(txid(9), None, "No such mempool transaction");
     let gateway = FakeGateway::new(Err(missing.clone()));
     let result = AnalysisEngine::new(&gateway, EngineSettings::default())
         .analyze(ScanTarget::Descriptor(format!("addr({ADDR})")));
@@ -619,7 +623,7 @@ fn a_descriptor_scan_still_fails_on_a_wallet_tx_the_node_cannot_find() {
 #[test]
 fn a_node_error_while_normalizing_the_address_history_keeps_its_variant() {
     let mut gateway = FakeGateway::new(Ok(chain_history(1, 1)));
-    let busy = AnalysisError::EnvironmentUnavailable("Loading block index...".into());
+    let busy = AnalysisError::environment_unavailable("Loading block index...");
     gateway.normalize_error = Some(busy.clone());
     let result = AnalysisEngine::new(&gateway, EngineSettings::default())
         .analyze(ScanTarget::Utxos(vec![pasted()]));
@@ -628,7 +632,7 @@ fn a_node_error_while_normalizing_the_address_history_keeps_its_variant() {
 
 #[test]
 fn a_wallet_tx_a_synced_txindex_cannot_find_fails_the_utxo_scan() {
-    let missing = AnalysisError::TransactionNotFound("evicted".into());
+    let missing = AnalysisError::transaction_not_found(txid(9), None, "evicted");
     let mut gateway = FakeGateway::new(Err(missing.clone()));
     gateway.txindex = Ok(true);
     let result = AnalysisEngine::new(&gateway, EngineSettings::default())
@@ -638,18 +642,22 @@ fn a_wallet_tx_a_synced_txindex_cannot_find_fails_the_utxo_scan() {
 
 #[test]
 fn a_call_the_whitelist_forbids_during_the_address_history_is_counted_not_fatal() {
-    let gateway = FakeGateway::new(Err(AnalysisError::RpcForbidden {
-        method: "listunspent".into(),
-        detail: String::new(),
-    }));
+    let gateway = FakeGateway::new(Err(AnalysisError::rpc_forbidden(
+        "listunspent",
+        String::new(),
+    )));
     let report = scan(&gateway);
     assert_eq!(report.stats.addresses_without_history, 1);
 }
 
 #[test]
 fn a_failed_index_probe_fails_the_utxo_scan() {
-    let mut gateway = FakeGateway::new(Err(AnalysisError::TransactionNotFound("gone".into())));
-    let busy = AnalysisError::EnvironmentUnavailable("getindexinfo: Loading".into());
+    let mut gateway = FakeGateway::new(Err(AnalysisError::transaction_not_found(
+        txid(9),
+        None,
+        "gone",
+    )));
+    let busy = AnalysisError::environment_unavailable("getindexinfo: Loading");
     gateway.txindex = Err(busy.clone());
     let result = AnalysisEngine::new(&gateway, EngineSettings::default())
         .analyze(ScanTarget::Utxos(vec![pasted()]));
@@ -1191,7 +1199,7 @@ fn a_scan_with_cuts_out_of_order_fails_before_it_starts() {
     let scanned = AnalysisEngine::new(&gateway, settings)
         .analyze(ScanTarget::Descriptor(format!("addr({ADDR})")));
     assert!(
-        matches!(scanned, Err(AnalysisError::InvalidThresholds(_))),
+        matches!(scanned, Err(AnalysisError::InvalidThresholds { .. })),
         "{scanned:?}"
     );
     assert!(gateway.scanned.borrow().is_empty());

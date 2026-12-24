@@ -111,10 +111,11 @@ fn scan_error(error: AnalysisError) -> String {
             of,
             tx_count,
             limit,
+            ..
         } => {
             let whose = match of {
-                HistoryOf::Wallet => "this scan's history",
                 HistoryOf::PastedAddresses => UTXO_FILE_HISTORY,
+                _ => "this scan's history",
             };
             format!(
                 "{whose} holds {tx_count} transactions, more than the limit of {limit}; \
@@ -193,10 +194,10 @@ fn discard_typed_ahead() {}
 /// Asks on `output` whether to load a history above the limit.
 fn show_question(of: HistoryOf, tx_count: u64, limit: u64, output: &mut impl Write) {
     let whose = match of {
-        HistoryOf::Wallet => "This scan's history",
         HistoryOf::PastedAddresses => {
             "The history of the addresses of the outputs in the UTXO file"
         }
+        _ => "This scan's history",
     };
     let _ = write!(
         output,

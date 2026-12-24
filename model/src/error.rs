@@ -1,56 +1,488 @@
+use std::path::PathBuf;
+
+use bitcoin::Txid;
 use thiserror::Error;
 
 /// Errors from the analysis pipeline.
+///
+/// Each variant is one thing the caller can act on: fix the input, start or
+/// reach the node, fix the credentials or the configuration, wait for a busy
+/// node, or report a bug. Messages never carry RPC credentials.
+///
+/// Every variant is a struct variant marked `#[non_exhaustive]`, so a field
+/// can be added without a breaking release: outside this crate, build one
+/// with its constructor, such as [`AnalysisError::rpc`], and match it with
+/// `..`.
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum AnalysisError {
+    /// A descriptor, or the text that should hold one, is empty.
     #[error("descriptor input cannot be empty")]
-    EmptyDescriptor,
+    #[non_exhaustive]
+    EmptyDescriptor {
+        /// Which input is empty.
+        input: InputRef,
+    },
+    /// The node cannot parse or expand a descriptor.
     #[error(
         "descriptor `{}` failed normalization: {}",
         redact_private_keys(descriptor),
         redact_private_keys(message)
     )]
-    DescriptorNormalization { descriptor: String, message: String },
+    #[non_exhaustive]
+    DescriptorNormalization {
+        /// The descriptor as the node was given it.
+        descriptor: String,
+        /// The node's reason.
+        message: String,
+    },
+    /// An input holds an extended private key.
     #[error("private key detected; provide the public extended key (xpub) instead")]
-    PrivateKeyDetected,
+    #[non_exhaustive]
+    PrivateKeyDetected {
+        /// Which input holds it.
+        input: InputRef,
+    },
+    /// An input is a SLIP-132 multisig key, which Stealth cannot expand.
     #[error("multisig SLIP-132 keys are not supported yet; provide the wallet descriptor instead")]
-    MultisigKeyUnsupported,
-    #[error("environment unavailable: {0}")]
-    EnvironmentUnavailable(String),
-    #[error("transaction not found: {0}")]
-    TransactionNotFound(String),
-    #[error("the node cannot serve this history: {0}")]
-    HistoryUnavailable(String),
-    /// `detail` is the reply body, empty for Core's bare 403.
+    #[non_exhaustive]
+    MultisigKeyUnsupported {
+        /// Which input it is.
+        input: InputRef,
+    },
+    /// The node does not know a transaction the user named.
+    #[error("transaction not found: {message}")]
+    #[non_exhaustive]
+    TransactionNotFound {
+        /// The transaction looked up.
+        txid: Txid,
+        /// The output, when it was looked up for a pasted output.
+        vout: Option<u32>,
+        /// The transaction, the call and the node's answer.
+        message: String,
+    },
+    /// A failure of the node or of the request that has no variant of its
+    /// own yet.
+    #[error("environment unavailable: {message}")]
+    #[non_exhaustive]
+    EnvironmentUnavailable {
+        /// What failed.
+        message: String,
+    },
+    // The node failures to split out of the environment error print what it
+    // prints, so no message changes until each is worded on its own.
+    /// Bitcoin Core answered a call with a JSON-RPC error. Core's -28 (still
+    /// starting up) is [`Self::NodeBusy`] instead.
+    #[error("environment unavailable: {}: {message}", call(context, method))]
+    #[non_exhaustive]
+    Rpc {
+        /// The RPC method.
+        method: String,
+        /// What the call was for, such as the transaction it looked up;
+        /// empty when the method says it all.
+        context: String,
+        /// Core's JSON-RPC code (-5 invalid address or key, -8 invalid
+        /// parameter, ...).
+        code: i64,
+        /// Core's message.
+        message: String,
+    },
+    /// The request never got an answer: connection refused, reset, DNS.
+    #[error("environment unavailable: {message}")]
+    #[non_exhaustive]
+    Transport {
+        /// The call and why it got no answer.
+        message: String,
+    },
+    /// The node answered 401: it refused the credentials.
+    #[error("environment unavailable: {message}")]
+    #[non_exhaustive]
+    Auth {
+        /// The call and the node's status.
+        message: String,
+    },
+    /// The RPC cookie file cannot be used, so no request was sent with it.
+    /// The message leaves the path out, so a server can show it without its
+    /// file layout.
+    #[error("environment unavailable: cannot read the RPC cookie file: {problem}")]
+    #[non_exhaustive]
+    CookieUnreadable {
+        /// The file, when one was named.
+        path: Option<PathBuf>,
+        /// Why it cannot be used.
+        problem: CookieProblem,
+    },
+    /// No RPC credentials were given at all: no user and password, no cookie
+    /// file, and no datadir to find one in. Stealth's own settings are
+    /// missing, so no request was sent.
+    #[error("environment unavailable: no RPC credentials given: no user and password, and no cookie file or datadir to find one in")]
+    #[non_exhaustive]
+    NoCredentials {},
+    /// The node answered 403: `rpcwhitelist` leaves the call out, or
+    /// `rpcallowip` this host.
     #[error(
         "{method}: forbidden by the node (rpcwhitelist or rpcallowip){}",
         if detail.is_empty() { String::new() } else { format!(": {detail}") }
     )]
-    RpcForbidden { method: String, detail: String },
+    #[non_exhaustive]
+    RpcForbidden {
+        /// The RPC method refused.
+        method: String,
+        /// The reply body, empty for Core's bare 403.
+        detail: String,
+    },
+    /// Stealth's own node settings are unusable: a config file it cannot
+    /// read, an RPC URL that is not a plain `http://host:port`.
+    #[error("environment unavailable: {message}")]
+    #[non_exhaustive]
+    Config {
+        /// Which setting and why.
+        message: String,
+    },
+    /// The node is up but cannot take the request yet: it is starting up,
+    /// its work queue is full, it is still loading its mempool, or the
+    /// wallet is still rescanning. Trying again later helps.
+    #[error("environment unavailable: {message}")]
+    #[non_exhaustive]
+    NodeBusy {
+        /// The call and the node's answer.
+        message: String,
+        /// Core's JSON-RPC code when it answered with one (-28 starting up,
+        /// -4 a wallet still rescanning).
+        rpc_code: Option<i64>,
+    },
+    /// The node answered something Stealth cannot read: not JSON, a field
+    /// missing or out of range, fewer batch replies than requests.
+    #[error("environment unavailable: {message}")]
+    #[non_exhaustive]
+    UnexpectedReply {
+        /// The call and what could not be read.
+        message: String,
+    },
+    /// The node cannot serve the history.
+    #[error("the node cannot serve this history: {message}")]
+    #[non_exhaustive]
+    HistoryUnavailable {
+        /// Why.
+        reason: HistoryUnavailableReason,
+        /// The call and the node's answer, or what the node lacks.
+        message: String,
+    },
     /// The scan stopped before loading a history above its limit.
     #[error(
         "{of} holds {tx_count} transactions, more than the limit of {limit}; \
          loading it can take long and put a heavy load on the node"
     )]
+    #[non_exhaustive]
     HistoryTooLarge {
+        /// Whose history was counted.
         of: HistoryOf,
+        /// How many transactions it holds.
         tx_count: u64,
+        /// The limit it is above.
         limit: u64,
     },
-    #[error("invalid detector thresholds: {0}")]
-    InvalidThresholds(String),
-    #[error("analysis execution failed: {0}")]
-    Execution(String),
+    /// The detector thresholds the caller configured cannot go together.
+    #[error("invalid detector thresholds: {message}")]
+    #[non_exhaustive]
+    InvalidThresholds {
+        /// Which thresholds and why.
+        message: String,
+    },
+    /// The scan was cancelled before it finished.
+    #[error("environment unavailable: the scan was cancelled")]
+    #[non_exhaustive]
+    Cancelled {
+        /// Whether the node aborted the scan's rescan (`abortrescan`),
+        /// rather than the caller cancelling the scan.
+        on_node: bool,
+    },
+    /// A failure on this machine that is no input's or node's fault.
+    #[error("environment unavailable: {message}")]
+    #[non_exhaustive]
+    Internal {
+        /// What failed.
+        message: String,
+    },
+}
+
+/// One constructor per variant, with the variant's fields in order
+/// (field documentation on the variant): the way to build an error outside
+/// this crate, where every variant is `#[non_exhaustive]`.
+impl AnalysisError {
+    /// Builds [`Self::EmptyDescriptor`].
+    pub fn empty_descriptor(input: InputRef) -> Self {
+        Self::EmptyDescriptor { input }
+    }
+
+    /// Builds [`Self::DescriptorNormalization`].
+    pub fn descriptor_normalization(
+        descriptor: impl Into<String>,
+        message: impl Into<String>,
+    ) -> Self {
+        Self::DescriptorNormalization {
+            descriptor: descriptor.into(),
+            message: message.into(),
+        }
+    }
+
+    /// Builds [`Self::PrivateKeyDetected`].
+    pub fn private_key_detected(input: InputRef) -> Self {
+        Self::PrivateKeyDetected { input }
+    }
+
+    /// Builds [`Self::MultisigKeyUnsupported`].
+    pub fn multisig_key_unsupported(input: InputRef) -> Self {
+        Self::MultisigKeyUnsupported { input }
+    }
+
+    /// Builds [`Self::TransactionNotFound`].
+    pub fn transaction_not_found(
+        txid: Txid,
+        vout: Option<u32>,
+        message: impl Into<String>,
+    ) -> Self {
+        Self::TransactionNotFound {
+            txid,
+            vout,
+            message: message.into(),
+        }
+    }
+
+    /// Builds [`Self::EnvironmentUnavailable`].
+    pub fn environment_unavailable(message: impl Into<String>) -> Self {
+        Self::EnvironmentUnavailable {
+            message: message.into(),
+        }
+    }
+
+    /// Builds [`Self::Rpc`].
+    pub fn rpc(
+        method: impl Into<String>,
+        context: impl Into<String>,
+        code: i64,
+        message: impl Into<String>,
+    ) -> Self {
+        Self::Rpc {
+            method: method.into(),
+            context: context.into(),
+            code,
+            message: message.into(),
+        }
+    }
+
+    /// Builds [`Self::Transport`].
+    pub fn transport(message: impl Into<String>) -> Self {
+        Self::Transport {
+            message: message.into(),
+        }
+    }
+
+    /// Builds [`Self::Auth`].
+    pub fn auth(message: impl Into<String>) -> Self {
+        Self::Auth {
+            message: message.into(),
+        }
+    }
+
+    /// Builds [`Self::CookieUnreadable`].
+    pub fn cookie_unreadable(path: Option<PathBuf>, problem: CookieProblem) -> Self {
+        Self::CookieUnreadable { path, problem }
+    }
+
+    /// Builds [`Self::NoCredentials`].
+    pub fn no_credentials() -> Self {
+        Self::NoCredentials {}
+    }
+
+    /// Builds [`Self::RpcForbidden`].
+    pub fn rpc_forbidden(method: impl Into<String>, detail: impl Into<String>) -> Self {
+        Self::RpcForbidden {
+            method: method.into(),
+            detail: detail.into(),
+        }
+    }
+
+    /// Builds [`Self::Config`].
+    pub fn config(message: impl Into<String>) -> Self {
+        Self::Config {
+            message: message.into(),
+        }
+    }
+
+    /// Builds [`Self::NodeBusy`].
+    pub fn node_busy(message: impl Into<String>, rpc_code: Option<i64>) -> Self {
+        Self::NodeBusy {
+            message: message.into(),
+            rpc_code,
+        }
+    }
+
+    /// Builds [`Self::UnexpectedReply`].
+    pub fn unexpected_reply(message: impl Into<String>) -> Self {
+        Self::UnexpectedReply {
+            message: message.into(),
+        }
+    }
+
+    /// Builds [`Self::HistoryUnavailable`].
+    pub fn history_unavailable(
+        reason: HistoryUnavailableReason,
+        message: impl Into<String>,
+    ) -> Self {
+        Self::HistoryUnavailable {
+            reason,
+            message: message.into(),
+        }
+    }
+
+    /// Builds [`Self::HistoryTooLarge`].
+    pub fn history_too_large(of: HistoryOf, tx_count: u64, limit: u64) -> Self {
+        Self::HistoryTooLarge {
+            of,
+            tx_count,
+            limit,
+        }
+    }
+
+    /// Builds [`Self::InvalidThresholds`].
+    pub fn invalid_thresholds(message: impl Into<String>) -> Self {
+        Self::InvalidThresholds {
+            message: message.into(),
+        }
+    }
+
+    /// Builds [`Self::Cancelled`].
+    pub fn cancelled(on_node: bool) -> Self {
+        Self::Cancelled { on_node }
+    }
+
+    /// Builds [`Self::Internal`].
+    pub fn internal(message: impl Into<String>) -> Self {
+        Self::Internal {
+            message: message.into(),
+        }
+    }
+}
+
+/// Which of the scan's inputs an error is about, by kind and position: never
+/// its text, which may hold a key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum InputRef {
+    /// Of the descriptors or addresses to scan, the one numbered from 1 in
+    /// the order given.
+    Descriptor(usize),
+    /// Of the descriptors given to tell the user's own inputs, the one
+    /// numbered from 1.
+    OwnDescriptor(usize),
+    /// The addresses of the pasted outputs, scanned for their history.
+    PastedAddresses,
+    /// An input whose place the code that refused it does not know, such
+    /// as a gateway handed one descriptor.
+    Unplaced,
+}
+
+impl std::fmt::Display for InputRef {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Descriptor(n) => write!(f, "descriptor {n}"),
+            Self::OwnDescriptor(n) => write!(f, "own descriptor {n}"),
+            Self::PastedAddresses => f.write_str("the pasted outputs' addresses"),
+            Self::Unplaced => f.write_str("a descriptor"),
+        }
+    }
+}
+
+/// The call an RPC error answered, after what it was for.
+fn call(context: &str, method: &str) -> String {
+    if context.is_empty() {
+        method.to_owned()
+    } else {
+        format!("{context}: {method}")
+    }
+}
+
+/// Why an RPC cookie file cannot be used.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum CookieProblem {
+    /// No cookie file in any of the places Core writes one.
+    NotFound,
+    /// The file cannot be read, for the operating system's reason. Built
+    /// outside this crate with [`CookieProblem::unreadable`].
+    #[non_exhaustive]
+    Unreadable {
+        /// The reason, as [`std::io::Error::kind`] gives it.
+        io_kind: std::io::ErrorKind,
+    },
+    /// The file is not `user:password`.
+    Malformed,
+}
+
+impl CookieProblem {
+    /// Builds [`Self::Unreadable`].
+    pub fn unreadable(io_kind: std::io::ErrorKind) -> Self {
+        Self::Unreadable { io_kind }
+    }
+}
+
+impl std::fmt::Display for CookieProblem {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotFound => f.write_str("no cookie file where Bitcoin Core writes one"),
+            Self::Unreadable { io_kind } => f.write_str(&io_reason(*io_kind)),
+            Self::Malformed => f.write_str("it does not hold user:password"),
+        }
+    }
+}
+
+/// The operating system's reason in the words a user would use: "not found"
+/// rather than the standard library's "entity not found".
+fn io_reason(kind: std::io::ErrorKind) -> String {
+    match kind {
+        std::io::ErrorKind::NotFound => "not found".to_owned(),
+        std::io::ErrorKind::PermissionDenied => "permission denied".to_owned(),
+        other => other.to_string(),
+    }
+}
+
+/// Why the node cannot serve a scan's history.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum HistoryUnavailableReason {
+    /// Wallet support disabled, or a build without descriptor wallets.
+    NoWalletSupport,
+    /// The blocks to rescan were pruned.
+    Pruned,
+    /// The blocks to rescan are not validated yet behind an assumeutxo
+    /// snapshot.
+    AssumeUtxo,
+    /// A confirmed transaction of the history can only be looked up with a
+    /// synced `-txindex`, which the node does not have.
+    NoTxindex,
 }
 
 /// Whose history a scan counted against its limit.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum HistoryOf {
     /// The scanned descriptors' (an xpub's, an address's) own history.
     #[default]
     Wallet,
     /// The addresses of the outputs a UTXO scan was given.
     PastedAddresses,
+}
+
+impl HistoryOf {
+    /// The stable name of whose history it is, for answers a program reads:
+    /// `wallet` or `pasted_addresses`.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Wallet => "wallet",
+            Self::PastedAddresses => "pasted_addresses",
+        }
+    }
 }
 
 impl std::fmt::Display for HistoryOf {
@@ -96,6 +528,16 @@ mod tests {
     // a published spec vector, used here only to prove redaction.
     const BIP32_VECTOR1_XPRV: &str = "xprv9s21ZrQH143K3QTDL4LXw2F7HEK3wJUD2nW2nRk4stbPy6cq3jP\
                                       PqjiChkVvvNKmPGJxWUtg6LnF5kejMRNNU3TGtRBeJgk33yuGBxrMPHi";
+    const TXID: &str = "4a5e1e4baab89f3a32518a88c31bc87f618f76673e2cc77ab2127b7afdeda33b";
+
+    fn rpc(context: &str, method: &str) -> AnalysisError {
+        AnalysisError::Rpc {
+            method: method.into(),
+            context: context.into(),
+            code: -18,
+            message: "no wallet".into(),
+        }
+    }
 
     #[test]
     fn descriptor_normalization_display_redacts_private_keys() {
@@ -112,6 +554,87 @@ mod tests {
     }
 
     #[test]
+    fn the_node_failures_print_what_the_environment_error_printed() {
+        assert_eq!(
+            rpc("", "listunspent").to_string(),
+            "environment unavailable: listunspent: no wallet"
+        );
+        assert_eq!(
+            rpc("scan wallet", "listunspent").to_string(),
+            "environment unavailable: scan wallet: listunspent: no wallet"
+        );
+        for error in [
+            AnalysisError::Transport {
+                message: "x".into(),
+            },
+            AnalysisError::Auth {
+                message: "x".into(),
+            },
+            AnalysisError::Config {
+                message: "x".into(),
+            },
+            AnalysisError::UnexpectedReply {
+                message: "x".into(),
+            },
+            AnalysisError::Internal {
+                message: "x".into(),
+            },
+            AnalysisError::NodeBusy {
+                message: "x".into(),
+                rpc_code: None,
+            },
+        ] {
+            assert_eq!(error.to_string(), "environment unavailable: x", "{error:?}");
+        }
+    }
+
+    #[test]
+    fn a_missing_transaction_and_an_environment_error_print_as_before() {
+        let txid: Txid = TXID.parse().unwrap();
+        assert_eq!(
+            AnalysisError::transaction_not_found(
+                txid,
+                None,
+                format!("getrawtransaction {TXID}: gone")
+            )
+            .to_string(),
+            format!("transaction not found: getrawtransaction {TXID}: gone")
+        );
+        assert_eq!(
+            AnalysisError::environment_unavailable("x").to_string(),
+            "environment unavailable: x"
+        );
+    }
+    #[test]
+    fn a_cookie_error_never_prints_its_path() {
+        let error = AnalysisError::CookieUnreadable {
+            path: Some(PathBuf::from("/home/alice/.bitcoin/.cookie")),
+            problem: CookieProblem::Malformed,
+        };
+        let rendered = error.to_string();
+        assert!(!rendered.contains("alice"), "{rendered}");
+        assert!(
+            rendered.contains("does not hold user:password"),
+            "{rendered}"
+        );
+        for (problem, says) in [
+            (CookieProblem::NotFound, "no cookie file"),
+            (
+                CookieProblem::Unreadable {
+                    io_kind: std::io::ErrorKind::PermissionDenied,
+                },
+                "permission denied",
+            ),
+        ] {
+            let error = AnalysisError::CookieUnreadable {
+                path: None,
+                problem,
+            };
+            assert!(error.to_string().contains(says), "{error}");
+        }
+    }
+
+    #[test]
     fn descriptor_normalization_display_keeps_public_keys() {
         let xpub = "xpub661MyMwAqRbcFtXgS5sYJABqqG9YLmC4Q1Rdap9gSE8Nqtwyb\
                     GhePY2gZ29ESFjqJoCu1Rupje8YtGqsefD265TMg7usUDFdp6W1EGMcet8";
@@ -122,5 +645,73 @@ mod tests {
         let rendered = error.to_string();
         assert!(rendered.contains(xpub), "{rendered}");
         assert!(!rendered.contains("[redacted private key]"), "{rendered}");
+    }
+
+    #[test]
+    fn each_input_is_named_by_kind_and_position() {
+        for (input, says) in [
+            (InputRef::Descriptor(1), "descriptor 1"),
+            (InputRef::OwnDescriptor(2), "own descriptor 2"),
+            (InputRef::PastedAddresses, "the pasted outputs' addresses"),
+            (InputRef::Unplaced, "a descriptor"),
+        ] {
+            assert_eq!(input.to_string(), says);
+        }
+    }
+
+    #[test]
+    fn a_missing_or_unreadable_cookie_reads_as_the_user_would_say_it() {
+        let says = |io_kind| {
+            AnalysisError::cookie_unreadable(None, CookieProblem::unreadable(io_kind)).to_string()
+        };
+        assert!(says(std::io::ErrorKind::NotFound).ends_with(": not found"));
+        assert!(says(std::io::ErrorKind::PermissionDenied).ends_with(": permission denied"));
+    }
+
+    #[test]
+    fn no_credentials_at_all_is_not_a_cookie_problem() {
+        let error = AnalysisError::no_credentials();
+        let rendered = error.to_string();
+        assert!(rendered.contains("no RPC credentials given"), "{rendered}");
+        assert!(!rendered.contains("cookie file:"), "{rendered}");
+    }
+
+    #[test]
+    fn each_constructor_builds_its_variant() {
+        let txid: Txid = TXID.parse().unwrap();
+        assert_eq!(
+            AnalysisError::rpc("getblock", "", -5, "gone"),
+            AnalysisError::Rpc {
+                method: "getblock".into(),
+                context: String::new(),
+                code: -5,
+                message: "gone".into(),
+            }
+        );
+        assert_eq!(
+            AnalysisError::transaction_not_found(txid, Some(1), "m"),
+            AnalysisError::TransactionNotFound {
+                txid,
+                vout: Some(1),
+                message: "m".into(),
+            }
+        );
+        assert_eq!(
+            AnalysisError::node_busy("m", Some(-28)),
+            AnalysisError::NodeBusy {
+                message: "m".into(),
+                rpc_code: Some(-28),
+            }
+        );
+        assert_eq!(
+            AnalysisError::cancelled(true),
+            AnalysisError::Cancelled { on_node: true }
+        );
+    }
+
+    #[test]
+    fn whose_history_has_a_stable_name() {
+        assert_eq!(HistoryOf::Wallet.name(), "wallet");
+        assert_eq!(HistoryOf::PastedAddresses.name(), "pasted_addresses");
     }
 }

@@ -213,14 +213,14 @@ impl<'a, G: BlockchainGateway + ?Sized> AnalysisEngine<'a, G> {
             Ok(full) => Ok((0, merge_chain_history(history, full))),
             // A user whose rpcwhitelist leaves out a call this load needs
             // cannot have the history served either.
-            Err(AnalysisError::HistoryUnavailable(_) | AnalysisError::RpcForbidden { .. }) => {
+            Err(AnalysisError::HistoryUnavailable { .. } | AnalysisError::RpcForbidden { .. }) => {
                 Ok((addresses.len(), HashSet::new()))
             }
             // Without a synced txindex the node cannot look up the address's
             // older txs; with one, a missing wallet tx is a real failure.
-            Err(AnalysisError::TransactionNotFound(message)) => {
+            Err(missing @ AnalysisError::TransactionNotFound { .. }) => {
                 if self.gateway.txindex_synced()? {
-                    Err(AnalysisError::TransactionNotFound(message))
+                    Err(missing)
                 } else {
                     Ok((addresses.len(), HashSet::new()))
                 }
@@ -380,12 +380,15 @@ impl<'a, G: BlockchainGateway + ?Sized> AnalysisEngine<'a, G> {
 fn name_pasted_output(error: AnalysisError, utxo: &UtxoInput) -> AnalysisError {
     let place = format!("pasted output {}:{}", utxo.txid, utxo.vout);
     match error {
-        AnalysisError::EnvironmentUnavailable(message) => {
-            AnalysisError::EnvironmentUnavailable(format!("{place}: {message}"))
+        AnalysisError::EnvironmentUnavailable { message, .. } => {
+            AnalysisError::environment_unavailable(format!("{place}: {message}"))
         }
-        AnalysisError::TransactionNotFound(message) => {
-            AnalysisError::TransactionNotFound(format!("{place}: {message}"))
-        }
+        AnalysisError::TransactionNotFound {
+            txid,
+            vout,
+            message,
+            ..
+        } => AnalysisError::transaction_not_found(txid, vout, format!("{place}: {message}")),
         other => other,
     }
 }
