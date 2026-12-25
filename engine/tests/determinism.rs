@@ -919,3 +919,165 @@ fn cluster_merge_flags_a_shared_funding_tx_with_an_unresolved_input() {
     let history = shared_funding_with(vec![], vin(txid(0x5E3), 0));
     assert_eq!(cluster_merges(&history).len(), 1);
 }
+
+// ─── one output spent by two of the wallet's transactions ───────────────────
+
+/// A dust coin of ours, output 0 of a stranger's payment deep in the chain, spent by each of
+/// `spends`, a txid and its confirmations, into a stranger's address.
+fn dust_spent_by(spends: &[(Txid, u32)]) -> (Txid, WalletHistory) {
+    let ours = wpkh(220);
+    let funding = txid(0x700);
+    let paid = DecodedTransaction {
+        confirmations: 20,
+        ..tx(funding, vec![vin(txid(0x7FF), 0)], vec![out(0, &ours, 500)])
+    };
+    let spent = spends
+        .iter()
+        .map(|&(id, confirmations)| DecodedTransaction {
+            confirmations,
+            ..tx(id, vec![vin(funding, 0)], vec![out(0, &wpkh(221), 300)])
+        });
+    let history = WalletHistory {
+        wallet_txs: std::iter::once(recv(funding, &ours, 500, 20))
+            .chain(spends.iter().map(|&(id, _)| sent(id)))
+            .collect(),
+        utxos: vec![],
+        transactions: std::iter::once(paid)
+            .chain(spent)
+            .map(|t| (t.txid, t))
+            .collect(),
+        internal_addresses: HashSet::new(),
+        derived_addresses: HashSet::from([ours.clone()]),
+        ranged_addresses: HashSet::from([ours]),
+        left_out: Default::default(),
+        used_past_derived_range: false,
+    };
+    (funding, history)
+}
+
+#[test]
+fn an_output_spent_twice_is_read_as_spent_by_the_deeper_spend_in_every_scan() {
+    let (low, high) = (txid(0x701), txid(0x702));
+    assert!(low < high);
+    // The deeper spend is the chain's; at one depth neither is, and the lower txid is read.
+    for (spends, kept, status) in [
+        ([(low, 0), (high, 10)], high, "spent"),
+        ([(low, 10), (high, 0)], low, "spent"),
+        ([(low, 5), (high, 10)], high, "spent"),
+        ([(low, 10), (high, 5)], low, "spent"),
+        ([(high, 0), (low, 0)], low, "unknown"),
+        ([(high, 10), (low, 10)], low, "spent"),
+    ] {
+        // Each graph walks its history's map in an order of its own.
+        for _ in 0..32 {
+            let (funding, history) = dust_spent_by(&spends);
+            let graph = TxGraph::from_wallet_history(history);
+            assert_eq!(
+                graph.spending_index.get(&(funding, 0)),
+                Some(&kept),
+                "{spends:?}"
+            );
+            let report = graph.detect_all(&DetectorThresholds::default(), None, None);
+            let dust: Vec<_> = report
+                .findings
+                .iter()
+                .filter(|f| f.vulnerability_type == VulnerabilityType::Dust)
+                .filter_map(|f| f.details.as_ref()?.get("status")?.as_str())
+                .collect();
+            assert_eq!(dust, vec![status], "{spends:?}");
+        }
+    }
+}
+
+#[test]
+fn the_spending_index_holds_only_spends_the_wallet_made() {
+    // A coin of ours spent by a tx the history holds but the wallet does not list, and a
+    // coinbase of ours, whose input spends no output: neither is indexed.
+    let ours = wpkh(223);
+    let (funding, stranger, reward) = (txid(0x720), txid(0x721), txid(0x722));
+    let coinbase = TxInputRef {
+        previous_txid: Txid::all_zeros(),
+        previous_vout: u32::MAX,
+        coinbase: true,
+        ..vin(Txid::all_zeros(), 0)
+    };
+    let history = WalletHistory {
+        wallet_txs: vec![
+            recv(funding, &ours, 50_000, 10),
+            recv(reward, &ours, 60_000, 10),
+        ],
+        utxos: vec![],
+        transactions: [
+            tx(
+                funding,
+                vec![vin(txid(0x7FE), 0)],
+                vec![out(0, &ours, 50_000)],
+            ),
+            tx(
+                stranger,
+                vec![vin(funding, 0)],
+                vec![out(0, &wpkh(224), 40_000)],
+            ),
+            tx(reward, vec![coinbase], vec![out(0, &ours, 60_000)]),
+        ]
+        .into_iter()
+        .map(|t| (t.txid, t))
+        .collect(),
+        internal_addresses: HashSet::new(),
+        derived_addresses: HashSet::from([ours.clone()]),
+        ranged_addresses: HashSet::from([ours]),
+        left_out: Default::default(),
+        used_past_derived_range: false,
+    };
+    // Only the funding tx's own spend of its parent.
+    let graph = TxGraph::from_wallet_history(history);
+    assert_eq!(
+        graph.spending_index,
+        HashMap::from([((txid(0x7FE), 0), funding)])
+    );
+}
+
+#[test]
+fn age_spread_names_the_same_coins_whatever_order_the_node_lists_them() {
+    // Two coins of one block at each end of the range, the newest of one transaction, one
+    // of them pasted twice with another amount.
+    let ours = wpkh(222);
+    let (old_a, old_b, new) = (txid(0x711), txid(0x712), txid(0x713));
+    let coins = vec![
+        utxo(old_a, 0, &ours, 20_000, 120),
+        utxo(old_b, 0, &ours, 10_000, 120),
+        utxo(new, 0, &ours, 50_000, 5),
+        utxo(new, 1, &ours, 40_000, 5),
+        utxo(new, 1, &ours, 35_000, 5),
+    ];
+    let reversed: Vec<Utxo> = coins.iter().rev().cloned().collect();
+    for utxos in [coins, reversed] {
+        let history = WalletHistory {
+            wallet_txs: vec![],
+            utxos,
+            transactions: HashMap::new(),
+            internal_addresses: HashSet::new(),
+            derived_addresses: HashSet::from([ours.clone()]),
+            ranged_addresses: HashSet::from([ours.clone()]),
+            left_out: Default::default(),
+            used_past_derived_range: false,
+        };
+        let report = TxGraph::from_wallet_history(history).detect_all(
+            &DetectorThresholds::default(),
+            None,
+            None,
+        );
+        let spread = report
+            .findings
+            .iter()
+            .find(|f| f.vulnerability_type == VulnerabilityType::UtxoAgeSpread)
+            .and_then(|f| f.details.clone())
+            .expect("age spread");
+        // Ties go by outpoint, then amount: the oldest end names the lowest, the newest the
+        // highest.
+        assert_eq!(spread["oldest"]["txid"], old_a.to_string());
+        assert_eq!(spread["oldest"]["amount_sats"], 20_000);
+        assert_eq!(spread["newest"]["txid"], new.to_string());
+        assert_eq!(spread["newest"]["amount_sats"], 40_000);
+    }
+}

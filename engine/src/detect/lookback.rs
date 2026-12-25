@@ -26,7 +26,8 @@ impl TxGraph {
         }
 
         let mut aged: Vec<_> = our_utxos.iter().map(|u| (u, u.confirmations)).collect();
-        aged.sort_by_key(|b| std::cmp::Reverse(b.1));
+        // Coins of one block by outpoint, then amount (one pasted twice), not as listed.
+        aged.sort_by_key(|b| (std::cmp::Reverse(b.1), b.0.txid, b.0.vout, b.0.amount));
 
         let (Some(oldest), Some(newest)) = (aged.first(), aged.last()) else {
             return;

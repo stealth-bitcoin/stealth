@@ -1104,6 +1104,11 @@ fn thresholds() -> impl Strategy<Value = DetectorThresholds> {
 }
 
 fn scan(s: &Scenario, thresholds: &DetectorThresholds) -> Report {
+    scan_graph(&TxGraph::from_wallet_history(build(s)), s, thresholds)
+}
+
+/// The report of `graph`, built from `s`.
+fn scan_graph(graph: &TxGraph, s: &Scenario, thresholds: &DetectorThresholds) -> Report {
     let slots = |set: &Option<HashSet<u8>>| {
         set.as_ref()
             .map(|set| set.iter().map(|&n| txid(n)).collect::<HashSet<_>>())
@@ -1115,7 +1120,22 @@ fn scan(s: &Scenario, thresholds: &DetectorThresholds) -> Report {
             .get_or_insert_with(HashSet::new)
             .insert(txid(EXCHANGE_SLOT));
     }
-    TxGraph::from_wallet_history(build(s)).detect_all(thresholds, risky.as_ref(), exchange.as_ref())
+    graph.detect_all(thresholds, risky.as_ref(), exchange.as_ref())
+}
+
+/// `history` with its coins listed in another order: reversed, then turned by `turn`.
+fn relisted(history: WalletHistory, turn: usize) -> WalletHistory {
+    let count = history.utxos.len();
+    let utxos = history
+        .utxos
+        .iter()
+        .rev()
+        .cycle()
+        .skip(turn.checked_rem(count).unwrap_or(0))
+        .take(count)
+        .cloned()
+        .collect();
+    WalletHistory { utxos, ..history }
 }
 
 fn assert_described(report: &Report) -> Result<(), TestCaseError> {
@@ -1151,6 +1171,27 @@ proptest! {
     ) {
         let report = scan(&s, &thresholds);
         assert_described(&report)?;
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig {
+        cases: 256,
+        failure_persistence: Some(Box::new(FileFailurePersistence::WithSource(
+            "proptest-regressions",
+        ))),
+        ..ProptestConfig::default()
+    })]
+
+    // Each graph walks its maps in an order of its own, and the node lists the coins in an
+    // order of its own, so a report that leans on either differs between the two.
+    #[test]
+    fn two_graphs_of_one_history_give_one_report(s in scenario(), turn in any::<usize>()) {
+        let thresholds = DetectorThresholds::default();
+        let first = scan_graph(&TxGraph::from_wallet_history(build(&s)), &s, &thresholds);
+        let relisted = TxGraph::from_wallet_history(relisted(build(&s), turn));
+        let second = scan_graph(&relisted, &s, &thresholds);
+        prop_assert_eq!(first, second);
     }
 }
 
