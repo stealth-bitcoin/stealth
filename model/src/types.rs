@@ -408,9 +408,9 @@ mod summary_tests {
 pub fn btc_to_amount(btc: f64) -> Result<Amount, AnalysisError> {
     let max_btc = Amount::MAX_MONEY.to_btc();
     if !btc.is_finite() || btc < 0.0 || btc > max_btc {
-        return Err(AnalysisError::environment_unavailable(format!(
-            "invalid BTC amount from the node: {btc}"
-        )));
+        return Err(AnalysisError::UnexpectedReply {
+            message: format!("invalid BTC amount from the node: {btc}"),
+        });
     }
     Ok(Amount::from_sat((btc * 1e8).round() as u64))
 }
@@ -483,7 +483,11 @@ mod amount_tests {
             f64::NEG_INFINITY,
             21_000_000.00000001,
         ] {
-            assert!(btc_to_amount(btc).is_err(), "{btc} must be rejected");
+            let error = btc_to_amount(btc).expect_err("must be rejected");
+            assert!(
+                matches!(error, AnalysisError::UnexpectedReply { .. }),
+                "{btc}: {error:?}"
+            );
         }
     }
 }

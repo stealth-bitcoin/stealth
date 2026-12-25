@@ -59,9 +59,11 @@ impl BitcoinCoreRpc {
                 format!("importdescriptors: {messages}"),
             ));
         }
-        Err(AnalysisError::environment_unavailable(format!(
-            "importdescriptors: {messages}"
-        )))
+        // Core's code of the first failure; the message keeps every one.
+        Err(match failures.iter().find_map(|error| error.code) {
+            Some(code) => AnalysisError::rpc("importdescriptors", String::new(), code, messages),
+            None => AnalysisError::unexpected_reply(format!("importdescriptors: {messages}")),
+        })
     }
 
     pub(crate) fn create_watch_only_wallet(&self, wallet_name: &str) -> Result<(), AnalysisError> {
@@ -150,9 +152,7 @@ impl BitcoinCoreRpc {
     ) -> Result<(), AnalysisError> {
         self.import_descriptors(wallet_name, descriptors, sink)?;
         if sink.as_ref().is_some_and(ScanProgress::cancel_requested) {
-            return Err(AnalysisError::environment_unavailable(
-                "scan cancelled before the cache wallet was complete",
-            ));
+            return Err(AnalysisError::cancelled(false));
         }
         let marker = self.marker_address(descriptors)?;
         self.call::<Value>(
@@ -202,7 +202,7 @@ impl BitcoinCoreRpc {
         addresses
             .into_iter()
             .next()
-            .ok_or_else(|| AnalysisError::environment_unavailable("descriptor derives no address"))
+            .ok_or_else(|| AnalysisError::unexpected_reply("descriptor derives no address"))
     }
 
     // Import the descriptors into an already-created wallet, forwarding
@@ -520,12 +520,26 @@ mod tests {
 
     #[test]
     fn a_rescan_over_pruned_or_unsynced_blocks_is_history_unavailable() {
-        for suffix in [PRUNED, ASSUMEUTXO] {
+        for (suffix, why) in [
+            (
+                PRUNED,
+                stealth_model::error::HistoryUnavailableReason::Pruned,
+            ),
+            (
+                ASSUMEUTXO,
+                stealth_model::error::HistoryUnavailableReason::AssumeUtxo,
+            ),
+        ] {
             match BitcoinCoreRpc::check_imports(&[rescan_failure(suffix)]) {
-                Err(AnalysisError::HistoryUnavailable { message, .. }) => assert!(
-                    message.starts_with("importdescriptors: Rescan failed"),
-                    "{message}"
-                ),
+                Err(AnalysisError::HistoryUnavailable {
+                    reason, message, ..
+                }) => {
+                    assert_eq!(reason, why, "{suffix}");
+                    assert!(
+                        message.starts_with("importdescriptors: Rescan failed"),
+                        "{message}"
+                    );
+                }
                 other => panic!("{suffix}: {other:?}"),
             }
         }
@@ -534,8 +548,13 @@ mod tests {
     #[test]
     fn a_rescan_failure_from_corruption_fails_the_scan() {
         match BitcoinCoreRpc::check_imports(&[rescan_failure(CORRUPTION)]) {
-            Err(AnalysisError::EnvironmentUnavailable { message, .. }) => {
-                assert!(message.starts_with("importdescriptors: "), "{message}");
+            Err(AnalysisError::Rpc {
+                method,
+                code: -1,
+                message,
+                ..
+            }) => {
+                assert_eq!(method, "importdescriptors");
                 assert!(
                     message.contains("potentially caused by data corruption"),
                     "{message}"
@@ -552,9 +571,15 @@ mod tests {
                 rescan_failure(PRUNED),
                 import(code, "bad descriptor"),
             ]);
+            // The first failure's code is the rescan's -1; the message keeps both.
             match result {
-                Err(AnalysisError::EnvironmentUnavailable { message, .. }) => {
-                    assert!(message.starts_with("importdescriptors: "), "{message}");
+                Err(AnalysisError::Rpc {
+                    method,
+                    code: -1,
+                    message,
+                    ..
+                }) => {
+                    assert_eq!(method, "importdescriptors");
                     assert!(message.contains("bad descriptor"), "{message}");
                 }
                 other => panic!("{code}: {other:?}"),
@@ -569,7 +594,7 @@ mod tests {
     }
 
     #[test]
-    fn a_wallet_error_on_importdescriptors_fails_the_scan_with_cores_message() {
+    fn a_wallet_still_rescanning_on_importdescriptors_is_a_busy_node() {
         use stealth_model::gateway::{BlockchainGateway, ResolvedDescriptor};
         let rpc = fake_node(
             "importdescriptors",
@@ -587,12 +612,13 @@ mod tests {
                 &HistoryLimit::default(),
             )
             .expect_err("the import call failed");
-        match error {
-            AnalysisError::EnvironmentUnavailable { message, .. } => {
-                assert_eq!(message, "importdescriptors: Wallet is currently rescanning")
-            }
-            other => panic!("{other:?}"),
-        }
+        assert_eq!(
+            error,
+            AnalysisError::node_busy(
+                "importdescriptors: Wallet is currently rescanning",
+                Some(-4)
+            )
+        );
     }
 
     #[test]
@@ -605,10 +631,80 @@ mod tests {
             assert!(
                 matches!(
                     BitcoinCoreRpc::check_imports(&[result]),
-                    Err(AnalysisError::EnvironmentUnavailable { .. })
+                    Err(AnalysisError::Rpc { .. })
                 ),
                 "must fail the scan"
             );
         }
+    }
+
+    #[test]
+    fn a_descriptor_that_derives_no_marker_address_is_an_unexpected_reply() {
+        let rpc = crate::test_support::answering_node(vec![("deriveaddresses", json!([]))]);
+        let descriptor = ResolvedDescriptor {
+            desc: format!("addr({ADDR})"),
+            internal: false,
+            active: false,
+            range_end: 0,
+        };
+        let error = rpc
+            .marker_address(&[descriptor])
+            .expect_err("no address to mark");
+        assert!(
+            matches!(error, AnalysisError::UnexpectedReply { .. }),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn an_import_error_without_a_code_is_a_reply_that_cannot_be_read() {
+        let failure: super::ImportResult = serde_json::from_value(json!({
+            "success": false,
+            "error": { "message": "no code here" },
+        }))
+        .unwrap();
+        assert_eq!(
+            BitcoinCoreRpc::check_imports(&[failure]),
+            Err(AnalysisError::unexpected_reply(
+                "importdescriptors: no code here"
+            ))
+        );
+    }
+
+    #[test]
+    fn a_scan_cancelled_during_the_import_stops_before_marking_the_cache_complete() {
+        use std::sync::{Arc, Mutex};
+        use stealth_model::progress::ScanProgress;
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&calls);
+        let rpc = crate::test_support::serve_node(move |method| {
+            seen.lock().unwrap().push(method.to_owned());
+            let result = match method {
+                "importdescriptors" => json!([{ "success": true }]),
+                "abortrescan" => json!(true),
+                "getwalletinfo" => json!({ "scanning": false }),
+                other => panic!("unexpected call {other}"),
+            };
+            (
+                "200 OK",
+                json!({ "result": result, "error": null }).to_string(),
+            )
+        });
+        let sink = ScanProgress::new();
+        sink.request_cancel();
+        let descriptor = ResolvedDescriptor {
+            desc: format!("addr({ADDR})"),
+            internal: false,
+            active: false,
+            range_end: 0,
+        };
+        let error = rpc
+            .build_cache("w", &[descriptor], &Some(sink))
+            .expect_err("a cancelled scan must not finish the cache");
+        assert_eq!(error, AnalysisError::cancelled(false));
+        assert!(
+            !calls.lock().unwrap().iter().any(|m| m == "setlabel"),
+            "the marker was set on a cancelled build"
+        );
     }
 }

@@ -375,21 +375,15 @@ impl<'a, G: BlockchainGateway + ?Sized> AnalysisEngine<'a, G> {
     }
 }
 
-/// Prefix a node error with the pasted output it came from, so the user
-/// knows which one to check or remove.
+/// Name the pasted output a node error came from, so the user knows which one
+/// to check or remove: a missing transaction takes its vout, any other node
+/// failure the output as its context.
 fn name_pasted_output(error: AnalysisError, utxo: &UtxoInput) -> AnalysisError {
-    let place = format!("pasted output {}:{}", utxo.txid, utxo.vout);
     match error {
-        AnalysisError::EnvironmentUnavailable { message, .. } => {
-            AnalysisError::environment_unavailable(format!("{place}: {message}"))
+        AnalysisError::TransactionNotFound { txid, message, .. } if txid == utxo.txid => {
+            AnalysisError::transaction_not_found(txid, Some(utxo.vout), message)
         }
-        AnalysisError::TransactionNotFound {
-            txid,
-            vout,
-            message,
-            ..
-        } => AnalysisError::transaction_not_found(txid, vout, format!("{place}: {message}")),
-        other => other,
+        other => other.in_context(&format!("pasted output {}:{}", utxo.txid, utxo.vout)),
     }
 }
 

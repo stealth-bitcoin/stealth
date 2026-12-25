@@ -193,30 +193,23 @@ impl BlockchainGateway for FakeGateway {
 
     fn get_transaction(&self, txid: Txid) -> Result<DecodedTransaction, AnalysisError> {
         if self.broken.contains(&txid) {
-            return Err(AnalysisError::environment_unavailable(format!(
-                "bad {txid}"
-            )));
+            return Err(AnalysisError::unexpected_reply(format!("bad {txid}")));
         }
         // Core answers -5 for a tx that left the chain, which the gateway maps to not found.
         if self.vanished.contains(&txid) {
-            return Err(AnalysisError::transaction_not_found(
-                txid,
-                None,
-                format!("gone {txid}"),
-            ));
+            return Err(not_found(txid, "gone"));
         }
-        self.transactions.get(&txid).cloned().ok_or_else(|| {
-            AnalysisError::transaction_not_found(txid, None, format!("unknown {txid}"))
-        })
+        self.transactions
+            .get(&txid)
+            .cloned()
+            .ok_or_else(|| not_found(txid, "unknown"))
     }
 
     fn get_transactions(&self, txids: &[Txid]) -> Result<TxFetchResults, AnalysisError> {
         self.batches.borrow_mut().push(txids.to_vec());
         self.calls.borrow_mut().push("getrawtransaction");
         if self.fail_batches {
-            return Err(AnalysisError::environment_unavailable(
-                "getrawtransaction: timeout",
-            ));
+            return Err(AnalysisError::transport("getrawtransaction: timeout"));
         }
         // As the trait's default: only a tx the node cannot find stays per tx.
         txids
@@ -231,18 +224,12 @@ impl BlockchainGateway for FakeGateway {
     fn outputs_in_utxo_set(&self, outpoints: &[OutPoint]) -> Result<UtxoSetResults, AnalysisError> {
         self.asked.borrow_mut().extend_from_slice(outpoints);
         self.calls.borrow_mut().push("gettxout");
-        let unspent = self
-            .unspent
-            .clone()
-            .map_err(AnalysisError::environment_unavailable)?;
+        let unspent = self.unspent.clone().map_err(AnalysisError::transport)?;
         Ok(outpoints
             .iter()
             .map(|op| {
                 if self.failing.contains(op) {
-                    (
-                        *op,
-                        Err(AnalysisError::environment_unavailable("gettxout: busy")),
-                    )
+                    (*op, Err(AnalysisError::node_busy("gettxout: busy", None)))
                 } else {
                     (*op, Ok(unspent.contains(op)))
                 }
@@ -450,7 +437,7 @@ fn an_ancestor_with_invalid_data_fails_the_scan() {
 
 #[test]
 fn invalid_data_in_the_address_history_fails_the_scan() {
-    let bad = AnalysisError::environment_unavailable("invalid amount -1 BTC in listunspent");
+    let bad = AnalysisError::unexpected_reply("invalid amount -1 BTC in listunspent");
     let gateway = FakeGateway::new(Err(bad.clone()));
     let result = AnalysisEngine::new(&gateway, EngineSettings::default())
         .analyze(ScanTarget::Utxos(vec![pasted()]));
@@ -469,13 +456,9 @@ fn a_pasted_output_the_node_cannot_find_is_named_in_the_error() {
     let error = AnalysisEngine::new(&gateway, EngineSettings::default())
         .analyze(ScanTarget::Utxos(vec![missing]))
         .expect_err("an unknown pasted output must fail the scan");
-    assert!(
-        matches!(error, AnalysisError::TransactionNotFound { .. }),
-        "{error:?}"
-    );
-    assert!(
-        error.to_string().contains(&format!("{}:3", txid(7))),
-        "{error}"
+    assert_eq!(
+        error,
+        AnalysisError::transaction_not_found(txid(7), Some(3), "unknown")
     );
 }
 
@@ -535,6 +518,11 @@ fn dust_status(report: &crate::types::Report, vout: u64) -> Option<String> {
         .filter_map(|f| f.details.as_ref())
         .find(|d| d["txid"].as_str() == Some(parent.as_str()) && d["vout"].as_u64() == Some(vout))
         .and_then(|d| d["status"].as_str().map(str::to_owned))
+}
+
+/// The gateway's answer for a transaction the node does not know.
+fn not_found(txid: Txid, message: &str) -> AnalysisError {
+    AnalysisError::transaction_not_found(txid, None, message)
 }
 
 fn without_history() -> FakeGateway {
@@ -601,9 +589,8 @@ fn a_pasted_output_the_node_fails_on_is_named_in_the_error() {
 
 #[test]
 fn an_address_history_the_node_cannot_look_up_is_counted_not_fatal() {
-    let gateway = FakeGateway::new(Err(AnalysisError::transaction_not_found(
+    let gateway = FakeGateway::new(Err(not_found(
         txid(9),
-        None,
         "No such mempool transaction. Use -txindex",
     )));
     let report = scan(&gateway);
@@ -612,8 +599,7 @@ fn an_address_history_the_node_cannot_look_up_is_counted_not_fatal() {
 
 #[test]
 fn a_descriptor_scan_still_fails_on_a_wallet_tx_the_node_cannot_find() {
-    let missing =
-        AnalysisError::transaction_not_found(txid(9), None, "No such mempool transaction");
+    let missing = not_found(txid(9), "No such mempool transaction");
     let gateway = FakeGateway::new(Err(missing.clone()));
     let result = AnalysisEngine::new(&gateway, EngineSettings::default())
         .analyze(ScanTarget::Descriptor(format!("addr({ADDR})")));
@@ -623,7 +609,12 @@ fn a_descriptor_scan_still_fails_on_a_wallet_tx_the_node_cannot_find() {
 #[test]
 fn a_node_error_while_normalizing_the_address_history_keeps_its_variant() {
     let mut gateway = FakeGateway::new(Ok(chain_history(1, 1)));
-    let busy = AnalysisError::environment_unavailable("Loading block index...");
+    let busy = AnalysisError::rpc(
+        "getdescriptorinfo",
+        String::new(),
+        -28,
+        "Loading block index...",
+    );
     gateway.normalize_error = Some(busy.clone());
     let result = AnalysisEngine::new(&gateway, EngineSettings::default())
         .analyze(ScanTarget::Utxos(vec![pasted()]));
@@ -632,7 +623,7 @@ fn a_node_error_while_normalizing_the_address_history_keeps_its_variant() {
 
 #[test]
 fn a_wallet_tx_a_synced_txindex_cannot_find_fails_the_utxo_scan() {
-    let missing = AnalysisError::transaction_not_found(txid(9), None, "evicted");
+    let missing = not_found(txid(9), "evicted");
     let mut gateway = FakeGateway::new(Err(missing.clone()));
     gateway.txindex = Ok(true);
     let result = AnalysisEngine::new(&gateway, EngineSettings::default())
@@ -652,12 +643,8 @@ fn a_call_the_whitelist_forbids_during_the_address_history_is_counted_not_fatal(
 
 #[test]
 fn a_failed_index_probe_fails_the_utxo_scan() {
-    let mut gateway = FakeGateway::new(Err(AnalysisError::transaction_not_found(
-        txid(9),
-        None,
-        "gone",
-    )));
-    let busy = AnalysisError::environment_unavailable("getindexinfo: Loading");
+    let mut gateway = FakeGateway::new(Err(not_found(txid(9), "gone")));
+    let busy = AnalysisError::rpc("getindexinfo", String::new(), -28, "Loading");
     gateway.txindex = Err(busy.clone());
     let result = AnalysisEngine::new(&gateway, EngineSettings::default())
         .analyze(ScanTarget::Utxos(vec![pasted()]));

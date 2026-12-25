@@ -51,14 +51,14 @@ pub enum AnalysisError {
         input: InputRef,
     },
     /// The node does not know a transaction the user named.
-    #[error("transaction not found: {message}")]
+    #[error("transaction not found: {}: {message}", outpoint(txid, *vout))]
     #[non_exhaustive]
     TransactionNotFound {
         /// The transaction looked up.
         txid: Txid,
         /// The output, when it was looked up for a pasted output.
         vout: Option<u32>,
-        /// The transaction, the call and the node's answer.
+        /// The call and the node's answer.
         message: String,
     },
     /// A failure of the node or of the request that has no variant of its
@@ -365,6 +365,56 @@ impl AnalysisError {
     }
 }
 
+impl AnalysisError {
+    /// Prefix the message of a node-side error with where it came from, so
+    /// the user knows which input to check or remove. Other errors pass.
+    ///
+    /// The engine calls this, naming a pasted output or a transaction: a
+    /// gateway returns its errors without it.
+    pub fn in_context(self, place: &str) -> Self {
+        match self {
+            Self::Rpc {
+                method,
+                context,
+                code,
+                message,
+            } => Self::Rpc {
+                method,
+                context: if context.is_empty() {
+                    place.to_owned()
+                } else {
+                    format!("{place}: {context}")
+                },
+                code,
+                message,
+            },
+            Self::EnvironmentUnavailable { message } => Self::EnvironmentUnavailable {
+                message: format!("{place}: {message}"),
+            },
+            Self::Transport { message } => Self::Transport {
+                message: format!("{place}: {message}"),
+            },
+            Self::Auth { message } => Self::Auth {
+                message: format!("{place}: {message}"),
+            },
+            Self::Config { message } => Self::Config {
+                message: format!("{place}: {message}"),
+            },
+            Self::NodeBusy { message, rpc_code } => Self::NodeBusy {
+                message: format!("{place}: {message}"),
+                rpc_code,
+            },
+            Self::UnexpectedReply { message } => Self::UnexpectedReply {
+                message: format!("{place}: {message}"),
+            },
+            Self::Internal { message } => Self::Internal {
+                message: format!("{place}: {message}"),
+            },
+            other => other,
+        }
+    }
+}
+
 /// Which of the scan's inputs an error is about, by kind and position: never
 /// its text, which may hold a key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -391,6 +441,14 @@ impl std::fmt::Display for InputRef {
             Self::PastedAddresses => f.write_str("the pasted outputs' addresses"),
             Self::Unplaced => f.write_str("a descriptor"),
         }
+    }
+}
+
+/// `txid`, or `txid:vout` for an output.
+fn outpoint(txid: &Txid, vout: Option<u32>) -> String {
+    match vout {
+        Some(vout) => format!("output {txid}:{vout}"),
+        None => txid.to_string(),
     }
 }
 
@@ -589,22 +647,23 @@ mod tests {
     }
 
     #[test]
-    fn a_missing_transaction_and_an_environment_error_print_as_before() {
+    fn a_missing_transaction_names_its_txid_and_the_output_when_there_is_one() {
         let txid: Txid = TXID.parse().unwrap();
+        let missing = |vout| AnalysisError::TransactionNotFound {
+            txid,
+            vout,
+            message: "getrawtransaction: gone".into(),
+        };
         assert_eq!(
-            AnalysisError::transaction_not_found(
-                txid,
-                None,
-                format!("getrawtransaction {TXID}: gone")
-            )
-            .to_string(),
-            format!("transaction not found: getrawtransaction {TXID}: gone")
+            missing(None).to_string(),
+            format!("transaction not found: {TXID}: getrawtransaction: gone")
         );
         assert_eq!(
-            AnalysisError::environment_unavailable("x").to_string(),
-            "environment unavailable: x"
+            missing(Some(3)).to_string(),
+            format!("transaction not found: output {TXID}:3: getrawtransaction: gone")
         );
     }
+
     #[test]
     fn a_cookie_error_never_prints_its_path() {
         let error = AnalysisError::CookieUnreadable {
@@ -713,5 +772,59 @@ mod tests {
     fn whose_history_has_a_stable_name() {
         assert_eq!(HistoryOf::Wallet.name(), "wallet");
         assert_eq!(HistoryOf::PastedAddresses.name(), "pasted_addresses");
+    }
+    #[test]
+    fn context_names_the_call_of_node_errors_only() {
+        let named = rpc("", "getrawtransaction").in_context("pasted output x:0");
+        assert_eq!(
+            named.to_string(),
+            "environment unavailable: pasted output x:0: getrawtransaction: no wallet"
+        );
+        let twice = rpc("transaction t", "getrawtransaction").in_context("pasted output x:0");
+        assert_eq!(
+            twice.to_string(),
+            "environment unavailable: pasted output x:0: transaction t: getrawtransaction: no wallet"
+        );
+        let txid: Txid = TXID.parse().unwrap();
+        for untouched in [
+            AnalysisError::HistoryUnavailable {
+                reason: HistoryUnavailableReason::Pruned,
+                message: "pruned".into(),
+            },
+            AnalysisError::InvalidThresholds {
+                message: "0 > 50".into(),
+            },
+            AnalysisError::EmptyDescriptor {
+                input: InputRef::Unplaced,
+            },
+            AnalysisError::Cancelled { on_node: false },
+            AnalysisError::TransactionNotFound {
+                txid,
+                vout: None,
+                message: "gone".into(),
+            },
+        ] {
+            assert_eq!(untouched.clone().in_context("pasted output x:0"), untouched);
+        }
+    }
+
+    #[test]
+    fn context_names_a_pasted_output_on_every_node_failure() {
+        let place = "pasted output x:0";
+        let failures: [fn(String) -> AnalysisError; 6] = [
+            |message| AnalysisError::Transport { message },
+            |message| AnalysisError::Auth { message },
+            |message| AnalysisError::Config { message },
+            |message| AnalysisError::NodeBusy {
+                message,
+                rpc_code: Some(-4),
+            },
+            |message| AnalysisError::UnexpectedReply { message },
+            |message| AnalysisError::Internal { message },
+        ];
+        for failure in failures {
+            let named = failure(format!("{place}: m"));
+            assert_eq!(failure("m".into()).in_context(place), named);
+        }
     }
 }

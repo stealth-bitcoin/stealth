@@ -47,7 +47,7 @@ impl BitcoinCoreRpc {
                     }
                 }
                 (Some(raw), None) => Ok((txid, Ok(Self::convert_raw_transaction(raw)?))),
-                (None, None) => Err(AnalysisError::environment_unavailable(format!(
+                (None, None) => Err(AnalysisError::unexpected_reply(format!(
                     "getrawtransaction {txid} returned no result"
                 ))),
             })
@@ -137,7 +137,7 @@ pub(crate) fn parse_address(
     place: impl Fn() -> String,
 ) -> Result<Address<NetworkUnchecked>, AnalysisError> {
     s.parse().map_err(|e| {
-        AnalysisError::environment_unavailable(format!(
+        AnalysisError::unexpected_reply(format!(
             "{method}: invalid wallet address '{s}' in {}: {e}",
             place()
         ))
@@ -151,7 +151,7 @@ pub(crate) fn node_amount(
 ) -> Result<Amount, AnalysisError> {
     // btc_to_amount's error only restates the value; the place is what helps.
     btc_to_amount(btc).map_err(|_| {
-        AnalysisError::environment_unavailable(format!(
+        AnalysisError::unexpected_reply(format!(
             "{method}: invalid amount {btc} BTC in {}",
             place()
         ))
@@ -159,9 +159,8 @@ pub(crate) fn node_amount(
 }
 
 pub(crate) fn parse_txid(method: &str, s: &str) -> Result<Txid, AnalysisError> {
-    s.parse::<Txid>().map_err(|e| {
-        AnalysisError::environment_unavailable(format!("{method}: invalid txid '{s}': {e}"))
-    })
+    s.parse::<Txid>()
+        .map_err(|e| AnalysisError::unexpected_reply(format!("{method}: invalid txid '{s}': {e}")))
 }
 
 /// The depth of a kept tx; an absent count is unconfirmed.
@@ -225,6 +224,21 @@ mod tests {
     use bitcoin::{Amount, Txid};
     use serde_json::json;
     use stealth_model::error::AnalysisError;
+
+    #[test]
+    fn values_the_node_sent_that_cannot_be_read_are_unexpected_replies() {
+        let place = || "entry 0".to_owned();
+        for error in [
+            super::parse_address("listunspent", "not-an-address", place).unwrap_err(),
+            super::node_amount("listunspent", -1.0, place).unwrap_err(),
+            super::parse_txid("listunspent", "not-a-txid").unwrap_err(),
+        ] {
+            assert!(
+                matches!(&error, AnalysisError::UnexpectedReply { message: m, .. } if m.starts_with("listunspent: ")),
+                "{error:?}"
+            );
+        }
+    }
 
     fn raw_tx(address: &str, value: f64) -> RawTransaction {
         serde_json::from_value(json!({
@@ -335,8 +349,16 @@ mod tests {
         }));
         assert!(matches!(
             result,
-            Err(AnalysisError::EnvironmentUnavailable { .. })
+            Err(AnalysisError::NodeBusy {
+                rpc_code: Some(-28),
+                ..
+            })
         ));
+        let result = fetch(json!({
+            "id": 0, "result": null,
+            "error": { "code": -1, "message": "boom" },
+        }));
+        assert!(matches!(result, Err(AnalysisError::Rpc { code: -1, .. })));
     }
 
     #[test]
@@ -344,19 +366,13 @@ mod tests {
         let result = fetch(json!({
             "id": 0, "result": null, "error": { "message": "proxy says no" },
         }));
-        assert!(matches!(
-            result,
-            Err(AnalysisError::EnvironmentUnavailable { .. })
-        ));
+        assert!(matches!(result, Err(AnalysisError::UnexpectedReply { .. })));
     }
 
     #[test]
     fn a_null_result_fails_the_fetch() {
         let result = fetch(json!({ "id": 0, "result": null, "error": null }));
-        assert!(matches!(
-            result,
-            Err(AnalysisError::EnvironmentUnavailable { .. })
-        ));
+        assert!(matches!(result, Err(AnalysisError::UnexpectedReply { .. })));
     }
 
     #[test]
@@ -378,10 +394,14 @@ mod tests {
             "error": { "code": -5, "message": "No such mempool or blockchain transaction" },
         }))
         .unwrap();
-        let message = results[0].1.as_ref().unwrap_err().to_string();
-        assert!(
-            message.contains(&format!("getrawtransaction {TXID}")),
-            "{message}"
+        let txid: Txid = TXID.parse().unwrap();
+        assert_eq!(
+            results[0].1.as_ref().unwrap_err(),
+            &AnalysisError::transaction_not_found(
+                txid,
+                None,
+                "getrawtransaction: No such mempool or blockchain transaction"
+            )
         );
     }
 
