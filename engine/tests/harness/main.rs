@@ -10,6 +10,7 @@
 
 mod common;
 mod implications;
+mod intended;
 mod oracle;
 mod pieces;
 mod regtest;
