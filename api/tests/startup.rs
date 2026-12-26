@@ -427,3 +427,22 @@ fn allow_host_on_443_stops_startup_unless_the_api_listens_on_443() {
     assert!(stderr.contains("stealth.lan:443"), "stderr: {stderr}");
     assert!(stderr.contains("without :443"), "stderr: {stderr}");
 }
+
+#[test]
+fn a_cookie_the_api_cannot_read_at_startup_is_named() {
+    let mut command = api_command();
+    let missing = command.path("nowhere.cookie");
+    let output = command
+        .env_remove("STEALTH_RPC_USER")
+        .env_remove("STEALTH_RPC_PASS")
+        .env("STEALTH_RPC_COOKIE", &missing)
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let stderr = stderr(&output);
+    assert!(
+        stderr.contains("cannot read the RPC cookie file"),
+        "{stderr}"
+    );
+    assert!(stderr.contains(&missing.display().to_string()), "{stderr}");
+}

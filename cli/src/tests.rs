@@ -68,8 +68,20 @@ mod rpc_auth {
     }
 
     #[test]
-    fn an_unreadable_cookie_fails_up_front() {
-        assert!(select_rpc_auth(None, None, Some(PathBuf::from("/nowhere/.cookie"))).is_err());
+    fn an_unreadable_cookie_fails_up_front_naming_the_file() {
+        let message = select_rpc_auth(None, None, Some(PathBuf::from("/nowhere/.cookie")))
+            .expect_err("no cookie there");
+        assert!(message.contains("/nowhere/.cookie"), "{message}");
+        assert!(message.contains("not found"), "{message}");
+    }
+
+    #[test]
+    fn a_cookie_the_gateway_cannot_read_is_named_by_its_file() {
+        let message = scan_error(AnalysisError::cookie_unreadable(
+            Some(PathBuf::from("/nowhere/.cookie")),
+            stealth_engine::error::CookieProblem::Malformed,
+        ));
+        assert!(message.contains("/nowhere/.cookie"), "{message}");
     }
 
     #[test]

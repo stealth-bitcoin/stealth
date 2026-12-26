@@ -45,5 +45,12 @@ Rust version: 1.93.1.
   wallet still rescanning, `UnexpectedReply` for a reply that cannot be read,
   and `Cancelled` for a rescan aborted on the node. A missing transaction names
   its txid, and a pasted output's miss its vout.
+- **Breaking** (`stealth-bitcoincore`): an RPC cookie that cannot be used is
+  `CookieUnreadable`, with the problem and the file apart from the message,
+  which leaves the path out; no credentials at all is `NoCredentials`. A
+  cookie that cannot be read is told from a stopped node by a harmless call
+  sent without it, and one that can no longer be read after the node answers
+  401 is reported as the cookie problem. `stealth-api` names the file it could
+  not read at startup, and `stealth-cli` the file it was given.
 
 [Unreleased]: https://github.com/stealth-bitcoin/stealth/commits/main

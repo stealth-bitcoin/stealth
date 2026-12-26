@@ -5,7 +5,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use ini::Ini;
-use stealth_model::error::AnalysisError;
+use stealth_model::error::{AnalysisError, CookieProblem};
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct BitcoinCoreConfig {
@@ -123,9 +123,10 @@ impl BitcoinCoreConfig {
         if let Some(path) = &self.cookie_file {
             return read_cookie_file(path);
         }
-        let datadir = self.datadir.as_ref().ok_or_else(|| {
-            AnalysisError::environment_unavailable("missing datadir for cookie auth")
-        })?;
+        let datadir = self
+            .datadir
+            .as_ref()
+            .ok_or(AnalysisError::no_credentials())?;
         for candidate in default_cookie_candidates(datadir, &self.network) {
             if !candidate.exists() {
                 continue;
@@ -135,8 +136,9 @@ impl BitcoinCoreConfig {
             }
         }
 
-        Err(AnalysisError::environment_unavailable(
-            "could not locate a readable Bitcoin Core cookie file",
+        Err(AnalysisError::cookie_unreadable(
+            None,
+            CookieProblem::NotFound,
         ))
     }
 }
@@ -178,31 +180,23 @@ pub fn default_cookie_candidates(datadir: &Path, network: &str) -> Vec<PathBuf> 
 /// The cookie format is a single line of `__cookie__:hex_password`.
 pub fn read_cookie_file(path: &Path) -> Result<(String, String), AnalysisError> {
     let contents = fs::read_to_string(path).map_err(|e| {
-        AnalysisError::environment_unavailable(format!(
-            "cannot read cookie file {}: {e}",
-            path.display()
-        ))
+        AnalysisError::cookie_unreadable(
+            Some(path.to_path_buf()),
+            CookieProblem::unreadable(e.kind()),
+        )
     })?;
+    let malformed =
+        || AnalysisError::cookie_unreadable(Some(path.to_path_buf()), CookieProblem::Malformed);
     let mut parts = contents.trim().splitn(2, ':');
     let user = parts
         .next()
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| {
-            AnalysisError::environment_unavailable(format!(
-                "invalid cookie file {}",
-                path.display()
-            ))
-        })?
+        .ok_or_else(malformed)?
         .to_string();
     let pass = parts
         .next()
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| {
-            AnalysisError::environment_unavailable(format!(
-                "invalid cookie file {}",
-                path.display()
-            ))
-        })?
+        .ok_or_else(malformed)?
         .to_string();
     Ok((user, pass))
 }
@@ -395,6 +389,7 @@ mod tests {
     };
     use crate::test_support::{cookie_config, temp_dir};
     use std::path::{Path, PathBuf};
+    use stealth_model::error::{AnalysisError, CookieProblem};
 
     #[test]
     fn debug_never_prints_a_password() {
@@ -443,6 +438,71 @@ mod tests {
         ] {
             assert!(text.contains("rpchost: \"h\","), "{text}");
             assert!(!text.contains("p@ss") && !text.contains("ss@"), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_cookie_that_cannot_be_used_says_why_and_keeps_its_path_out_of_the_message() {
+        let dir = temp_dir("cookie-errors");
+        let no_password = dir.join("no-password.cookie");
+        std::fs::write(&no_password, "no-colon-here").unwrap();
+        let no_user = dir.join("no-user.cookie");
+        std::fs::write(&no_user, ":password").unwrap();
+        let absent = dir.join("absent.cookie");
+        let cookie = |path: PathBuf| super::read_cookie_file(&path).expect_err("no usable cookie");
+        for (path, malformed) in [(absent, false), (no_password, true), (no_user, true)] {
+            let error = cookie(path.clone());
+            let AnalysisError::CookieUnreadable {
+                path: Some(named),
+                problem,
+                ..
+            } = &error
+            else {
+                panic!("{error:?}");
+            };
+            assert_eq!(named, &path);
+            if !malformed {
+                assert_eq!(
+                    problem,
+                    &CookieProblem::unreadable(std::io::ErrorKind::NotFound)
+                );
+            }
+            assert_eq!(
+                matches!(problem, CookieProblem::Malformed),
+                malformed,
+                "{error:?}"
+            );
+            assert!(!error.to_string().contains("cookie-errors"), "{error}");
+        }
+        let error = cookie_config(dir.join("empty"), "regtest")
+            .cookie_credentials()
+            .expect_err("no cookie anywhere");
+        assert_eq!(
+            error,
+            AnalysisError::cookie_unreadable(None, CookieProblem::NotFound)
+        );
+        let error = BitcoinCoreConfig {
+            datadir: None,
+            ..cookie_config(dir, "regtest")
+        }
+        .cookie_credentials()
+        .expect_err("no datadir");
+        assert_eq!(error, AnalysisError::no_credentials());
+    }
+
+    #[test]
+    fn a_cookie_error_never_carries_what_the_file_holds() {
+        let dir = temp_dir("cookie-secret");
+        let cookie = dir.join(".cookie");
+        // No colon, so the whole line would be the password if it were read as one.
+        std::fs::write(&cookie, "s3cretcookievalue").unwrap();
+        let error = super::read_cookie_file(&cookie).expect_err("malformed");
+        for text in [
+            error.to_string(),
+            format!("{error:?}"),
+            format!("{error:#?}"),
+        ] {
+            assert!(!text.contains("s3cretcookievalue"), "{text}");
         }
     }
 

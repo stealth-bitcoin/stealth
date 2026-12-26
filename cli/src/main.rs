@@ -113,10 +113,7 @@ fn scan_error(error: AnalysisError) -> String {
             limit,
             ..
         } => {
-            let whose = match of {
-                HistoryOf::PastedAddresses => UTXO_FILE_HISTORY,
-                _ => "this scan's history",
-            };
+            let whose = whose_history(of);
             format!(
                 "{whose} holds {tx_count} transactions, more than the limit of {limit}; \
                  loading it can take long and put a heavy load on the node; to scan it \
@@ -124,8 +121,30 @@ fn scan_error(error: AnalysisError) -> String {
                  the history may grow"
             )
         }
+        // The error leaves the path out; the CLI names the file it was given.
+        AnalysisError::CookieUnreadable {
+            path: Some(ref path),
+            ..
+        } => format!("{error} ({})", path.display()),
         other => other.to_string(),
     }
+}
+
+/// Whose history it is, in the CLI's words; the model words any other.
+fn whose_history(of: HistoryOf) -> String {
+    match of {
+        HistoryOf::PastedAddresses => UTXO_FILE_HISTORY.to_owned(),
+        other => other.to_string(),
+    }
+}
+
+/// `text` with its first letter upper case.
+fn capitalized(text: &str) -> String {
+    let mut chars = text.chars();
+    chars
+        .next()
+        .map(|first| first.to_uppercase().chain(chars).collect())
+        .unwrap_or_default()
 }
 
 /// Ends the process by SIGINT, as an unhandled Ctrl-C would, so a shell sees
@@ -193,12 +212,7 @@ fn discard_typed_ahead() {}
 
 /// Asks on `output` whether to load a history above the limit.
 fn show_question(of: HistoryOf, tx_count: u64, limit: u64, output: &mut impl Write) {
-    let whose = match of {
-        HistoryOf::PastedAddresses => {
-            "The history of the addresses of the outputs in the UTXO file"
-        }
-        _ => "This scan's history",
-    };
+    let whose = capitalized(&whose_history(of));
     let _ = write!(
         output,
         "{whose} holds {tx_count} transactions, more than the limit of {limit}. \
@@ -350,7 +364,7 @@ fn select_rpc_auth(
         (Some(user), Some(pass), _) => Ok(RpcAuth::UserPass(user, pass)),
         (_, _, Some(cookie_path)) => {
             // Fail up front on an unreadable cookie; the gateway reads its own copy.
-            read_cookie_file(&cookie_path).map_err(|e| e.to_string())?;
+            read_cookie_file(&cookie_path).map_err(scan_error)?;
             Ok(RpcAuth::CookieFile(cookie_path))
         }
         _ => Ok(RpcAuth::None),

@@ -155,7 +155,11 @@ mod tests {
             cookie: Some(PathBuf::from("/nowhere/.cookie")),
             ..settings()
         };
-        assert!(build_gateway(&settings, no_conf, no_cookie).is_err());
+        let error = build_gateway(&settings, no_conf, no_cookie).err();
+        assert!(
+            matches!(error, Some(AnalysisError::CookieUnreadable { .. })),
+            "{error:?}"
+        );
     }
 
     #[test]
