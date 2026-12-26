@@ -46,4 +46,10 @@ Rust version: 1.93.1.
   and `Cancelled` for a rescan aborted on the node. A missing transaction names
   its txid, and a pasted output's miss its vout.
 
+### Fixed
+
+- `stealth-bitcoincore`: a transaction whose version is 2^31 or more no longer
+  fails the scan. Core prints the version unsigned; its bits are kept in the
+  signed `DecodedTransaction::version`.
+
 [Unreleased]: https://github.com/stealth-bitcoin/stealth/commits/main
