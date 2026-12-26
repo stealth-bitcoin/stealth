@@ -30,27 +30,14 @@ Rust version: 1.93.1.
 - **Breaking** (`stealth-model`): `AnalysisError` is `non_exhaustive`, and so
   is each of its variants, all struct variants: outside the crate an error is
   built with its constructor (`AnalysisError::rpc` and so on) and matched with
-  `..`, so a later field is not a breaking change. `TransactionNotFound`
-  carries the txid and the pasted output's vout, `HistoryUnavailable` its
-  reason, and an input error the input it is about (`InputRef`). The variants
-  a node failure will be reported with are in place: `Rpc`, `Transport`,
-  `Auth`, `CookieUnreadable` (with `CookieProblem`), `NoCredentials`,
-  `NodeBusy`, `Config`, `UnexpectedReply`, `Cancelled` and `Internal`.
-  `Execution`, which nothing returned, is removed. `HistoryOf` is
-  `non_exhaustive`.
-- **Breaking** (`stealth-bitcoincore`): the gateway reports each node failure
-  by its cause, where it was `EnvironmentUnavailable`: `Rpc` with the method and
-  Core's code, `Transport` for no answer, `Auth` for a 401, `NodeBusy` for a
-  node starting up (-28), a full work queue, a mempool still loading or a
-  wallet still rescanning, `UnexpectedReply` for a reply that cannot be read,
-  and `Cancelled` for a rescan aborted on the node. A missing transaction names
-  its txid, and a pasted output's miss its vout.
-- **Breaking** (`stealth-bitcoincore`): an RPC cookie that cannot be used is
-  `CookieUnreadable`, with the problem and the file apart from the message,
-  which leaves the path out; no credentials at all is `NoCredentials`. A
-  cookie that cannot be read is told from a stopped node by a harmless call
-  sent without it, and one that can no longer be read after the node answers
-  401 is reported as the cookie problem. `stealth-api` names the file it could
-  not read at startup, and `stealth-cli` the file it was given.
+  `..`, so a later field is not a breaking change. A failure has a variant per
+  cause instead of `EnvironmentUnavailable`: `Rpc` (with the method and Core's
+  code), `Transport`, `Auth` (a 401), `CookieUnreadable` (the cookie's
+  problem, its path kept out of the message), `NoCredentials`, `NodeBusy`
+  (Core's -28 included), `Config`, `UnexpectedReply`, `Cancelled` (a rescan
+  aborted on the node included) and `Internal`. `Execution` is removed.
+  `TransactionNotFound` carries the txid and the pasted output's vout, and
+  `HistoryUnavailable` its reason. An input error names its input by kind and
+  position (`InputRef`). `HistoryOf` is `non_exhaustive`.
 
 [Unreleased]: https://github.com/stealth-bitcoin/stealth/commits/main

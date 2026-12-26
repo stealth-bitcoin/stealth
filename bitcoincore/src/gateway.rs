@@ -121,7 +121,7 @@ impl BlockchainGateway for BitcoinCoreRpc {
             let wallet_name = scan_wallet_name(
                 SystemTime::now()
                     .duration_since(UNIX_EPOCH)
-                    .map_err(|error| AnalysisError::environment_unavailable(error.to_string()))?
+                    .map_err(|error| AnalysisError::internal(error.to_string()))?
                     .as_millis(),
             );
             self.create_watch_only_wallet(&wallet_name)?;

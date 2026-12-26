@@ -68,11 +68,11 @@ impl fmt::Debug for RpcAuth {
 impl BitcoinCoreConfig {
     pub fn from_ini_file(path: impl AsRef<Path>) -> Result<Self, AnalysisError> {
         let path = path.as_ref();
-        let ini = Ini::load_from_file(path)
-            .map_err(|error| AnalysisError::environment_unavailable(error.to_string()))?;
+        let ini =
+            Ini::load_from_file(path).map_err(|error| AnalysisError::config(error.to_string()))?;
         let section = ini
             .section(Some("bitcoin"))
-            .ok_or_else(|| AnalysisError::environment_unavailable("missing [bitcoin] section"))?;
+            .ok_or_else(|| AnalysisError::config("missing [bitcoin] section"))?;
 
         let network = section
             .get("network")
@@ -373,7 +373,7 @@ pub fn refuse_old_misreads(url: &str) -> Result<(), String> {
 }
 
 pub(crate) fn parse_host_port_from_url(url: &str) -> Result<(String, u16), AnalysisError> {
-    let (host, port) = rpc_url_host_port(url).map_err(AnalysisError::environment_unavailable)?;
+    let (host, port) = rpc_url_host_port(url).map_err(AnalysisError::config)?;
     Ok((host, port.unwrap_or(8332)))
 }
 
@@ -442,6 +442,21 @@ mod tests {
     }
 
     #[test]
+    fn a_config_file_that_cannot_be_read_or_lacks_its_section_is_a_config_error() {
+        let dir = temp_dir("ini-errors");
+        let missing = dir.join("absent.ini");
+        let error = BitcoinCoreConfig::from_ini_file(&missing).expect_err("no such file");
+        assert!(matches!(&error, AnalysisError::Config { .. }), "{error:?}");
+        let no_section = dir.join("no-section.ini");
+        std::fs::write(&no_section, "[other]\nnetwork = regtest\n").unwrap();
+        let error = BitcoinCoreConfig::from_ini_file(&no_section).expect_err("no [bitcoin]");
+        assert!(
+            matches!(&error, AnalysisError::Config { message, .. } if message.contains("missing [bitcoin] section")),
+            "{error:?}"
+        );
+    }
+
+    #[test]
     fn a_cookie_that_cannot_be_used_says_why_and_keeps_its_path_out_of_the_message() {
         let dir = temp_dir("cookie-errors");
         let no_password = dir.join("no-password.cookie");
@@ -504,6 +519,12 @@ mod tests {
         ] {
             assert!(!text.contains("s3cretcookievalue"), "{text}");
         }
+    }
+
+    #[test]
+    fn an_rpc_url_that_is_not_http_host_port_is_a_config_error() {
+        let error = super::parse_host_port_from_url("ftp://127.0.0.1:18443").expect_err("ftp");
+        assert!(matches!(&error, AnalysisError::Config { .. }), "{error:?}");
     }
 
     #[test]

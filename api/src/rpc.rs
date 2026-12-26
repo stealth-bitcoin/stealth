@@ -43,8 +43,7 @@ pub fn build_gateway(
 ) -> Result<BitcoinCoreRpc, AnalysisError> {
     // A URL the gateway would read otherwise is refused before anything logs or searches
     // with it; what is logged is exactly what the gateway connects to.
-    let shown_url =
-        canonical_rpc_url(&settings.url).map_err(AnalysisError::environment_unavailable)?;
+    let shown_url = canonical_rpc_url(&settings.url).map_err(AnalysisError::config)?;
     let auth = select_auth(settings, bitcoin_conf, detect_cookie);
     // Fail at startup on an unreadable cookie, as before; the gateway reads its own copy.
     if let RpcAuth::CookieFile(path) = &auth {
@@ -158,6 +157,19 @@ mod tests {
         let error = build_gateway(&settings, no_conf, no_cookie).err();
         assert!(
             matches!(error, Some(AnalysisError::CookieUnreadable { .. })),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn a_url_the_gateway_would_read_otherwise_is_a_config_error() {
+        let settings = RpcSettings {
+            url: "https://127.0.0.1:18443".into(),
+            ..settings()
+        };
+        let error = build_gateway(&settings, no_conf, no_cookie).err();
+        assert!(
+            matches!(error, Some(AnalysisError::Config { .. })),
             "{error:?}"
         );
     }

@@ -9,7 +9,7 @@ use bitcoin::{Address, Amount, OutPoint, Txid};
 use crate::engine::{
     merge_chain_history, AnalysisEngine, EngineSettings, HistoryLimit, ScanTarget, UtxoInput,
 };
-use crate::error::{AnalysisError, HistoryOf, HistoryUnavailableReason};
+use crate::error::{AnalysisError, HistoryOf, HistoryUnavailableReason, InputRef};
 use crate::gateway::{
     BlockchainGateway, DecodedTransaction, DescriptorType, ResolvedDescriptor, TxFetchResults,
     TxInputRef, TxOutput, Utxo, UtxoSetResults, WalletHistory, WalletTxCategory, WalletTxEntry,
@@ -180,7 +180,7 @@ impl BlockchainGateway for FakeGateway {
     }
 
     fn scan_wallet(&self, _: &str) -> Result<WalletHistory, AnalysisError> {
-        Err(AnalysisError::environment_unavailable("not used"))
+        Err(AnalysisError::internal("not used"))
     }
 
     fn known_wallet_txids(&self, _: &[String]) -> Result<HashSet<Txid>, AnalysisError> {
@@ -249,6 +249,34 @@ fn address_reuse(report: &crate::types::Report) -> Option<&crate::types::Finding
         .findings
         .iter()
         .find(|f| f.vulnerability_type == VulnerabilityType::AddressReuse)
+}
+
+#[test]
+fn an_input_refused_before_the_node_is_named_by_its_position() {
+    // BIP-32 test vector 1's master private key, published.
+    let xprv = "xprv9s21ZrQH143K3QTDL4LXw2F7HEK3wJUD2nW2nRk4stbPy6cq3jPPqjiChkVvvNKmPGJxWUtg6LnF5kejMRNNU3TGtRBeJgk33yuGBxrMPHi";
+    let gateway = FakeGateway::new(Ok(chain_history(1, 1)));
+    let scanned = AnalysisEngine::new(&gateway, EngineSettings::default()).analyze(
+        ScanTarget::Descriptors(vec![format!("addr({ADDR})"), xprv.to_owned()]),
+    );
+    assert_eq!(
+        scanned.err(),
+        Some(AnalysisError::private_key_detected(InputRef::Descriptor(2)))
+    );
+    let settings = EngineSettings {
+        ownership_descriptors: vec![String::new()],
+        ..EngineSettings::default()
+    };
+    let owned = AnalysisEngine::new(&gateway, settings).analyze(ScanTarget::Utxos(vec![pasted()]));
+    assert_eq!(
+        owned.err(),
+        Some(AnalysisError::empty_descriptor(InputRef::OwnDescriptor(1)))
+    );
+}
+
+/// The gateway's answer for a transaction the node does not know.
+fn not_found(txid: Txid, message: &str) -> AnalysisError {
+    AnalysisError::transaction_not_found(txid, None, message)
 }
 
 #[test]
@@ -518,11 +546,6 @@ fn dust_status(report: &crate::types::Report, vout: u64) -> Option<String> {
         .filter_map(|f| f.details.as_ref())
         .find(|d| d["txid"].as_str() == Some(parent.as_str()) && d["vout"].as_u64() == Some(vout))
         .and_then(|d| d["status"].as_str().map(str::to_owned))
-}
-
-/// The gateway's answer for a transaction the node does not know.
-fn not_found(txid: Txid, message: &str) -> AnalysisError {
-    AnalysisError::transaction_not_found(txid, None, message)
 }
 
 fn without_history() -> FakeGateway {

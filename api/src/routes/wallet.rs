@@ -539,7 +539,7 @@ mod tests {
             }
 
             fn scan_wallet(&self, _: &str) -> Result<WalletHistory, AnalysisError> {
-                Err(AnalysisError::environment_unavailable("not used"))
+                Err(AnalysisError::internal("not used"))
             }
 
             fn known_wallet_txids(&self, _: &[String]) -> Result<HashSet<Txid>, AnalysisError> {

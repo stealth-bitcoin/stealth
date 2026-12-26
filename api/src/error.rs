@@ -47,8 +47,7 @@ impl ApiError {
             Self::Analysis(AnalysisError::HistoryTooLarge { .. }) => {
                 StatusCode::UNPROCESSABLE_ENTITY
             }
-            Self::Analysis(AnalysisError::EnvironmentUnavailable { .. })
-            | Self::Analysis(AnalysisError::Rpc { .. })
+            Self::Analysis(AnalysisError::Rpc { .. })
             | Self::Analysis(AnalysisError::Transport { .. })
             | Self::Analysis(AnalysisError::Auth { .. })
             | Self::Analysis(AnalysisError::Config { .. })
@@ -160,8 +159,6 @@ mod tests {
             AnalysisError::unexpected_reply("not JSON"),
             AnalysisError::cancelled(true),
             AnalysisError::internal("system clock"),
-            // What is not split yet, such as a cookie or a setting Stealth cannot use.
-            AnalysisError::environment_unavailable("missing datadir for cookie auth"),
         ] {
             let label = format!("{error:?}");
             let error = ApiError::from(error);
