@@ -39,18 +39,15 @@ impl BitcoinCoreRpc {
             .map(|entry| entry.txid)
             .chain(utxos.iter().filter(|u| u.confirmations > 0).map(|u| u.txid))
             .collect();
-        let mut txids = wallet_txs
-            .iter()
-            .map(|entry| entry.txid)
-            .collect::<HashSet<_>>();
-        txids.extend(utxos.iter().map(|utxo| utxo.txid));
 
         // Level-order, batched, every ancestor up to max_ancestor_depth, then only the
         // parents of transactions paying `own`, at most max_own_transfers of them (depth 0
         // is the wallet's own transactions; those must resolve, ancestors the node cannot
         // find are skipped).
         let mut transactions = HashMap::new();
-        let mut frontier: Vec<Txid> = txids.into_iter().collect();
+        // The listing's order, then the coins' by txid: listunspent reordered on restart (regtest).
+        let coins: BTreeSet<Txid> = utxos.iter().map(|utxo| utxo.txid).collect();
+        let mut frontier = once_each(wallet_txs.iter().map(|entry| entry.txid).chain(coins));
         let mut depth = 0u32;
         let mut own_fetched = 0usize;
         let mut cut = false;
@@ -69,7 +66,7 @@ impl BitcoinCoreRpc {
             if frontier.is_empty() {
                 break;
             }
-            let mut next = HashSet::new();
+            let mut next = Vec::new();
             let mut fetched_txs = self.decode_transactions(&frontier)?;
             if depth == 0 {
                 fetched_txs = self.refetch_missing(fetched_txs, &confirmed)?;
@@ -93,13 +90,16 @@ impl BitcoinCoreRpc {
                         .any(|o| o.address.as_ref().is_some_and(|a| own.contains(a)))
                 };
                 if depth < self.max_ancestor_depth || (depth > 0 && pays_wallet()) {
-                    for input in tx.vin.iter().filter(|input| !input.coinbase) {
-                        next.insert(input.previous_txid);
-                    }
+                    next.extend(
+                        tx.vin
+                            .iter()
+                            .filter(|input| !input.coinbase)
+                            .map(|input| input.previous_txid),
+                    );
                 }
                 transactions.insert(txid, tx);
             }
-            frontier = next.into_iter().collect();
+            frontier = once_each(next);
             depth += 1;
         }
         // A lifted cap never cuts.
@@ -471,6 +471,15 @@ impl BitcoinCoreRpc {
         })?;
         limit.check(tx_count)
     }
+}
+
+/// `txids` once each, in the order first named, so a node failing on several is named alike.
+fn once_each(txids: impl IntoIterator<Item = Txid>) -> Vec<Txid> {
+    let mut seen = HashSet::new();
+    txids
+        .into_iter()
+        .filter(|txid| seen.insert(*txid))
+        .collect()
 }
 
 /// Core reports a conflicted wallet tx, one that conflicts with another
@@ -906,6 +915,82 @@ mod tests {
         })
     }
 
+    /// The error of a scan whose wallet lists `listed` and holds coins of `coins`, in those
+    /// orders, on a node failing on every transaction.
+    fn scan_failing_on_all(
+        listed: &'static [&'static str],
+        coins: &'static [&'static str],
+    ) -> String {
+        let rpc = serve_node(move |method| {
+            let result = match method {
+                "getblockcount" => json!(112),
+                "listunspent" => json!(coins
+                    .iter()
+                    .map(|txid| json!({
+                        "txid": txid, "vout": 0, "address": ADDR, "amount": 0.001,
+                        "confirmations": 3,
+                    }))
+                    .collect::<Vec<_>>()),
+                "listtransactions" => json!(listed
+                    .iter()
+                    .map(|txid| json!({
+                        "address": ADDR, "amount": 0.001, "category": "receive",
+                        "confirmations": 3, "txid": txid, "vout": 0,
+                    }))
+                    .collect::<Vec<_>>()),
+                "getrawtransaction" => {
+                    let error = json!({ "code": -1, "message": "boom" });
+                    let asked: std::collections::HashSet<_> = listed.iter().chain(coins).collect();
+                    let batch: Vec<Value> = (0..asked.len())
+                        .map(|id| json!({ "id": id, "result": null, "error": error }))
+                        .collect();
+                    return ("200 OK", json!(batch).to_string());
+                }
+                other => panic!("unexpected call {other}"),
+            };
+            (
+                "200 OK",
+                json!({ "result": result, "error": null }).to_string(),
+            )
+        });
+        rpc.load_history_for_wallet("bob", &Default::default(), Some(0))
+            .expect_err("no tx served")
+            .to_string()
+    }
+
+    #[test]
+    fn a_node_failing_every_wallet_tx_is_named_for_the_first_the_wallet_lists() {
+        let lowest = [REPLACEMENT, ORIGINAL, IN_MEMPOOL]
+            .into_iter()
+            .min_by_key(|txid| txid.parse::<Txid>().unwrap())
+            .unwrap();
+        // The listing's order holds; the coins' may change across a node restart, so a coin
+        // whose tx the wallet does not list is asked for in txid order.
+        for (listed, coins, named) in [
+            (
+                &[REPLACEMENT, ORIGINAL, IN_MEMPOOL][..],
+                &[][..],
+                REPLACEMENT,
+            ),
+            (&[][..], &[IN_MEMPOOL, ORIGINAL, REPLACEMENT][..], lowest),
+            (
+                &[IN_MEMPOOL][..],
+                &[REPLACEMENT, ORIGINAL, IN_MEMPOOL][..],
+                IN_MEMPOOL,
+            ),
+        ] {
+            // Each scan builds its own sets, which a fetch order taken from them would follow.
+            for _ in 0..16 {
+                let message = scan_failing_on_all(listed, coins);
+                // The failing tx is named, and no other: the wording around it is the error's.
+                let named_only = [REPLACEMENT, ORIGINAL, IN_MEMPOOL]
+                    .into_iter()
+                    .all(|txid| message.contains(txid) == (txid == named));
+                assert!(named_only && message.contains("boom"), "{message}");
+            }
+        }
+    }
+
     fn not_found() -> Value {
         json!({ "code": -5, "message": "No such mempool or blockchain transaction." })
     }
@@ -1111,12 +1196,25 @@ mod tests {
     /// A wallet listing only `listed`, on a node that holds `txs`: each a txid, the txids
     /// its inputs spend and whether it pays [`ADDR`]. The node lacks any other txid.
     fn chain_node(listed: Txid, txs: Vec<(Txid, Vec<Txid>, bool)>) -> BitcoinCoreRpc {
+        chain_node_asked(listed, txs, Arc::default())
+    }
+
+    /// Like [`chain_node`], recording in `asked` the txids of each getrawtransaction batch.
+    fn chain_node_asked(
+        listed: Txid,
+        txs: Vec<(Txid, Vec<Txid>, bool)>,
+        asked: Arc<Mutex<Vec<Vec<Txid>>>>,
+    ) -> BitcoinCoreRpc {
         let txs: std::collections::HashMap<String, Value> = txs
             .into_iter()
             .map(|(txid, inputs, pays)| {
+                // An all-zero txid stands for a coinbase input.
                 let vin: Vec<Value> = inputs
                     .iter()
-                    .map(|input| json!({ "txid": input.to_string(), "vout": 0 }))
+                    .map(|input| match *input == txid_of(0) {
+                        true => json!({ "coinbase": "00" }),
+                        false => json!({ "txid": input.to_string(), "vout": 0 }),
+                    })
                     .collect();
                 let to = if pays {
                     json!({ "address": ADDR })
@@ -1147,6 +1245,12 @@ mod tests {
                     json!({ "result": result, "error": null }).to_string(),
                 );
             };
+            asked.lock().unwrap().push(
+                calls
+                    .iter()
+                    .map(|call| call["params"][0].as_str().unwrap().parse().unwrap())
+                    .collect(),
+            );
             let answers: Vec<Value> = calls
                 .iter()
                 .map(|call| match txs.get(call["params"][0].as_str().unwrap()) {
@@ -1156,6 +1260,42 @@ mod tests {
                 .collect();
             ("200 OK", Value::Array(answers).to_string())
         })
+    }
+
+    #[test]
+    fn each_level_of_parents_is_asked_for_in_the_order_it_is_spent() {
+        let t = txid_of;
+        // The listed 1 spends 13, 11 and 12, in that order; 13 spends 23, 11 spends 21 and 23,
+        // 12 spends 22. The shared 23 is asked for once, where its first spender put it.
+        let txs = vec![
+            (t(1), vec![t(13), t(11), t(12)], true),
+            (t(13), vec![t(23)], false),
+            (t(11), vec![t(21), t(23)], false),
+            (t(12), vec![t(22)], false),
+        ];
+        // Each scan builds its own sets, which a fetch order taken from them would follow.
+        for _ in 0..16 {
+            let asked = Arc::default();
+            chain_node_asked(t(1), txs.clone(), Arc::clone(&asked))
+                .load_history_for_wallet("alice", &Default::default(), Some(0))
+                .expect("scan");
+            let asked = asked.lock().unwrap().clone();
+            assert_eq!(asked[1], [13, 11, 12].map(t));
+            assert_eq!(asked[2], [23, 21, 22].map(t));
+        }
+    }
+
+    #[test]
+    fn a_coinbase_input_names_no_parent_to_ask_for() {
+        let t = txid_of;
+        // The listed 1 spends 11, a mining reward.
+        let txs = vec![(t(1), vec![t(11)], true), (t(11), vec![t(0)], false)];
+        let asked = Arc::default();
+        chain_node_asked(t(1), txs, Arc::clone(&asked))
+            .load_history_for_wallet("alice", &Default::default(), Some(0))
+            .expect("scan");
+        let asked = asked.lock().unwrap().clone();
+        assert_eq!(asked, [vec![t(1)], vec![t(11)]]);
     }
 
     fn own() -> std::collections::HashSet<bitcoin::Address<bitcoin::address::NetworkUnchecked>> {
