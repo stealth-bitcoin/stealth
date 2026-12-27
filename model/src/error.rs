@@ -61,6 +61,18 @@ pub enum AnalysisError {
         /// The call and the node's answer.
         message: String,
     },
+    /// The node lists confirmed transaction `txid` in a wallet's history, and
+    /// has a synced txindex, yet cannot return it: its wallet and its indexes
+    /// disagree, which no input can fix. Without a txindex the node cannot
+    /// look the transaction up at all, which is [`Self::HistoryUnavailable`].
+    #[error("transaction not found: {txid}: {message}")]
+    #[non_exhaustive]
+    WalletTransactionMissing {
+        /// The transaction the wallet lists.
+        txid: Txid,
+        /// The call and the node's answer.
+        message: String,
+    },
     // The node failures split out of the environment error print what it
     // printed, so no message changes until each is worded on its own.
     /// Bitcoin Core answered a call with a JSON-RPC error. Core's -28 (still
@@ -237,6 +249,14 @@ impl AnalysisError {
         Self::TransactionNotFound {
             txid,
             vout,
+            message: message.into(),
+        }
+    }
+
+    /// Builds [`Self::WalletTransactionMissing`].
+    pub fn wallet_transaction_missing(txid: Txid, message: impl Into<String>) -> Self {
+        Self::WalletTransactionMissing {
+            txid,
             message: message.into(),
         }
     }
@@ -515,7 +535,8 @@ fn io_reason(kind: std::io::ErrorKind) -> String {
 pub enum HistoryUnavailableReason {
     /// Wallet support disabled, or a build without descriptor wallets.
     NoWalletSupport,
-    /// The blocks to rescan were pruned.
+    /// The blocks to rescan were pruned, or a confirmed transaction cannot
+    /// be looked up on a pruned node, which cannot run `-txindex`.
     Pruned,
     /// The blocks to rescan are not validated yet behind an assumeutxo
     /// snapshot.
@@ -666,6 +687,20 @@ mod tests {
             missing(Some(3)).to_string(),
             format!("transaction not found: output {TXID}:3: getrawtransaction: gone")
         );
+    }
+
+    #[test]
+    fn a_lost_wallet_transaction_prints_as_a_missing_one_did() {
+        let txid: Txid = TXID.parse().unwrap();
+        let lost = AnalysisError::WalletTransactionMissing {
+            txid,
+            message: "getrawtransaction: gone".into(),
+        };
+        assert_eq!(
+            lost.to_string(),
+            format!("transaction not found: {TXID}: getrawtransaction: gone")
+        );
+        assert_eq!(lost.clone().in_context("pasted output x:0"), lost);
     }
 
     #[test]

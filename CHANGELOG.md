@@ -39,6 +39,14 @@ Rust version: 1.93.1.
   `TransactionNotFound` carries the txid and the pasted output's vout, and
   `HistoryUnavailable` its reason. An input error names its input by kind and
   position (`InputRef`). `HistoryOf` is `non_exhaustive`.
+- **Breaking** (`stealth-model`, `stealth-bitcoincore`, `stealth-engine`): on a
+  node without a synced txindex a confirmed transaction cannot be looked up,
+  so a wallet transaction or a pasted output the node misses is
+  `HistoryUnavailable` with the reason `NoTxindex`, or `Pruned` on a pruned
+  node, which cannot run `-txindex` (`BlockchainGateway::pruned`, false by
+  default, says so). With a synced txindex, a wallet transaction the node lists
+  and cannot return is `WalletTransactionMissing`, and a pasted output's miss
+  stays `TransactionNotFound`.
 
 ### Fixed
 

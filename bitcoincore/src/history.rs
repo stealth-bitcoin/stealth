@@ -8,7 +8,7 @@ use bitcoin::{Address, Txid};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use stealth_model::descriptor::is_ranged;
-use stealth_model::error::AnalysisError;
+use stealth_model::error::{AnalysisError, HistoryUnavailableReason};
 use stealth_model::gateway::{
     BlockchainGateway, DescriptorType, LeftOut, ResolvedDescriptor, TxFetchResults, Utxo,
     WalletHistory, WalletTxCategory, WalletTxEntry,
@@ -81,7 +81,7 @@ impl BitcoinCoreRpc {
                         left_out.unavailable.insert(txid);
                         continue;
                     }
-                    Err(error) if depth == 0 => return Err(error),
+                    Err(error) if depth == 0 => return Err(self.listed_but_missing(error)?),
                     Err(_) => continue,
                 };
                 let pays_wallet = || {
@@ -239,6 +239,37 @@ impl BitcoinCoreRpc {
         // skip walks newest-to-oldest; reverse to keep global oldest-first order.
         pages.reverse();
         Ok(pages.into_iter().flatten().collect())
+    }
+
+    /// A confirmed transaction the wallet lists that the node then cannot return:
+    /// without a synced txindex the node cannot look it up at all, which is Core's
+    /// default and no fault of the node's; with one, its wallet and its indexes
+    /// disagree. Not the user's either way, as no txid they typed is involved.
+    fn listed_but_missing(&self, error: AnalysisError) -> Result<AnalysisError, AnalysisError> {
+        match error {
+            AnalysisError::TransactionNotFound { txid, message, .. } => {
+                Ok(if self.txindex_synced()? {
+                    AnalysisError::wallet_transaction_missing(txid, message)
+                } else if self.pruned()? {
+                    AnalysisError::history_unavailable(
+                        HistoryUnavailableReason::Pruned,
+                        format!(
+                            "transaction {txid} of the wallet is confirmed, and the node is \
+                             pruned: a pruned node cannot run the -txindex it needs to look it up"
+                        ),
+                    )
+                } else {
+                    AnalysisError::history_unavailable(
+                        HistoryUnavailableReason::NoTxindex,
+                        format!(
+                            "transaction {txid} of the wallet is confirmed, and the node needs a \
+                             synced -txindex to look it up"
+                        ),
+                    )
+                })
+            }
+            other => Ok(other),
+        }
     }
 
     /// Unconfirmed wallet txs the node did not have are asked for once more,
@@ -522,8 +553,8 @@ mod tests {
     use serde_json::{json, Value};
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Arc, Mutex};
-    use stealth_model::error::AnalysisError;
     use stealth_model::error::HistoryOf;
+    use stealth_model::error::{AnalysisError, HistoryUnavailableReason};
     use stealth_model::gateway::{ResolvedDescriptor, WalletTxCategory};
     use stealth_model::scan::HistoryLimit;
 
@@ -884,6 +915,61 @@ mod tests {
     /// answers with `error`.
     fn node_failing_to_serve(confirmations: i64, error: Value) -> BitcoinCoreRpc {
         node_failing_to_serve_with(confirmations, error, json!([]))
+    }
+
+    /// What getindexinfo answers for a node with a synced txindex, and without one.
+    fn txindex(synced: bool) -> Value {
+        if synced {
+            json!({ "txindex": { "synced": true, "best_block_height": 112 } })
+        } else {
+            json!({})
+        }
+    }
+
+    /// A node whose wallet lists one tx at `confirmations` that getrawtransaction
+    /// does not find, with or without a synced txindex.
+    fn node_missing_a_listed_tx(confirmations: i64, synced: bool) -> BitcoinCoreRpc {
+        node_missing_a_listed_tx_probed(confirmations, Ok(txindex(synced)), false)
+    }
+
+    /// Like [`node_missing_a_listed_tx`], getindexinfo answering `index`, a JSON-RPC
+    /// error when `Err`.
+    fn node_missing_a_listed_tx_probed(
+        confirmations: i64,
+        index: Result<Value, Value>,
+        pruned: bool,
+    ) -> BitcoinCoreRpc {
+        serve_node(move |method| {
+            let result = match (method, &index) {
+                ("getindexinfo", Ok(answer)) => answer.clone(),
+                ("getindexinfo", Err(error)) => {
+                    let reply = json!({ "result": null, "error": error });
+                    return ("500 Internal Server Error", reply.to_string());
+                }
+                _ => Value::Null,
+            };
+            let result = match method {
+                "getindexinfo" => result,
+                "getblockchaininfo" => json!({ "pruned": pruned }),
+                "getblockcount" => json!(112),
+                "getmempoolinfo" => json!({ "loaded": true, "size": 0 }),
+                "listunspent" => json!([]),
+                "listtransactions" => json!([{
+                    "address": ADDR, "amount": 0.001, "category": "receive",
+                    "confirmations": confirmations, "abandoned": false, "mempoolconflicts": [],
+                    "txid": ORIGINAL, "vout": 0,
+                }]),
+                "getrawtransaction" => {
+                    let batch = json!([{ "id": 0, "result": null, "error": not_found() }]);
+                    return ("200 OK", batch.to_string());
+                }
+                other => panic!("unexpected call {other}"),
+            };
+            (
+                "200 OK",
+                json!({ "result": result, "error": null }).to_string(),
+            )
+        })
     }
 
     /// Like [`node_failing_to_serve`], with `unspent` as the listunspent answer.
@@ -1412,6 +1498,7 @@ mod tests {
         let rpc = serve_node(|method| {
             let result = match method {
                 "getblockcount" => json!(112),
+                "getindexinfo" => txindex(true),
                 "getmempoolinfo" => json!({ "loaded": true, "size": 0 }),
                 "listtransactions" => json!([]),
                 "listunspent" => json!([{
@@ -1433,18 +1520,70 @@ mod tests {
             .load_history_for_wallet("bob", &Default::default(), Some(0))
             .expect_err("a confirmed output the node cannot find is a real failure");
         assert!(
-            matches!(error, AnalysisError::TransactionNotFound { .. }),
+            matches!(error, AnalysisError::WalletTransactionMissing { .. }),
             "{error:?}"
         );
     }
 
     #[test]
-    fn a_confirmed_wallet_tx_the_node_cannot_find_still_fails_the_scan() {
-        let error = node_failing_to_serve(3, not_found())
+    fn a_confirmed_wallet_tx_a_synced_txindex_cannot_find_is_a_lost_wallet_tx() {
+        let error = node_missing_a_listed_tx(3, true)
             .load_history_for_wallet("bob", &Default::default(), Some(0))
-            .expect_err("a confirmed tx the node cannot find is a real failure");
+            .expect_err("the node's wallet and indexes disagree");
         assert!(
-            matches!(error, AnalysisError::TransactionNotFound { .. }),
+            matches!(
+                &error,
+                AnalysisError::WalletTransactionMissing { txid, .. } if txid.to_string() == ORIGINAL
+            ),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn a_failed_txindex_probe_fails_the_scan_with_its_error() {
+        let error = node_missing_a_listed_tx_probed(
+            3,
+            Err(json!({ "code": -1, "message": "boom" })),
+            false,
+        )
+        .load_history_for_wallet("bob", &Default::default(), Some(0))
+        .expect_err("the probe failed");
+        assert!(
+            matches!(&error, AnalysisError::Rpc { method, code: -1, .. } if method == "getindexinfo"),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn a_confirmed_wallet_tx_without_txindex_is_history_the_node_cannot_serve() {
+        // Core's default: getrawtransaction finds a confirmed tx only through a txindex.
+        let error = node_missing_a_listed_tx(3, false)
+            .load_history_for_wallet("bob", &Default::default(), Some(0))
+            .expect_err("no txindex to look the tx up");
+        assert!(
+            matches!(
+                &error,
+                AnalysisError::HistoryUnavailable {
+                    reason: HistoryUnavailableReason::NoTxindex,
+                    message, .. } if message.contains(ORIGINAL) && message.contains("-txindex")
+            ),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn a_confirmed_wallet_tx_on_a_pruned_node_is_history_a_pruned_node_cannot_serve() {
+        // A pruned node cannot run -txindex, so asking for one would not help.
+        let error = node_missing_a_listed_tx_probed(3, Ok(txindex(false)), true)
+            .load_history_for_wallet("bob", &Default::default(), Some(0))
+            .expect_err("no txindex on a pruned node");
+        assert!(
+            matches!(
+                &error,
+                AnalysisError::HistoryUnavailable {
+                    reason: HistoryUnavailableReason::Pruned,
+                    message, .. } if message.contains(ORIGINAL) && message.contains("pruned")
+            ),
             "{error:?}"
         );
     }

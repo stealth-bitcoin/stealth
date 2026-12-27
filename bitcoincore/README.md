@@ -131,9 +131,14 @@ println!("clean: {}", report.summary.clean);
   `rpc_code`, `UnexpectedReply` a reply that cannot be read, `Config` a node
   URL or config file that cannot be used, `Internal` a failure on this
   machine, and `DescriptorNormalization` a descriptor the node cannot parse.
-  `getrawtransaction`'s -5 is `TransactionNotFound`, and a rescan aborted on
-  the node `Cancelled`. Messages name the call and never carry the
-  credentials or a cookie path.
+  `getrawtransaction`'s -5 stays `TransactionNotFound`, except for a
+  confirmed transaction the wallet lists and the node then cannot return:
+  `WalletTransactionMissing` with a synced txindex, `HistoryUnavailable`
+  without one, as a node without `-txindex` cannot look a confirmed
+  transaction up: its reason is `Pruned` on a pruned node, which cannot run
+  `-txindex`, and `NoTxindex` on any other. A rescan aborted on the node is
+  `Cancelled`. Messages name the call and never carry the credentials or a
+  cookie path.
 - For robust transaction lookups beyond wallet-only data, running `bitcoind`
   with `txindex=1` is recommended.
 
