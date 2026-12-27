@@ -40,4 +40,10 @@ Rust version: 1.93.1.
   `HistoryUnavailable` its reason. An input error names its input by kind and
   position (`InputRef`). `HistoryOf` is `non_exhaustive`.
 
+### Fixed
+
+- `stealth-bitcoincore`: a transaction whose version is 2^31 or more no longer
+  fails the scan. Core prints the version unsigned; its bits are kept in the
+  signed `DecodedTransaction::version`.
+
 [Unreleased]: https://github.com/stealth-bitcoin/stealth/commits/main

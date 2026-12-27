@@ -122,7 +122,8 @@ impl BitcoinCoreRpc {
                     })
                 })
                 .collect::<Result<Vec<_>, AnalysisError>>()?,
-            version: tx.version.unwrap_or(2),
+            // Core prints the version unsigned; keep its bits as rust-bitcoin's Version does.
+            version: tx.version.map_or(2, u32::cast_signed),
             locktime: tx.locktime.unwrap_or_default(),
             vsize: tx.vsize.unwrap_or_default(),
             // Counted on the active chain, so never negative; if it were, read it as unconfirmed.
@@ -183,7 +184,7 @@ struct RawTransaction {
     txid: String,
     vin: Vec<RawVin>,
     vout: Vec<RawVout>,
-    version: Option<i32>,
+    version: Option<u32>,
     locktime: Option<u32>,
     vsize: Option<u32>,
     confirmations: Option<i64>,
@@ -339,6 +340,31 @@ mod tests {
         });
         let results = fetch(json!({ "id": 0, "result": raw, "error": null })).unwrap();
         assert!(results[0].1.is_ok());
+    }
+
+    #[test]
+    fn a_version_core_prints_above_i32_max_keeps_its_bits() {
+        // Core prints the version as an unsigned 32-bit number.
+        for (printed, bits) in [
+            (0_u32, 0_i32),
+            (1, 1),
+            (2, 2),
+            (2_147_483_647, i32::MAX),
+            (2_147_483_648, i32::MIN),
+            (4_294_967_295, -1),
+        ] {
+            let raw = json!({ "txid": TXID, "version": printed, "vin": [], "vout": [] });
+            let results = fetch(json!({ "id": 0, "result": raw, "error": null })).unwrap();
+            let tx = results[0].1.as_ref().unwrap();
+            assert_eq!(tx.version, bits, "{printed}");
+            assert_eq!(tx.version.cast_unsigned(), printed, "{printed}");
+        }
+    }
+
+    #[test]
+    fn a_transaction_without_a_version_reads_as_version_2() {
+        let tx = BitcoinCoreRpc::convert_raw_transaction(raw_tx(ADDR, 1.0)).unwrap();
+        assert_eq!(tx.version, 2);
     }
 
     #[test]
