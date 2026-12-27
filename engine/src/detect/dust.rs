@@ -826,6 +826,11 @@ impl TxGraph {
         if inputs.iter().any(|ia| self.is_ours(&ia.address)) {
             return None;
         }
+        // A pool paying small rewards from its coinbase fans out like an attack: its
+        // payouts are ordinary dust.
+        if self.is_coinbase(parent_txid) {
+            return None;
+        }
 
         let outputs = self.recipient_outputs(parent_txid);
         if outputs.len() < min_outputs {

@@ -1019,6 +1019,49 @@ fn attack_shaped_dust_stays_critical_in_full_and_partial_scans() {
 }
 
 #[test]
+fn a_coinbase_paying_many_dust_outputs_is_no_dust_attack() {
+    // A pool paying small rewards from its coinbase fans out like a dust attack, but its
+    // payouts are ordinary dust. The same outputs from an ordinary spend still match.
+    for (coinbase, severity) in [(false, Severity::Critical), (true, Severity::High)] {
+        let history = received(500, 9);
+        let history = if coinbase {
+            let coinbase_input = TxInputRef {
+                previous_txid: Txid::all_zeros(),
+                previous_vout: u32::MAX,
+                sequence: u32::MAX,
+                coinbase: true,
+            };
+            let transactions = history
+                .transactions
+                .into_iter()
+                .map(|(id, t)| {
+                    if id == txid(1) {
+                        (id, tx(id, vec![coinbase_input.clone()], t.vout))
+                    } else {
+                        (id, t)
+                    }
+                })
+                .collect();
+            WalletHistory {
+                transactions,
+                ..history
+            }
+        } else {
+            history
+        };
+        let findings = dust_in(history, false);
+        let f = only(&findings);
+        assert_eq!(f.severity, severity, "coinbase {coinbase}: {f:?}");
+        assert_eq!(
+            f.description.ends_with("matches a dust-attack pattern"),
+            !coinbase,
+            "{}",
+            f.description
+        );
+    }
+}
+
+#[test]
 fn own_change_spent_with_another_coin_is_a_low_historical_change_finding() {
     let findings = dust_in(own_change(1, 600, true, Some(50_000)), false);
     let f = only(&findings);
