@@ -29,6 +29,8 @@ jobs:
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
+      # Nothing in the workspace turns the fuzzing feature on; check its exports here.
+      - run: cargo clippy -p stealth-bitcoincore --features fuzzing --all-targets -- -D warnings
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: scripts/check-manifests-test.sh
       - run: scripts/check-manifests.sh
@@ -48,6 +50,7 @@ jobs:
           sudo cp "bitcoin-${BITCOIN_CORE_VERSION}/bin/bitcoind" /usr/local/bin/
           bitcoind --version
 
+      - run: cargo test -p stealth-bitcoincore --features fuzzing
       - run: cargo test --workspace
 
   package:

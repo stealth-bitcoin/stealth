@@ -14,3 +14,11 @@ pub use config::{
 };
 pub use rpc::BitcoinCoreRpc;
 pub use wallet::cache_wallet_name;
+
+// For a fuzz crate only; unstable and outside semver.
+#[cfg(feature = "fuzzing")]
+#[doc(hidden)]
+pub use decode::convert_raw_transaction_json;
+#[cfg(feature = "fuzzing")]
+#[doc(hidden)]
+pub use gateway::hardened_as_h;

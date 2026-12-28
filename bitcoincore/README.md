@@ -144,7 +144,14 @@ println!("clean: {}", report.summary.clean);
 
 ## Development
 
+The `fuzzing` feature exports two parsers to a fuzz crate:
+`convert_raw_transaction_json` (a `getrawtransaction` reply, as a scan converts it) and
+`hardened_as_h` (the descriptor rewrite sent to `getdescriptorinfo`). It is off by
+default, unstable and outside semver: what it exports may change or go in any release,
+and it is not part of the documented API.
+
 ```bash
+cargo test -p stealth-bitcoincore --features fuzzing
 cargo test -p stealth-bitcoincore
 ```
 

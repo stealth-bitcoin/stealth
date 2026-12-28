@@ -25,9 +25,7 @@ use crate::wallet::{cache_wallet_name, scan_wallet_name, CacheState, WalletGuard
 
 impl BlockchainGateway for BitcoinCoreRpc {
     fn normalize_descriptor(&self, descriptor: &str) -> Result<Vec<String>, AnalysisError> {
-        // Core keeps the hardened marker it was given; one spelling keeps
-        // the cache name and the stored descriptors comparable.
-        let canonical = descriptor.replace('\'', "h");
+        let canonical = hardened_as_h(descriptor);
         let response = self
             .call_rpc::<DescriptorInfo>(None, "getdescriptorinfo", vec![json!(canonical)])
             .map_err(|error| descriptor_info_error(descriptor, error))?;
@@ -272,6 +270,15 @@ struct DescriptorInfo {
     descriptor: String,
     #[serde(default)]
     multipath_expansion: Option<Vec<String>>,
+}
+
+/// `descriptor` as it goes to `getdescriptorinfo`. Core keeps the hardened
+/// marker it was given; one spelling keeps the cache name and the stored
+/// descriptors comparable. Exported only with the `fuzzing` feature, which is
+/// unstable and outside semver: not part of the crate's API.
+#[doc(hidden)]
+pub fn hardened_as_h(descriptor: &str) -> String {
+    descriptor.replace('\'', "h")
 }
 
 #[derive(Debug, Deserialize)]
