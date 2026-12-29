@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 
 use bitcoin::address::NetworkUnchecked;
-use bitcoin::{Address, Txid};
+use bitcoin::{Address, Amount, Txid};
 use serde_json::json;
 
 use crate::config::DetectorThresholds;
@@ -109,6 +109,7 @@ impl TxGraph {
                     address: ia.address.clone(),
                     own_funding: payers.len() == parent_tx.vin.len()
                         && payers.iter().all(|p| self.is_ours(&p.address)),
+                    own_coinbase: self.own_coinbase(&ia.funding_txid),
                 });
             }
 
@@ -164,6 +165,23 @@ impl TxGraph {
                 });
             }
         }
+    }
+
+    /// Whether `txid` is a coinbase whose every output at an address is ours, and every
+    /// other one worth nothing (an OP_RETURN, the witness commitment). A pool's coinbase
+    /// that also pays strangers reads as payouts to several miners: two of its coins are
+    /// two sources until a spend joins them.
+    fn own_coinbase(&self, txid: &Txid) -> bool {
+        self.is_coinbase(txid)
+            && self.fetch_tx(txid).is_some_and(|tx| {
+                tx.vout
+                    .iter()
+                    .all(|o| o.address.is_some() || o.value == Amount::ZERO)
+            })
+            && self
+                .get_output_addresses(txid)
+                .iter()
+                .all(|o| self.is_ours(&o.address))
     }
 
     // ── 15. Deterministic Link Detection ───────────────────────────────────
@@ -437,12 +455,15 @@ struct Origin {
     address: Address<NetworkUnchecked>,
     /// Every input of the funding tx is a coin of ours, so we built it alone.
     own_funding: bool,
+    /// The funding tx is a coinbase paying only our addresses: one payout to us.
+    own_coinbase: bool,
 }
 
 impl Origin {
-    /// Same funding tx built only from our coins, or same own address.
+    /// Same funding tx built only from our coins or a coinbase paying only us, or same own
+    /// address.
     fn same_chain(&self, other: &Origin) -> bool {
-        (self.funding_txid == other.funding_txid && self.own_funding)
+        (self.funding_txid == other.funding_txid && (self.own_funding || self.own_coinbase))
             || self.address == other.address
     }
 }
