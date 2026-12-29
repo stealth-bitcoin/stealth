@@ -37,14 +37,37 @@ fn main() -> ExitCode {
                 ExitCode::from(1)
             }
         }
-        Err(message) => {
-            eprintln!("error: {message}");
-            ExitCode::from(2)
+        Err(failure) => {
+            eprintln!("error: {}", failure.message);
+            ExitCode::from(failure.exit)
         }
     }
 }
 
-fn run_scan(args: &[String]) -> Result<bool, String> {
+/// A scan that did not finish: what to print and how to exit.
+#[derive(Debug, PartialEq, Eq)]
+struct Failure {
+    exit: u8,
+    message: String,
+}
+
+/// Usage errors (a flag, a file, the environment) exit 2.
+impl From<String> for Failure {
+    fn from(message: String) -> Self {
+        Self { exit: 2, message }
+    }
+}
+
+impl From<AnalysisError> for Failure {
+    fn from(error: AnalysisError) -> Self {
+        Self {
+            exit: 2,
+            message: scan_error(error),
+        }
+    }
+}
+
+fn run_scan(args: &[String]) -> Result<bool, Failure> {
     let opts = parse_scan_args(args)?;
     let gateway = opts.build_gateway()?;
     let target = opts.scan_target()?;
@@ -85,7 +108,7 @@ fn run_scan(args: &[String]) -> Result<bool, String> {
             eprintln!("error: {}", scan_error(error));
             die_by_interrupt();
         }
-        Err(error) => return Err(scan_error(error)),
+        Err(error) => return Err(error.into()),
     };
 
     match opts.format.as_deref() {
@@ -95,7 +118,9 @@ fn run_scan(args: &[String]) -> Result<bool, String> {
                 .map_err(|e| format!("serialization failed: {e}"))?;
             println!("{json}");
         }
-        Some(other) => return Err(format!("unsupported format '{other}' (use json or text)")),
+        Some(other) => {
+            return Err(format!("unsupported format '{other}' (use json or text)").into())
+        }
     }
 
     Ok(scan_succeeded(&report.summary))
@@ -359,12 +384,12 @@ fn select_rpc_auth(
     user: Option<String>,
     pass: Option<String>,
     cookie: Option<PathBuf>,
-) -> Result<RpcAuth, String> {
+) -> Result<RpcAuth, Failure> {
     match (user, pass, cookie) {
         (Some(user), Some(pass), _) => Ok(RpcAuth::UserPass(user, pass)),
         (_, _, Some(cookie_path)) => {
             // Fail up front on an unreadable cookie; the gateway reads its own copy.
-            read_cookie_file(&cookie_path).map_err(scan_error)?;
+            read_cookie_file(&cookie_path)?;
             Ok(RpcAuth::CookieFile(cookie_path))
         }
         _ => Ok(RpcAuth::None),
@@ -387,12 +412,12 @@ struct ScanOpts {
 }
 
 impl ScanOpts {
-    fn build_gateway(&self) -> Result<BitcoinCoreRpc, String> {
+    fn build_gateway(&self) -> Result<BitcoinCoreRpc, Failure> {
         let url = self
             .rpc_url
             .clone()
             .or_else(|| env::var("STEALTH_RPC_URL").ok())
-            .ok_or("--rpc-url or STEALTH_RPC_URL is required")?;
+            .ok_or_else(|| "--rpc-url or STEALTH_RPC_URL is required".to_owned())?;
         stealth_bitcoincore::refuse_old_misreads(&url)?;
 
         let auth = select_rpc_auth(
@@ -404,7 +429,7 @@ impl ScanOpts {
                 .clone()
                 .or_else(|| env::var_os("STEALTH_RPC_COOKIE").map(PathBuf::from)),
         )?;
-        BitcoinCoreRpc::from_url_auth(&url, auth).map_err(|e| e.to_string())
+        Ok(BitcoinCoreRpc::from_url_auth(&url, auth)?)
     }
 
     fn scan_target(&self) -> Result<ScanTarget, String> {

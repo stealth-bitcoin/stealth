@@ -95,10 +95,15 @@ mod rpc_auth {
 
     #[test]
     fn an_unreadable_cookie_fails_up_front_naming_the_file() {
-        let message = select_rpc_auth(None, None, Some(PathBuf::from("/nowhere/.cookie")))
+        let failure = select_rpc_auth(None, None, Some(PathBuf::from("/nowhere/.cookie")))
             .expect_err("no cookie there");
-        assert!(message.contains("/nowhere/.cookie"), "{message}");
-        assert!(message.contains("not found"), "{message}");
+        assert_eq!(failure.exit, 2, "{}", failure.message);
+        assert!(
+            failure.message.contains("/nowhere/.cookie"),
+            "{}",
+            failure.message
+        );
+        assert!(failure.message.contains("not found"), "{}", failure.message);
     }
 
     #[test]
@@ -146,6 +151,25 @@ mod exit_codes {
     #[test]
     fn findings_fail_the_scan() {
         assert!(!scan_succeeded(&summary(false, false, 3)));
+    }
+
+    #[test]
+    fn every_failure_still_exits_2_with_its_message() {
+        assert_eq!(
+            Failure::from("bad flag".to_owned()),
+            Failure {
+                exit: 2,
+                message: "bad flag".into()
+            }
+        );
+        let error = stealth_engine::error::AnalysisError::transport("down");
+        assert_eq!(
+            Failure::from(error.clone()),
+            Failure {
+                exit: 2,
+                message: error.to_string()
+            }
+        );
     }
 }
 
