@@ -72,17 +72,26 @@ impl<'a, G: BlockchainGateway + ?Sized> AnalysisEngine<'a, G> {
     // ── descriptor path ─────────────────────────────────────────────────
 
     fn analyze_descriptors(&self, raw_descriptors: Vec<String>) -> Result<Report, AnalysisError> {
-        let (expanded, resolved) = resolve_inputs(
+        let (expanded, resolved, origins) = resolve_inputs(
             &raw_descriptors,
             self.settings.config.derivation_range_end,
             self.gateway,
             InputRef::Descriptor,
         )?;
-        let history = self.gateway.scan_descriptors(
-            &resolved,
-            self.settings.persist_scan_wallet,
-            &self.settings.history_limit,
-        )?;
+        let history = self
+            .gateway
+            .scan_descriptors(
+                &resolved,
+                self.settings.persist_scan_wallet,
+                &self.settings.history_limit,
+            )
+            .map_err(|error| {
+                error.at_resolved(|index| {
+                    origins
+                        .get(index)
+                        .map_or(InputRef::Unplaced, |&origin| InputRef::Descriptor(origin))
+                })
+            })?;
         self.mark_phase(ScanPhase::Analyzing);
         let mut graph = TxGraph::from_wallet_history(history);
         // Without a ranged descriptor the scan knows only the scripts it was given.
@@ -199,6 +208,7 @@ impl<'a, G: BlockchainGateway + ?Sized> AnalysisEngine<'a, G> {
             self.settings.config.derivation_range_end,
             self.gateway,
         )
+        .map_err(|error| error.at_input(InputRef::PastedAddresses))
         .and_then(|resolved| {
             let limit = HistoryLimit {
                 of: HistoryOf::PastedAddresses,
@@ -376,14 +386,17 @@ impl<'a, G: BlockchainGateway + ?Sized> AnalysisEngine<'a, G> {
             return Ok((internal, derived, ranged));
         }
 
-        let (_, resolved) = resolve_inputs(
+        let (_, resolved, origins) = resolve_inputs(
             &self.settings.ownership_descriptors,
             self.settings.config.derivation_range_end,
             self.gateway,
             InputRef::OwnDescriptor,
         )?;
-        for descriptor in &resolved {
-            let addrs = self.gateway.derive_addresses(descriptor)?;
+        for (descriptor, origin) in resolved.iter().zip(origins) {
+            let addrs = self
+                .gateway
+                .derive_addresses(descriptor)
+                .map_err(|error| error.at_input(InputRef::OwnDescriptor(origin)))?;
             if descriptor.internal {
                 internal.extend(addrs.iter().cloned());
             }
@@ -417,6 +430,10 @@ fn name_pasted_output(error: AnalysisError, utxo: &UtxoInput) -> AnalysisError {
     }
 }
 
+/// The expanded inputs, the descriptors they resolve to, and the position (from
+/// 1) of the input each descriptor came from.
+type Resolved = (Vec<String>, Vec<ResolvedDescriptor>, Vec<usize>);
+
 /// Expand and normalize each of `raw`, in order; an input refused is named by
 /// its position, as `input` numbers it from 1.
 fn resolve_inputs<G: BlockchainGateway + ?Sized>(
@@ -424,10 +441,10 @@ fn resolve_inputs<G: BlockchainGateway + ?Sized>(
     derivation_range_end: u32,
     gateway: &G,
     input: fn(usize) -> InputRef,
-) -> Result<(Vec<String>, Vec<ResolvedDescriptor>), AnalysisError> {
+) -> Result<Resolved, AnalysisError> {
     raw.iter().enumerate().try_fold(
-        (Vec::new(), Vec::new()),
-        |(expanded, resolved): (Vec<String>, Vec<ResolvedDescriptor>), (i, one)| {
+        (Vec::new(), Vec::new(), Vec::new()),
+        |(expanded, resolved, origins): Resolved, (i, one)| {
             let place = |error: AnalysisError| error.at_input(input(i + 1));
             let mine = expand_input(one).map_err(place)?;
             let normalized =
@@ -436,7 +453,12 @@ fn resolve_inputs<G: BlockchainGateway + ?Sized>(
                 .into_iter()
                 .filter(|descriptor| !resolved.contains(descriptor))
                 .collect();
-            Ok(([expanded, mine].concat(), [resolved, fresh].concat()))
+            let from = vec![i + 1; fresh.len()];
+            Ok((
+                [expanded, mine].concat(),
+                [resolved, fresh].concat(),
+                [origins, from].concat(),
+            ))
         },
     )
 }

@@ -474,3 +474,61 @@ fn without_txindex_a_confirmed_history_is_one_the_node_cannot_serve() {
         "{error:?}"
     );
 }
+
+// ─── No input text in an error ─────────────────────────────────────────────
+
+/// Published private keys, safe to embed: BIP-32 test vector 1's master key as
+/// xprv and as tprv, the same key as a testnet WIF, and the Bitcoin wiki's WIF example.
+const PUBLISHED_KEYS: [&str; 4] = [
+    "xprv9s21ZrQH143K3QTDL4LXw2F7HEK3wJUD2nW2nRk4stbPy6cq3jPPqjiChkVvvNKmPGJxWUtg6LnF5kejMRNNU3TGtRBeJgk33yuGBxrMPHi",
+    "tprv8ZgxMBicQKsPeDgjzdC36fs6bMjGApWDNLR9erAXMs5skhMv36j9MV5ecvfavji5khqjWaWSFhN3YcCUUdiKH6isR4Pwy3U5y5egddBr16m",
+    "cVPXTF2TnozE1PenpP3x9huctiATZmp27T9Ue1d8nqLSExoPwfN5",
+    "5HueCGU8rMjxEXxiPuD5BDku4MkFqeZyd4dZ1jvhTVqvbTLvyTJ",
+];
+
+fn assert_no_trace(text: &str, key: &str, typed: &str) {
+    assert!(!text.contains(key), "{text}");
+    for source in [key, typed] {
+        let chars: Vec<char> = source.chars().collect();
+        for window in chars.windows(4) {
+            let window: String = window.iter().collect();
+            assert!(!text.contains(&window), "{window:?} in {text}");
+        }
+    }
+}
+
+#[test]
+fn a_descriptor_core_refuses_leaves_no_key_in_the_error() {
+    let node = node();
+    let gateway = gateway_for(&node);
+    let mut refused = 0;
+    for key in PUBLISHED_KEYS {
+        let chars: Vec<char> = key.chars().collect();
+        let groups: Vec<String> = chars.chunks(3).map(|g| g.iter().collect()).collect();
+        for typed in [
+            key.to_owned(),
+            groups.join(" "),
+            groups.join("-"),
+            groups.join(""),
+        ] {
+            for descriptor in [
+                format!("wpkh({typed})x"),
+                format!("wpkh({typed}x/0/*)"),
+                format!("wpkh({typed}/0/*)#zzzzzzzz"),
+                format!("sh(wpkh({typed}))x"),
+                format!("tr({typed},pk({typed}x))"),
+                format!("wsh(sortedmulti(1,{typed},{typed}x))"),
+                typed.clone(),
+            ] {
+                // Core takes some of these; only its refusals are checked.
+                if let Err(error) = gateway.normalize_descriptor(&descriptor) {
+                    refused += 1;
+                    for text in [error.to_string(), format!("{error:?}")] {
+                        assert_no_trace(&text, key, &typed);
+                    }
+                }
+            }
+        }
+    }
+    assert!(refused >= 80, "only {refused} refused");
+}

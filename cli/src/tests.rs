@@ -18,6 +18,32 @@ mod args {
     }
 }
 
+mod input_files {
+    use crate::*;
+
+    #[test]
+    fn a_file_of_the_wrong_shape_is_named_by_line_and_column_never_by_its_content() {
+        let key = "tprv8ZgxMBicQKsPeDgjzdC36fs6bMjGApWDNLR9erAXMs5skhMv36j9MV5ecvfavji5khqjWaWSFhN3YcCUUdiKH6isR4Pwy3U5y5egddBr16m";
+        let path =
+            std::env::temp_dir().join(format!("stealth-cli-{}-shape.json", std::process::id()));
+        for content in [
+            format!("\"wpkh({key}/0/*)\""),
+            format!("[\"wpkh({key}/0/*)\", 7]"),
+            format!("[\"wpkh({key}/0/*)"),
+        ] {
+            std::fs::write(&path, &content).unwrap();
+            let message = read_json::<Vec<String>>(&path).expect_err("not a list of strings");
+            assert!(message.contains("line 1, column"), "{message}");
+            let chars: Vec<char> = key.chars().collect();
+            for window in chars.windows(4) {
+                let window: String = window.iter().collect();
+                assert!(!message.contains(&window), "{window:?} in {message}");
+            }
+        }
+        std::fs::remove_file(&path).unwrap();
+    }
+}
+
 mod settings {
     use crate::*;
 

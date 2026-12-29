@@ -144,15 +144,20 @@ impl BlockchainGateway for FakeGateway {
     fn normalize_descriptor(&self, descriptor: &str) -> Result<Vec<String>, AnalysisError> {
         match &self.normalize_error {
             Some(error) => Err(error.clone()),
+            // As the node refuses a descriptor it cannot parse, not knowing its place.
+            None if descriptor.contains("bogus") => Err(refused(InputRef::Unplaced)),
             None => Ok(vec![descriptor.to_owned()]),
         }
     }
 
     fn derive_addresses(
         &self,
-        _: &ResolvedDescriptor,
+        descriptor: &ResolvedDescriptor,
     ) -> Result<Vec<Address<NetworkUnchecked>>, AnalysisError> {
-        Ok(vec![addr()])
+        match descriptor.desc.contains("underivable") {
+            true => Err(refused(InputRef::Unplaced)),
+            false => Ok(vec![addr()]),
+        }
     }
 
     fn scan_descriptors(
@@ -278,6 +283,52 @@ fn an_input_refused_before_the_node_is_named_by_its_position() {
         owned.err(),
         Some(AnalysisError::empty_descriptor(InputRef::OwnDescriptor(1)))
     );
+}
+
+fn refused(input: InputRef) -> AnalysisError {
+    AnalysisError::descriptor_normalization(input, "Address is not valid")
+}
+
+#[test]
+fn a_descriptor_the_node_refuses_is_named_by_its_position() {
+    let gateway = FakeGateway::new(Ok(chain_history(1, 1)));
+    let scanned = AnalysisEngine::new(&gateway, EngineSettings::default()).analyze(
+        ScanTarget::Descriptors(vec![format!("addr({ADDR})"), "addr(bogus)".into()]),
+    );
+    assert_eq!(scanned.err(), Some(refused(InputRef::Descriptor(2))));
+    let owned = |descriptors: Vec<String>| {
+        let settings = EngineSettings {
+            ownership_descriptors: descriptors,
+            ..EngineSettings::default()
+        };
+        AnalysisEngine::new(&gateway, settings)
+            .analyze(ScanTarget::Utxos(vec![pasted()]))
+            .err()
+    };
+    assert_eq!(
+        owned(vec!["addr(bogus)".into()]),
+        Some(refused(InputRef::OwnDescriptor(1)))
+    );
+    // Derived after normalizing, where the gateway is handed one descriptor at a time.
+    assert_eq!(
+        owned(vec![format!("addr({ADDR})"), "addr(underivable)".into()]),
+        Some(refused(InputRef::OwnDescriptor(2)))
+    );
+    let mut pasted_refused = FakeGateway::new(Ok(chain_history(1, 1)));
+    pasted_refused.normalize_error = Some(refused(InputRef::Unplaced));
+    let addresses = AnalysisEngine::new(&pasted_refused, EngineSettings::default())
+        .analyze(ScanTarget::Utxos(vec![pasted()]));
+    assert_eq!(addresses.err(), Some(refused(InputRef::PastedAddresses)));
+}
+
+#[test]
+fn a_descriptor_the_import_refuses_is_named_by_its_position() {
+    // The gateway names the import's index; the engine maps it to the input given.
+    let gateway = FakeGateway::new(Err(refused(InputRef::Resolved(1))));
+    let scanned = AnalysisEngine::new(&gateway, EngineSettings::default()).analyze(
+        ScanTarget::Descriptors(vec![format!("addr({ADDR})"), "addr(other)".into()]),
+    );
+    assert_eq!(scanned.err(), Some(refused(InputRef::Descriptor(2))));
 }
 
 /// The gateway's answer for a transaction the node does not know.

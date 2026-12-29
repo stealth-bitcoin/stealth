@@ -3,6 +3,7 @@ mod decode;
 mod gateway;
 mod history;
 mod rpc;
+mod scrub;
 #[cfg(test)]
 mod test_support;
 mod wallet;

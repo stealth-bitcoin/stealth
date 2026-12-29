@@ -23,18 +23,27 @@ pub enum AnalysisError {
         /// Which input is empty.
         input: InputRef,
     },
-    /// The node cannot parse or expand a descriptor.
-    #[error(
-        "descriptor `{}` failed normalization: {}",
-        redact_private_keys(descriptor),
-        redact_private_keys(message)
-    )]
+    /// The node cannot parse or expand a descriptor. The input is named by
+    /// kind and position, never by its text.
+    #[error("{input} failed normalization: {}", redact_private_keys(reason))]
     #[non_exhaustive]
     DescriptorNormalization {
-        /// The descriptor as the node was given it.
-        descriptor: String,
-        /// The node's reason.
-        message: String,
+        /// Which input the node refused.
+        input: InputRef,
+        /// The node's reason, as the gateway passes it on.
+        ///
+        /// This crate only replaces a run that starts like an extended private
+        /// key (`xprv`, `tprv`, ...) when the error is displayed. The guarantee
+        /// that no part of the input is left is the gateway's:
+        /// `stealth-bitcoincore` takes out, before the reason gets here, every
+        /// span the node quotes, every run of 16 or more letters and digits that
+        /// holds a digit or mixes cases, and every run of four or more characters
+        /// the reason shares with the call's input (in any case where the run
+        /// holds a digit or a lower case letter before an upper case one),
+        /// descriptor function names such as `wpkh` aside. Its marker is the only one such
+        /// a reason shows. Another gateway gives the guarantee only if it does
+        /// the same.
+        reason: String,
     },
     /// An input holds an extended private key.
     #[error("private key detected; provide the public extended key (xpub) instead")]
@@ -220,13 +229,10 @@ impl AnalysisError {
     }
 
     /// Builds [`Self::DescriptorNormalization`].
-    pub fn descriptor_normalization(
-        descriptor: impl Into<String>,
-        message: impl Into<String>,
-    ) -> Self {
+    pub fn descriptor_normalization(input: InputRef, reason: impl Into<String>) -> Self {
         Self::DescriptorNormalization {
-            descriptor: descriptor.into(),
-            message: message.into(),
+            input,
+            reason: reason.into(),
         }
     }
 
@@ -433,6 +439,29 @@ impl AnalysisError {
             Self::MultisigKeyUnsupported {
                 input: InputRef::Unplaced,
             } => Self::MultisigKeyUnsupported { input },
+            Self::DescriptorNormalization {
+                input: InputRef::Unplaced,
+                reason,
+            } => Self::DescriptorNormalization { input, reason },
+            other => other,
+        }
+    }
+
+    /// Name the input of an error a gateway placed by its index among the
+    /// descriptors it was handed ([`InputRef::Resolved`]), with `place`. Other
+    /// errors pass.
+    ///
+    /// The engine calls this with the user's input for each index: a gateway
+    /// only returns the index.
+    pub fn at_resolved(self, place: impl Fn(usize) -> InputRef) -> Self {
+        match self {
+            Self::DescriptorNormalization {
+                input: InputRef::Resolved(index),
+                reason,
+            } => Self::DescriptorNormalization {
+                input: place(index),
+                reason,
+            },
             other => other,
         }
     }
@@ -451,6 +480,11 @@ pub enum InputRef {
     OwnDescriptor(usize),
     /// The addresses of the pasted outputs, scanned for their history.
     PastedAddresses,
+    /// Of the descriptors a gateway was handed in one call, the one at this
+    /// index from 0. A gateway that refuses one descriptor of several names
+    /// it this way; the engine turns it into the user's input through
+    /// [`AnalysisError::at_resolved`].
+    Resolved(usize),
     /// An input whose place the code that refused it does not know, such
     /// as a gateway handed one descriptor: the engine replaces it with the
     /// user's input through [`AnalysisError::at_input`].
@@ -463,7 +497,7 @@ impl std::fmt::Display for InputRef {
             Self::Descriptor(n) => write!(f, "descriptor {n}"),
             Self::OwnDescriptor(n) => write!(f, "own descriptor {n}"),
             Self::PastedAddresses => f.write_str("the pasted outputs' addresses"),
-            Self::Unplaced => f.write_str("a descriptor"),
+            Self::Resolved(_) | Self::Unplaced => f.write_str("a descriptor"),
         }
     }
 }
@@ -623,17 +657,38 @@ mod tests {
     }
 
     #[test]
-    fn descriptor_normalization_display_redacts_private_keys() {
+    fn descriptor_normalization_names_the_input_and_redacts_private_keys() {
         let error = AnalysisError::DescriptorNormalization {
-            descriptor: format!("wpkh({BIP32_VECTOR1_XPRV}/0/*)"),
-            message: format!("RPC rejected wpkh({BIP32_VECTOR1_XPRV}/0/*)"),
+            input: InputRef::Descriptor(2),
+            reason: format!("RPC rejected wpkh({BIP32_VECTOR1_XPRV}/0/*)"),
         };
         let rendered = error.to_string();
+        assert!(
+            rendered.starts_with("descriptor 2 failed normalization: "),
+            "{rendered}"
+        );
         assert!(
             !rendered.contains(BIP32_VECTOR1_XPRV),
             "private key leaked: {rendered}"
         );
-        assert!(rendered.contains("[redacted private key]"), "{rendered}");
+    }
+
+    #[test]
+    fn a_gateways_index_becomes_the_users_input() {
+        let refused = |input| AnalysisError::DescriptorNormalization {
+            input,
+            reason: "bad".into(),
+        };
+        let placed = refused(InputRef::Resolved(1)).at_resolved(|i| InputRef::Descriptor(i + 3));
+        assert_eq!(placed, refused(InputRef::Descriptor(4)));
+        assert_eq!(
+            refused(InputRef::Unplaced).at_resolved(|_| InputRef::Descriptor(9)),
+            refused(InputRef::Unplaced)
+        );
+        assert_eq!(
+            refused(InputRef::Unplaced).at_input(InputRef::OwnDescriptor(2)),
+            refused(InputRef::OwnDescriptor(2))
+        );
     }
 
     #[test]
@@ -730,19 +785,6 @@ mod tests {
             };
             assert!(error.to_string().contains(says), "{error}");
         }
-    }
-
-    #[test]
-    fn descriptor_normalization_display_keeps_public_keys() {
-        let xpub = "xpub661MyMwAqRbcFtXgS5sYJABqqG9YLmC4Q1Rdap9gSE8Nqtwyb\
-                    GhePY2gZ29ESFjqJoCu1Rupje8YtGqsefD265TMg7usUDFdp6W1EGMcet8";
-        let error = AnalysisError::DescriptorNormalization {
-            descriptor: format!("wpkh({xpub}/0/*)"),
-            message: "checksum mismatch".to_owned(),
-        };
-        let rendered = error.to_string();
-        assert!(rendered.contains(xpub), "{rendered}");
-        assert!(!rendered.contains("[redacted private key]"), "{rendered}");
     }
 
     #[test]

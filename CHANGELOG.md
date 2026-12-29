@@ -47,6 +47,19 @@ Rust version: 1.93.1.
   default, says so). With a synced txindex, a wallet transaction the node lists
   and cannot return is `WalletTransactionMissing`, and a pasted output's miss
   stays `TransactionNotFound`.
+- **Breaking** (`stealth-model`, `stealth-bitcoincore`): no error holds the
+  text of a descriptor, which may hold a private key. `DescriptorNormalization`
+  names its input by kind and position (`InputRef`) with the node's reason.
+  Every failure of a call that carries a descriptor leaves out the reply's body
+  and serde's reading of it, and the gateway takes out of its message each span
+  Bitcoin Core quotes, each run of 16 or more letters and digits (a key, or a
+  public key derived from it), and each run of four or more characters shared
+  with the call's input (in any case where the run holds a digit or a lower
+  case letter before an upper case one), or gives a fixed sentence when nothing
+  of the node's is left; a derived value that is not an address is never
+  quoted, and no failure of a call of the scan's wallet quotes its reply.
+  `stealth-cli` names a JSON file it cannot read by line and column, without
+  its content.
 
 ### Fixed
 

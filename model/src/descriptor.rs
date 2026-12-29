@@ -369,10 +369,10 @@ mod tests {
     fn a_multipath_descriptor_the_normalizer_rejects_fails_the_scan() {
         struct Rejecting;
         impl DescriptorNormalizer for Rejecting {
-            fn normalize(&self, descriptor: &str) -> Result<Vec<String>, AnalysisError> {
+            fn normalize(&self, _: &str) -> Result<Vec<String>, AnalysisError> {
                 Err(AnalysisError::DescriptorNormalization {
-                    descriptor: descriptor.to_owned(),
-                    message: "no expansion".into(),
+                    input: crate::error::InputRef::Unplaced,
+                    reason: "no expansion".into(),
                 })
             }
         }
