@@ -66,7 +66,7 @@ impl BitcoinCoreRpc {
         let client = Client::builder()
             .timeout(None)
             .build()
-            .map_err(|error| AnalysisError::internal(error.to_string()))?;
+            .map_err(|error| AnalysisError::internal(format!("HTTP client: {error}")))?;
         Ok(Self {
             config,
             client,
@@ -436,9 +436,9 @@ pub(crate) fn node_error(method: String, context: String, error: JsonRpcError) -
     }
 }
 
-// The node's answers when it cannot run the scan wallet: wallet support
-// disabled, or the wallet cannot be created (e.g. database or disk error).
+// The node's answer to a wallet call when its wallet support is disabled.
 pub(crate) const RPC_METHOD_NOT_FOUND: i64 = -32601;
+// Core's code for a wallet call that failed.
 const RPC_WALLET_ERROR: i64 = -4;
 // What importdescriptors reports a rescan failure with.
 pub(crate) const RPC_MISC_ERROR: i64 = -1;
@@ -480,7 +480,46 @@ pub(crate) fn descriptor_info_error(error: RpcError) -> AnalysisError {
                 code: Some(RPC_INVALID_ADDRESS_OR_KEY),
                 message,
             },
-        ) => AnalysisError::descriptor_normalization(InputRef::Unplaced, message),
+        ) => AnalysisError::invalid_input(InputRef::Unplaced, message),
+        other => other.into(),
+    }
+}
+
+// What Core answers when a descriptor has a hardened step after a public key: -5 from
+// deriveaddresses, -4 for the descriptor in importdescriptors.
+const NO_PRIVATE_KEYS_TO_DERIVE: [&str; 2] = [
+    "Cannot derive script without private keys",
+    "Cannot expand descriptor",
+];
+
+/// Whether Core refused a descriptor for a hardened step it cannot derive
+/// without the private key: the input's fault, not the node's.
+pub(crate) fn needs_private_keys(message: &str) -> bool {
+    NO_PRIVATE_KEYS_TO_DERIVE
+        .iter()
+        .any(|start| message.starts_with(start))
+}
+
+// What Core answers, with -5, to deriveaddresses for a descriptor with no address, such as
+// pk(KEY) or raw(51) (rpc/output_script.cpp).
+const NO_ADDRESS: &str = "Descriptor does not have a corresponding address";
+
+/// deriveaddresses' refusal of a descriptor it cannot derive, or that has no address, is
+/// invalid input.
+pub(crate) fn derive_error(error: RpcError) -> AnalysisError {
+    match error {
+        RpcError::Node(_, JsonRpcError { message, .. }) if needs_private_keys(&message) => {
+            AnalysisError::invalid_input(InputRef::Unplaced, message)
+        }
+        RpcError::Node(
+            _,
+            JsonRpcError {
+                code: Some(RPC_INVALID_ADDRESS_OR_KEY),
+                message,
+            },
+        ) if message.starts_with(NO_ADDRESS) => {
+            AnalysisError::invalid_input(InputRef::Unplaced, message)
+        }
         other => other.into(),
     }
 }
@@ -526,21 +565,83 @@ pub(crate) fn import_call_error(error: RpcError) -> AnalysisError {
     }
 }
 
-// createwallet's answers when this node cannot run the scan wallet.
-pub(crate) fn history_unavailable(error: RpcError) -> AnalysisError {
+// What Core answers, with -4, when it was built without descriptor wallets.
+const NO_DESCRIPTOR_WALLETS: &str = "Compiled without sqlite support";
+
+// What Core answers loadwallet for a wallet whose last sync is in pruned blocks
+// (wallet/wallet.cpp), after loadwallet's own "Wallet loading failed. ".
+const WALLET_BEYOND_PRUNED: &str = "Prune: last wallet synchronisation goes beyond pruned data";
+
+/// The scan wallet's calls (listwallets, listwalletdir, loadwallet, createwallet)
+/// when this node cannot run it: wallet support disabled (no wallet RPCs), a build
+/// without descriptor wallets, or a cache wallet whose blocks were pruned. Any
+/// other error, such as a database or disk error, is the node's own.
+pub(crate) fn wallet_call_error(error: RpcError) -> AnalysisError {
+    let unserved = |reason, method: &str, message: &str| {
+        AnalysisError::history_unavailable(reason, format!("{method}: {message}"))
+    };
     match error {
         RpcError::Node(
-            _,
+            method,
             JsonRpcError {
-                code: Some(RPC_METHOD_NOT_FOUND | RPC_WALLET_ERROR),
+                code: Some(RPC_METHOD_NOT_FOUND),
                 message,
             },
-        ) => AnalysisError::history_unavailable(
-            HistoryUnavailableReason::NoWalletSupport,
-            format!("createwallet: {message}"),
-        ),
+        ) => unserved(HistoryUnavailableReason::NoWalletSupport, &method, &message),
+        RpcError::Node(
+            method,
+            JsonRpcError {
+                code: Some(RPC_WALLET_ERROR),
+                message,
+            },
+        ) if message.starts_with(NO_DESCRIPTOR_WALLETS) => {
+            unserved(HistoryUnavailableReason::NoWalletSupport, &method, &message)
+        }
+        RpcError::Node(method, JsonRpcError { message, .. })
+            if message.contains(WALLET_BEYOND_PRUNED) =>
+        {
+            unserved(HistoryUnavailableReason::Pruned, &method, &message)
+        }
+        RpcError::Node(method, error) => node_error(method, String::new(), on_the_node(error)),
         other => other.into(),
     }
+}
+
+/// A wallet error as a client may read it: Core's wallet errors name paths on the node
+/// (the wallet directory, a database file) and end its database errors with a newline.
+pub(crate) fn on_the_node(error: JsonRpcError) -> JsonRpcError {
+    JsonRpcError {
+        message: without_paths(error.message.trim_end()),
+        ..error
+    }
+}
+
+/// `message` with each path on the node, quoted or not, replaced by `[path]`.
+fn without_paths(message: &str) -> String {
+    let is_path = |text: &str| {
+        text.starts_with('/') || text.starts_with('~') || text.get(1..3) == Some(":\\")
+    };
+    let quoted: String = message
+        .split('\'')
+        .enumerate()
+        .map(|(i, part)| match i % 2 {
+            1 if is_path(part) => "[path]".to_owned(),
+            1 => format!("'{part}'"),
+            _ => part.to_owned(),
+        })
+        .collect();
+    quoted
+        .split(' ')
+        .map(|word| {
+            let bare = word.trim_end_matches(['.', ',', ';', ':', ')']);
+            if is_path(bare) {
+                format!("[path]{}", &word[bare.len()..])
+            } else {
+                word.to_owned()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// The request never got an answer. reqwest's message names the URL, so it
@@ -654,9 +755,10 @@ fn rpc_error_from_body(
             },
         )
         .into(),
-        _ if status == reqwest::StatusCode::UNAUTHORIZED => {
-            AnalysisError::auth(quoted(format!("{method}: {status}"))).into()
-        }
+        _ if status == reqwest::StatusCode::UNAUTHORIZED => AnalysisError::auth(format!(
+            "{method}: the node refused the credentials ({status})"
+        ))
+        .into(),
         // Core's HTTP server answers a full work queue with a bare 503.
         _ if status == reqwest::StatusCode::SERVICE_UNAVAILABLE => {
             AnalysisError::node_busy(quoted(format!("{method}: {status}")), None).into()
@@ -1092,7 +1194,7 @@ mod tests {
         let result = ping(&rpc);
         std::fs::remove_dir_all(datadir).unwrap();
         assert!(
-            matches!(&result, Err(AnalysisError::Auth { message: m, .. }) if m.starts_with("getblockcount: 401")),
+            matches!(&result, Err(AnalysisError::Auth { message: m, .. }) if m == "getblockcount: the node refused the credentials (401 Unauthorized)"),
             "a 401 that persists must name the method: {result:?}"
         );
         assert_eq!(node.seen(), vec![AUTH_A, AUTH_B]);
@@ -1286,7 +1388,7 @@ mod tests {
 
     #[test]
     fn a_busy_node_while_creating_the_scan_wallet_fails_the_scan() {
-        let error = super::history_unavailable(super::rpc_error_from_body(
+        let error = super::wallet_call_error(super::rpc_error_from_body(
             reqwest::StatusCode::SERVICE_UNAVAILABLE,
             "Work queue depth exceeded\n",
             "createwallet",
@@ -1302,7 +1404,7 @@ mod tests {
     }
 
     fn classify(body: &str) -> AnalysisError {
-        super::history_unavailable(super::rpc_error_from_body(
+        super::wallet_call_error(super::rpc_error_from_body(
             reqwest::StatusCode::INTERNAL_SERVER_ERROR,
             body,
             "createwallet",
@@ -1312,17 +1414,68 @@ mod tests {
 
     #[test]
     fn a_node_that_cannot_run_the_scan_wallet_gives_history_unavailable() {
-        for code in [-32601, -4] {
+        for (code, message) in [
+            (-32601, "Method not found"),
+            (
+                -4,
+                "Compiled without sqlite support (required for descriptor wallets)",
+            ),
+        ] {
             let error = classify(&format!(
-                r#"{{"result": null, "error": {{"code": {code}, "message": "no wallet"}}}}"#
+                r#"{{"result": null, "error": {{"code": {code}, "message": "{message}"}}}}"#
             ));
             assert_eq!(
                 error,
                 AnalysisError::history_unavailable(
                     HistoryUnavailableReason::NoWalletSupport,
-                    "createwallet: no wallet"
+                    format!("createwallet: {message}")
                 ),
                 "{code}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_wallet_the_node_fails_to_create_is_its_rpc_error() {
+        for message in [
+            "Wallet file verification failed. SQLiteDatabase: Failed to open database: disk I/O error",
+            "Error: Disk space is too low!",
+        ] {
+            let error = classify(&format!(
+                r#"{{"result": null, "error": {{"code": -4, "message": "{message}"}}}}"#
+            ));
+            assert_eq!(
+                error,
+                AnalysisError::rpc("createwallet", String::new(), -4, message),
+                "{message}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_wallet_error_names_no_path_on_the_node_and_keeps_no_trailing_newline() {
+        // Core's own texts (wallet/walletdb.cpp, wallet/sqlite.cpp): a path on the node
+        // is the operator's to read in the node's log, not a client's.
+        for (message, shown) in [
+            (
+                "Failed to create database path '/home/alice/.bitcoin/regtest/wallets/_stealth_scan_1'. Database already exists.",
+                "Failed to create database path [path]. Database already exists.",
+            ),
+            (
+                "SQLiteDatabase: Failed to open database: unable to open database file\n",
+                "SQLiteDatabase: Failed to open database: unable to open database file",
+            ),
+            (
+                "Wallet file verification failed. Invalid -wallet path /home/alice/w. It must be a directory",
+                "Wallet file verification failed. Invalid -wallet path [path]. It must be a directory",
+            ),
+        ] {
+            let body = json!({ "result": null, "error": { "code": -4, "message": message } });
+            let error = classify(&body.to_string());
+            assert_eq!(
+                error,
+                AnalysisError::rpc("createwallet", String::new(), -4, shown),
+                "{message}"
             );
         }
     }
@@ -1338,12 +1491,7 @@ mod tests {
                 error @ (AnalysisError::Rpc { .. }
                 | AnalysisError::NodeBusy { .. }
                 | AnalysisError::UnexpectedReply { .. }) => {
-                    assert!(
-                        error
-                            .to_string()
-                            .starts_with("environment unavailable: createwallet: "),
-                        "{error}"
-                    )
+                    assert!(error.to_string().starts_with("createwallet: "), "{error}")
                 }
                 other => panic!("{body}: {other:?}"),
             }
@@ -1451,13 +1599,13 @@ mod tests {
     fn a_node_error_names_its_method() {
         let error = AnalysisError::from(super::rpc_error_from_body(
             reqwest::StatusCode::INTERNAL_SERVER_ERROR,
-            r#"{"result": null, "error": {"code": -28, "message": "Loading wallet..."}}"#,
+            r#"{"result": null, "error": {"code": -18, "message": "Requested wallet does not exist"}}"#,
             "listunspent",
             super::Detail::Full,
         ));
         assert_eq!(
             error.to_string(),
-            "environment unavailable: listunspent: Loading wallet..."
+            "listunspent: Requested wallet does not exist (RPC error -18)"
         );
     }
 
@@ -1772,7 +1920,7 @@ mod tests {
         );
         assert_eq!(
             error.to_string(),
-            "environment unavailable: getdescriptorinfo: rpc returned neither result nor error"
+            "getdescriptorinfo: rpc returned neither result nor error"
         );
     }
 
@@ -1796,9 +1944,7 @@ mod tests {
             "{error:?}"
         );
         assert!(
-            error
-                .to_string()
-                .starts_with("environment unavailable: setlabel: rpc result: "),
+            error.to_string().starts_with("setlabel: rpc result: "),
             "{error}"
         );
     }
@@ -1815,7 +1961,7 @@ mod tests {
         );
         assert_eq!(
             error.to_string(),
-            "environment unavailable: getrawtransaction: rpc batch returned 0 responses for 1 requests"
+            "getrawtransaction: rpc batch returned 0 responses for 1 requests"
         );
     }
 

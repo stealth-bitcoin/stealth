@@ -23,11 +23,13 @@ pub enum AnalysisError {
         /// Which input is empty.
         input: InputRef,
     },
-    /// The node cannot parse or expand a descriptor. The input is named by
-    /// kind and position, never by its text.
-    #[error("{input} failed normalization: {}", redact_private_keys(reason))]
+    /// An input the scan cannot use: a descriptor the node cannot parse, a
+    /// multipath one it cannot expand, one with no address (`pk(KEY)`,
+    /// `raw(...)`), or a hardened step after a public key. The input is named
+    /// by kind and position, never by its text.
+    #[error("invalid input: {input}: {}", redact_private_keys(reason))]
     #[non_exhaustive]
-    DescriptorNormalization {
+    InvalidInput {
         /// Which input the node refused.
         input: InputRef,
         /// The node's reason, as the gateway passes it on.
@@ -74,7 +76,7 @@ pub enum AnalysisError {
     /// has a synced txindex, yet cannot return it: its wallet and its indexes
     /// disagree, which no input can fix. Without a txindex the node cannot
     /// look the transaction up at all, which is [`Self::HistoryUnavailable`].
-    #[error("transaction not found: {txid}: {message}")]
+    #[error("the node lists a transaction it cannot return: {txid}: {message}")]
     #[non_exhaustive]
     WalletTransactionMissing {
         /// The transaction the wallet lists.
@@ -82,11 +84,13 @@ pub enum AnalysisError {
         /// The call and the node's answer.
         message: String,
     },
-    // The node failures split out of the environment error print what it
-    // printed, so no message changes until each is worded on its own.
     /// Bitcoin Core answered a call with a JSON-RPC error. Core's -28 (still
     /// starting up) is [`Self::NodeBusy`] instead.
-    #[error("environment unavailable: {}: {message}", call(context, method))]
+    #[error(
+        "{}: {} (RPC error {code})",
+        call(context, method),
+        redact_private_keys(message)
+    )]
     #[non_exhaustive]
     Rpc {
         /// The RPC method.
@@ -101,14 +105,14 @@ pub enum AnalysisError {
         message: String,
     },
     /// The request never got an answer: connection refused, reset, DNS.
-    #[error("environment unavailable: {message}")]
+    #[error("{message}")]
     #[non_exhaustive]
     Transport {
         /// The call and why it got no answer.
         message: String,
     },
     /// The node answered 401: it refused the credentials.
-    #[error("environment unavailable: {message}")]
+    #[error("{message}")]
     #[non_exhaustive]
     Auth {
         /// The call and the node's status.
@@ -117,7 +121,7 @@ pub enum AnalysisError {
     /// The RPC cookie file cannot be used, so no request was sent with it.
     /// The message leaves the path out, so a server can show it without its
     /// file layout.
-    #[error("environment unavailable: cannot read the RPC cookie file: {problem}")]
+    #[error("cannot read the RPC cookie file: {problem}")]
     #[non_exhaustive]
     CookieUnreadable {
         /// The file, when one was named.
@@ -128,7 +132,7 @@ pub enum AnalysisError {
     /// No RPC credentials were given at all: no user and password, no cookie
     /// file, and no datadir to find one in. Stealth's own settings are
     /// missing, so no request was sent.
-    #[error("environment unavailable: no RPC credentials given: no user and password, and no cookie file or datadir to find one in")]
+    #[error("no RPC credentials given: no user and password, and no cookie file or datadir to find one in")]
     #[non_exhaustive]
     NoCredentials {},
     /// The node answered 403: `rpcwhitelist` leaves the call out, or
@@ -146,7 +150,7 @@ pub enum AnalysisError {
     },
     /// Stealth's own node settings are unusable: a config file it cannot
     /// read, an RPC URL that is not a plain `http://host:port`.
-    #[error("environment unavailable: {message}")]
+    #[error("{message}")]
     #[non_exhaustive]
     Config {
         /// Which setting and why.
@@ -155,7 +159,7 @@ pub enum AnalysisError {
     /// The node is up but cannot take the request yet: it is starting up,
     /// its work queue is full, it is still loading its mempool, or the
     /// wallet is still rescanning. Trying again later helps.
-    #[error("environment unavailable: {message}")]
+    #[error("{message}")]
     #[non_exhaustive]
     NodeBusy {
         /// The call and the node's answer.
@@ -166,7 +170,7 @@ pub enum AnalysisError {
     },
     /// The node answered something Stealth cannot read: not JSON, a field
     /// missing or out of range, fewer batch replies than requests.
-    #[error("environment unavailable: {message}")]
+    #[error("{message}")]
     #[non_exhaustive]
     UnexpectedReply {
         /// The call and what could not be read.
@@ -203,7 +207,7 @@ pub enum AnalysisError {
         message: String,
     },
     /// The scan was cancelled before it finished.
-    #[error("environment unavailable: the scan was cancelled")]
+    #[error("the scan was cancelled")]
     #[non_exhaustive]
     Cancelled {
         /// Whether the node aborted the scan's rescan (`abortrescan`),
@@ -211,7 +215,7 @@ pub enum AnalysisError {
         on_node: bool,
     },
     /// A failure on this machine that is no input's or node's fault.
-    #[error("environment unavailable: {message}")]
+    #[error("internal error: {message}")]
     #[non_exhaustive]
     Internal {
         /// What failed.
@@ -228,9 +232,9 @@ impl AnalysisError {
         Self::EmptyDescriptor { input }
     }
 
-    /// Builds [`Self::DescriptorNormalization`].
-    pub fn descriptor_normalization(input: InputRef, reason: impl Into<String>) -> Self {
-        Self::DescriptorNormalization {
+    /// Builds [`Self::InvalidInput`].
+    pub fn invalid_input(input: InputRef, reason: impl Into<String>) -> Self {
+        Self::InvalidInput {
             input,
             reason: reason.into(),
         }
@@ -402,20 +406,11 @@ impl AnalysisError {
             Self::Transport { message } => Self::Transport {
                 message: format!("{place}: {message}"),
             },
-            Self::Auth { message } => Self::Auth {
-                message: format!("{place}: {message}"),
-            },
-            Self::Config { message } => Self::Config {
-                message: format!("{place}: {message}"),
-            },
             Self::NodeBusy { message, rpc_code } => Self::NodeBusy {
                 message: format!("{place}: {message}"),
                 rpc_code,
             },
             Self::UnexpectedReply { message } => Self::UnexpectedReply {
-                message: format!("{place}: {message}"),
-            },
-            Self::Internal { message } => Self::Internal {
                 message: format!("{place}: {message}"),
             },
             other => other,
@@ -439,10 +434,10 @@ impl AnalysisError {
             Self::MultisigKeyUnsupported {
                 input: InputRef::Unplaced,
             } => Self::MultisigKeyUnsupported { input },
-            Self::DescriptorNormalization {
+            Self::InvalidInput {
                 input: InputRef::Unplaced,
                 reason,
-            } => Self::DescriptorNormalization { input, reason },
+            } => Self::InvalidInput { input, reason },
             other => other,
         }
     }
@@ -455,10 +450,10 @@ impl AnalysisError {
     /// only returns the index.
     pub fn at_resolved(self, place: impl Fn(usize) -> InputRef) -> Self {
         match self {
-            Self::DescriptorNormalization {
+            Self::InvalidInput {
                 input: InputRef::Resolved(index),
                 reason,
-            } => Self::DescriptorNormalization {
+            } => Self::InvalidInput {
                 input: place(index),
                 reason,
             },
@@ -657,14 +652,14 @@ mod tests {
     }
 
     #[test]
-    fn descriptor_normalization_names_the_input_and_redacts_private_keys() {
-        let error = AnalysisError::DescriptorNormalization {
+    fn an_invalid_input_names_the_input_and_redacts_private_keys() {
+        let error = AnalysisError::InvalidInput {
             input: InputRef::Descriptor(2),
             reason: format!("RPC rejected wpkh({BIP32_VECTOR1_XPRV}/0/*)"),
         };
         let rendered = error.to_string();
         assert!(
-            rendered.starts_with("descriptor 2 failed normalization: "),
+            rendered.starts_with("invalid input: descriptor 2: "),
             "{rendered}"
         );
         assert!(
@@ -675,7 +670,7 @@ mod tests {
 
     #[test]
     fn a_gateways_index_becomes_the_users_input() {
-        let refused = |input| AnalysisError::DescriptorNormalization {
+        let refused = |input| AnalysisError::InvalidInput {
             input,
             reason: "bad".into(),
         };
@@ -692,14 +687,14 @@ mod tests {
     }
 
     #[test]
-    fn the_node_failures_print_what_the_environment_error_printed() {
+    fn each_node_failure_prints_its_own_message() {
         assert_eq!(
             rpc("", "listunspent").to_string(),
-            "environment unavailable: listunspent: no wallet"
+            "listunspent: no wallet (RPC error -18)"
         );
         assert_eq!(
             rpc("scan wallet", "listunspent").to_string(),
-            "environment unavailable: scan wallet: listunspent: no wallet"
+            "scan wallet: listunspent: no wallet (RPC error -18)"
         );
         for error in [
             AnalysisError::Transport {
@@ -714,16 +709,37 @@ mod tests {
             AnalysisError::UnexpectedReply {
                 message: "x".into(),
             },
-            AnalysisError::Internal {
-                message: "x".into(),
-            },
             AnalysisError::NodeBusy {
                 message: "x".into(),
                 rpc_code: None,
             },
         ] {
-            assert_eq!(error.to_string(), "environment unavailable: x", "{error:?}");
+            assert_eq!(error.to_string(), "x", "{error:?}");
         }
+        assert_eq!(
+            AnalysisError::Internal {
+                message: "x".into()
+            }
+            .to_string(),
+            "internal error: x"
+        );
+        assert_eq!(
+            AnalysisError::Cancelled { on_node: true }.to_string(),
+            "the scan was cancelled"
+        );
+    }
+
+    #[test]
+    fn an_rpc_error_display_redacts_private_keys_and_keeps_the_code() {
+        let error = AnalysisError::Rpc {
+            method: "importdescriptors".into(),
+            context: String::new(),
+            code: -5,
+            message: format!("bad wpkh({BIP32_VECTOR1_XPRV}/0/*)"),
+        };
+        let rendered = error.to_string();
+        assert!(!rendered.contains(BIP32_VECTOR1_XPRV), "{rendered}");
+        assert!(rendered.ends_with("(RPC error -5)"), "{rendered}");
     }
 
     #[test]
@@ -745,7 +761,7 @@ mod tests {
     }
 
     #[test]
-    fn a_lost_wallet_transaction_prints_as_a_missing_one_did() {
+    fn a_lost_wallet_transaction_says_the_node_lists_it() {
         let txid: Txid = TXID.parse().unwrap();
         let lost = AnalysisError::WalletTransactionMissing {
             txid,
@@ -753,7 +769,9 @@ mod tests {
         };
         assert_eq!(
             lost.to_string(),
-            format!("transaction not found: {TXID}: getrawtransaction: gone")
+            format!(
+                "the node lists a transaction it cannot return: {TXID}: getrawtransaction: gone"
+            )
         );
         assert_eq!(lost.clone().in_context("pasted output x:0"), lost);
     }
@@ -883,12 +901,12 @@ mod tests {
         let named = rpc("", "getrawtransaction").in_context("pasted output x:0");
         assert_eq!(
             named.to_string(),
-            "environment unavailable: pasted output x:0: getrawtransaction: no wallet"
+            "pasted output x:0: getrawtransaction: no wallet (RPC error -18)"
         );
         let twice = rpc("transaction t", "getrawtransaction").in_context("pasted output x:0");
         assert_eq!(
             twice.to_string(),
-            "environment unavailable: pasted output x:0: transaction t: getrawtransaction: no wallet"
+            "pasted output x:0: transaction t: getrawtransaction: no wallet (RPC error -18)"
         );
         let txid: Txid = TXID.parse().unwrap();
         for untouched in [
@@ -914,22 +932,28 @@ mod tests {
     }
 
     #[test]
-    fn context_names_a_pasted_output_on_every_node_failure() {
+    fn context_names_a_pasted_output_on_the_failures_of_its_lookup_only() {
         let place = "pasted output x:0";
-        let failures: [fn(String) -> AnalysisError; 6] = [
+        let lookup: [fn(String) -> AnalysisError; 3] = [
             |message| AnalysisError::Transport { message },
-            |message| AnalysisError::Auth { message },
-            |message| AnalysisError::Config { message },
             |message| AnalysisError::NodeBusy {
                 message,
                 rpc_code: Some(-4),
             },
             |message| AnalysisError::UnexpectedReply { message },
-            |message| AnalysisError::Internal { message },
         ];
-        for failure in failures {
+        for failure in lookup {
             let named = failure(format!("{place}: m"));
             assert_eq!(failure("m".into()).in_context(place), named);
+        }
+        // No pasted output causes a credentials, settings or internal error.
+        let elsewhere: [fn(String) -> AnalysisError; 3] = [
+            |message| AnalysisError::Auth { message },
+            |message| AnalysisError::Config { message },
+            |message| AnalysisError::Internal { message },
+        ];
+        for failure in elsewhere {
+            assert_eq!(failure("m".into()).in_context(place), failure("m".into()));
         }
     }
 }

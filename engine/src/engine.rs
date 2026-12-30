@@ -86,11 +86,16 @@ impl<'a, G: BlockchainGateway + ?Sized> AnalysisEngine<'a, G> {
                 &self.settings.history_limit,
             )
             .map_err(|error| {
-                error.at_resolved(|index| {
+                let placed = error.at_resolved(|index| {
                     origins
                         .get(index)
                         .map_or(InputRef::Unplaced, |&origin| InputRef::Descriptor(origin))
-                })
+                });
+                // With one descriptor given, any one the gateway could not place is that one.
+                match raw_descriptors.as_slice() {
+                    [_] => placed.at_input(InputRef::Descriptor(1)),
+                    _ => placed,
+                }
             })?;
         self.mark_phase(ScanPhase::Analyzing);
         let mut graph = TxGraph::from_wallet_history(history);

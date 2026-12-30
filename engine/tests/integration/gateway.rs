@@ -532,3 +532,62 @@ fn a_descriptor_core_refuses_leaves_no_key_in_the_error() {
     }
     assert!(refused >= 80, "only {refused} refused");
 }
+
+#[test]
+fn a_hardened_step_after_a_public_key_is_invalid_input() {
+    use stealth_engine::error::{AnalysisError, InputRef};
+    let node = node();
+    let gateway = gateway_for(&node);
+    // BIP-32 test vector 1's master public key, as tpub.
+    let tpub = "tpubD6NzVbkrYhZ4XgiXtGrdW5XDAPFCL9h7we1vwNCpn8tGbBcgfVYjXyhWo4E1xkh56hjod1RhGjxbaTLV3X4FyWuejifB9jusQ46QzG87VKp";
+    let error = AnalysisEngine::new(&gateway, EngineSettings::default())
+        .analyze(ScanTarget::Descriptor(format!("wpkh({tpub}/0h/*)")))
+        .expect_err("a public key cannot derive a hardened step");
+    assert!(
+        matches!(
+            &error,
+            AnalysisError::InvalidInput {
+                input: InputRef::Descriptor(1),
+                ..
+            }
+        ),
+        "{error:?}"
+    );
+    assert!(!format!("{error:?}").contains(&tpub[..20]), "{error:?}");
+}
+
+#[test]
+fn a_node_without_wallet_support_is_unserved_history_with_and_without_a_cache_wallet() {
+    use stealth_engine::error::{AnalysisError, HistoryUnavailableReason};
+    let exe = corepc_node::exe_path().expect("bitcoind not found");
+    let mut conf = corepc_node::Conf::default();
+    conf.args.push("-disablewallet");
+    conf.wallet = None;
+    let node = Node::with_conf(exe, &conf).expect("failed to start bitcoind");
+    let gateway = gateway_for(&node);
+    let address = "bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080";
+    for persist in [false, true] {
+        let error = gateway
+            .scan_descriptors(
+                &[ResolvedDescriptor {
+                    desc: format!("addr({address})"),
+                    internal: false,
+                    active: false,
+                    range_end: 0,
+                }],
+                persist,
+                &HistoryLimit::default(),
+            )
+            .expect_err("no wallet to scan with");
+        assert!(
+            matches!(
+                &error,
+                AnalysisError::HistoryUnavailable {
+                    reason: HistoryUnavailableReason::NoWalletSupport,
+                    ..
+                }
+            ),
+            "persist={persist}: {error:?}"
+        );
+    }
+}

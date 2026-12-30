@@ -103,6 +103,13 @@ mod rpc_auth {
             "{}",
             failure.message
         );
+        assert!(
+            failure
+                .message
+                .starts_with("cannot read the RPC cookie file: "),
+            "{}",
+            failure.message
+        );
         assert!(failure.message.contains("not found"), "{}", failure.message);
     }
 

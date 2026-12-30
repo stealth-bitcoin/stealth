@@ -15,7 +15,8 @@ use stealth_model::gateway::{BlockchainGateway, ResolvedDescriptor};
 use stealth_model::progress::{ScanPhase, ScanProgress};
 
 use crate::rpc::{
-    history_unavailable, import_call_error, BitcoinCoreRpc, RESCAN_BLOCKS_MISSING, RPC_MISC_ERROR,
+    import_call_error, needs_private_keys, wallet_call_error, BitcoinCoreRpc,
+    RESCAN_BLOCKS_MISSING, RPC_MISC_ERROR,
 };
 use crate::scrub::{refused_by, without_inputs};
 
@@ -37,14 +38,36 @@ impl BitcoinCoreRpc {
             .filter_map(|result| result.error.as_ref())
             .collect();
         let inputs: Vec<String> = descriptors.iter().map(|d| d.desc.clone()).collect();
+        // Core gives the same failure once per descriptor; each is said once.
         let messages = failures
             .iter()
             .map(|error| {
                 without_inputs(&error.message, &inputs)
                     .unwrap_or_else(|| refused_by("importdescriptors").to_owned())
             })
-            .collect::<Vec<_>>()
+            .fold(Vec::<String>::new(), |said, message| {
+                if said.contains(&message) {
+                    said
+                } else {
+                    [said, vec![message]].concat()
+                }
+            })
             .join("; ");
+        // A hardened step after a public key is the descriptor's fault; results come in
+        // the order of the descriptors imported, which names it.
+        if let Some((index, refused)) = results.iter().enumerate().find_map(|(index, result)| {
+            result
+                .error
+                .as_ref()
+                .filter(|error| !result.success && needs_private_keys(&error.message))
+                .map(|error| (index, error))
+        }) {
+            return Err(AnalysisError::invalid_input(
+                InputRef::Resolved(index),
+                without_inputs(&refused.message, &inputs)
+                    .unwrap_or_else(|| refused_by("importdescriptors").to_owned()),
+            ));
+        }
         let all_unservable = !failures.is_empty()
             && failures.iter().all(|error| {
                 error.code == Some(RPC_MISC_ERROR)
@@ -89,7 +112,7 @@ impl BitcoinCoreRpc {
                     json!(true),
                 ],
             )
-            .map_err(history_unavailable)?;
+            .map_err(wallet_call_error)?;
         Ok(())
     }
 
@@ -98,18 +121,23 @@ impl BitcoinCoreRpc {
     }
 
     fn list_wallets(&self) -> Result<Vec<String>, AnalysisError> {
-        self.call::<Vec<String>>(None, "listwallets", Vec::new())
+        self.call_rpc::<Vec<String>>(None, "listwallets", Vec::new())
+            .map_err(wallet_call_error)
     }
 
     fn list_wallet_dir(&self) -> Result<Vec<String>, AnalysisError> {
-        let response = self.call::<ListWalletDirResponse>(None, "listwalletdir", Vec::new())?;
+        let response = self
+            .call_rpc::<ListWalletDirResponse>(None, "listwalletdir", Vec::new())
+            .map_err(wallet_call_error)?;
         Ok(response.wallets.into_iter().map(|w| w.name).collect())
     }
 
     // Loading a wallet whose best block is behind the tip makes Core
     // rescan only the missing blocks (the cheap catch-up we want).
     fn load_wallet(&self, wallet_name: &str) -> Result<(), AnalysisError> {
-        let _ = self.call::<Value>(None, "loadwallet", vec![json!(wallet_name)])?;
+        let _ = self
+            .call_rpc::<Value>(None, "loadwallet", vec![json!(wallet_name)])
+            .map_err(wallet_call_error)?;
         Ok(())
     }
 
@@ -208,10 +236,9 @@ impl BitcoinCoreRpc {
             params.push(json!([0, 0]));
         }
         let addresses: Vec<String> = self.call(None, "deriveaddresses", params)?;
-        let first = addresses
-            .into_iter()
-            .next()
-            .ok_or_else(|| AnalysisError::unexpected_reply("descriptor derives no address"))?;
+        let first = addresses.into_iter().next().ok_or_else(|| {
+            AnalysisError::unexpected_reply("deriveaddresses: the descriptor derives no address")
+        })?;
         // Sent on to setlabel and getaddressinfo, so it must be an address, not whatever a
         // server that is not Core echoed back.
         first
@@ -461,7 +488,7 @@ mod tests {
     use super::{cache_wallet_name, scan_wallet_name, BitcoinCoreRpc};
     use crate::test_support::{fake_node, ADDR};
     use serde_json::json;
-    use stealth_model::error::AnalysisError;
+    use stealth_model::error::{AnalysisError, HistoryUnavailableReason, InputRef};
     use stealth_model::gateway::ResolvedDescriptor;
     use stealth_model::scan::HistoryLimit;
 
@@ -628,6 +655,141 @@ mod tests {
                         }
                     }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn one_rescan_failure_for_every_descriptor_is_said_once() {
+        // Core repeats its long message once per descriptor whose rescan failed.
+        let failures = [rescan_failure(PRUNED), rescan_failure(PRUNED)];
+        let error = BitcoinCoreRpc::check_imports(&failures, &[]).expect_err("pruned");
+        let message = error.to_string();
+        assert_eq!(message.matches("Rescan failed").count(), 1, "{message}");
+    }
+
+    #[test]
+    fn a_hardened_step_after_a_public_key_is_invalid_input_named_by_its_import() {
+        // Core takes such a descriptor in getdescriptorinfo and refuses it on import.
+        let ok: super::ImportResult = serde_json::from_value(json!({ "success": true })).unwrap();
+        let refused = import(
+            -4,
+            "Cannot expand descriptor. Probably because of hardened derivations without \
+             private keys provided",
+        );
+        assert!(
+            matches!(
+                BitcoinCoreRpc::check_imports(&[ok, refused], &[]),
+                Err(AnalysisError::InvalidInput {
+                    input: InputRef::Resolved(1),
+                    ref reason, .. }) if reason.contains("hardened")
+            ),
+            "must be the second input's fault"
+        );
+    }
+
+    fn cache_scan(rpc: &BitcoinCoreRpc) -> AnalysisError {
+        use stealth_model::gateway::BlockchainGateway;
+        rpc.scan_descriptors(
+            &[ResolvedDescriptor {
+                desc: format!("addr({ADDR})"),
+                internal: false,
+                active: false,
+                range_end: 0,
+            }],
+            true,
+            &HistoryLimit::default(),
+        )
+        .expect_err("the cache wallet cannot be had")
+    }
+
+    #[test]
+    fn a_node_without_wallet_support_is_unserved_history_on_the_cache_path_too() {
+        let rpc = fake_node(
+            "listwallets",
+            json!({ "code": -32601, "message": "Method not found" }),
+        );
+        let error = cache_scan(&rpc);
+        assert!(
+            matches!(
+                &error,
+                AnalysisError::HistoryUnavailable {
+                    reason: HistoryUnavailableReason::NoWalletSupport,
+                    message, .. } if message.starts_with("listwallets: ")
+            ),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn a_cache_wallet_a_pruned_node_cannot_load_is_unserved_history() {
+        use crate::test_support::serve_node;
+        let rpc = serve_node(|method| {
+            let result = match method {
+                "listwallets" => json!([]),
+                "listwalletdir" => json!({ "wallets": [{ "name": super::cache_wallet_name(&[
+                    ResolvedDescriptor {
+                        desc: format!("addr({ADDR})"),
+                        internal: false,
+                        active: false,
+                        range_end: 0,
+                    },
+                ]) }] }),
+                "loadwallet" => {
+                    // Core's text (wallet/wallet.cpp), behind loadwallet's own prefix.
+                    let error = json!({
+                        "code": -4,
+                        "message": "Wallet loading failed. Prune: last wallet synchronisation \
+                                    goes beyond pruned data. You need to -reindex (download the \
+                                    whole blockchain again in case of a pruned node)",
+                    });
+                    let reply = json!({ "result": null, "error": error });
+                    return ("500 Internal Server Error", reply.to_string());
+                }
+                other => panic!("unexpected call {other}"),
+            };
+            (
+                "200 OK",
+                json!({ "result": result, "error": null }).to_string(),
+            )
+        });
+        let error = cache_scan(&rpc);
+        assert!(
+            matches!(
+                &error,
+                AnalysisError::HistoryUnavailable {
+                    reason: HistoryUnavailableReason::Pruned,
+                    message, .. } if message.starts_with("loadwallet: ")
+            ),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn a_hardened_step_refusal_that_quotes_the_descriptor_keeps_no_trace_of_it() {
+        use crate::test_support::PUBLISHED_KEYS;
+        let key = PUBLISHED_KEYS[1];
+        let desc = format!("wpkh({key}/0h/*)");
+        let refused = import(
+            -4,
+            &format!("Cannot expand descriptor. Probably because of hardened derivations without private keys provided: {desc}"),
+        );
+        let descriptor = ResolvedDescriptor {
+            desc,
+            internal: false,
+            active: false,
+            range_end: 0,
+        };
+        let error = BitcoinCoreRpc::check_imports(&[refused], &[descriptor]).expect_err("refused");
+        assert!(
+            matches!(error, AnalysisError::InvalidInput { .. }),
+            "{error:?}"
+        );
+        let chars: Vec<char> = key.chars().collect();
+        for text in [error.to_string(), format!("{error:?}")] {
+            for window in chars.windows(4) {
+                let window: String = window.iter().collect();
+                assert!(!text.contains(&window), "{window:?} in {text}");
             }
         }
     }

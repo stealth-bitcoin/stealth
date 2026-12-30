@@ -394,7 +394,7 @@ fn utxo_scan_with_an_address_of_another_network_is_a_descriptor_error() {
     assert!(
         matches!(
             error,
-            stealth_engine::error::AnalysisError::DescriptorNormalization { .. }
+            stealth_engine::error::AnalysisError::InvalidInput { .. }
         ),
         "{error:?}"
     );

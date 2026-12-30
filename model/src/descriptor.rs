@@ -370,7 +370,7 @@ mod tests {
         struct Rejecting;
         impl DescriptorNormalizer for Rejecting {
             fn normalize(&self, _: &str) -> Result<Vec<String>, AnalysisError> {
-                Err(AnalysisError::DescriptorNormalization {
+                Err(AnalysisError::InvalidInput {
                     input: crate::error::InputRef::Unplaced,
                     reason: "no expansion".into(),
                 })
@@ -379,7 +379,7 @@ mod tests {
         let error = normalize_descriptors(&["wpkh(xpub/<0;1>/*)".to_owned()], 99, &Rejecting)
             .expect_err("a partial scan must not start");
         assert!(
-            matches!(error, AnalysisError::DescriptorNormalization { .. }),
+            matches!(error, AnalysisError::InvalidInput { .. }),
             "{error:?}"
         );
     }

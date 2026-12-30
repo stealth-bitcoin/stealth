@@ -130,15 +130,19 @@ println!("clean: {}", report.summary.clean);
   loading or a wallet still rescanning (-4), with Core's code in its
   `rpc_code`, `UnexpectedReply` a reply that cannot be read, `Config` a node
   URL or config file that cannot be used, `Internal` a failure on this
-  machine, and `DescriptorNormalization` a descriptor the node cannot parse.
+  machine, and `InvalidInput` a descriptor the node cannot parse or derive (a
+  hardened step after a public key, or one with no address).
   `getrawtransaction`'s -5 stays `TransactionNotFound`, except for a
   confirmed transaction the wallet lists and the node then cannot return:
   `WalletTransactionMissing` with a synced txindex, `HistoryUnavailable`
   without one, as a node without `-txindex` cannot look a confirmed
   transaction up: its reason is `Pruned` on a pruned node, which cannot run
   `-txindex`, and `NoTxindex` on any other. A rescan aborted on the node is
-  `Cancelled`. Messages name the call and never carry the credentials, a
-  cookie path or the text of a descriptor.
+  `Cancelled`. `createwallet` is `HistoryUnavailable` only for a node without
+  wallet RPCs or built without descriptor wallets; its other -4 answers (a
+  database or disk error) stay `Rpc`, without the node's paths. Messages name
+  the call and never carry the credentials, a cookie path or the text of a
+  descriptor.
 - For robust transaction lookups beyond wallet-only data, running `bitcoind`
   with `txindex=1` is recommended.
 

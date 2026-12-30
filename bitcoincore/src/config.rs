@@ -68,11 +68,11 @@ impl fmt::Debug for RpcAuth {
 impl BitcoinCoreConfig {
     pub fn from_ini_file(path: impl AsRef<Path>) -> Result<Self, AnalysisError> {
         let path = path.as_ref();
-        let ini =
-            Ini::load_from_file(path).map_err(|error| AnalysisError::config(error.to_string()))?;
-        let section = ini
-            .section(Some("bitcoin"))
-            .ok_or_else(|| AnalysisError::config("missing [bitcoin] section"))?;
+        let ini = Ini::load_from_file(path)
+            .map_err(|error| AnalysisError::config(format!("{}: {error}", path.display())))?;
+        let section = ini.section(Some("bitcoin")).ok_or_else(|| {
+            AnalysisError::config(format!("{}: missing [bitcoin] section", path.display()))
+        })?;
 
         let network = section
             .get("network")
@@ -446,7 +446,10 @@ mod tests {
         let dir = temp_dir("ini-errors");
         let missing = dir.join("absent.ini");
         let error = BitcoinCoreConfig::from_ini_file(&missing).expect_err("no such file");
-        assert!(matches!(&error, AnalysisError::Config { .. }), "{error:?}");
+        assert!(
+            matches!(&error, AnalysisError::Config { message, .. } if message.contains("absent.ini")),
+            "{error:?}"
+        );
         let no_section = dir.join("no-section.ini");
         std::fs::write(&no_section, "[other]\nnetwork = regtest\n").unwrap();
         let error = BitcoinCoreConfig::from_ini_file(&no_section).expect_err("no [bitcoin]");

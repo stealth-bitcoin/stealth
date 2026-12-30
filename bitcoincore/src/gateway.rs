@@ -18,7 +18,7 @@ use stealth_model::progress::{ScanPhase, ScanProgress};
 use stealth_model::scan::HistoryLimit;
 
 use crate::rpc::{
-    descriptor_info_error, utxo_set_answers, BitcoinCoreRpc, JsonRpcError, RpcError,
+    derive_error, descriptor_info_error, utxo_set_answers, BitcoinCoreRpc, JsonRpcError, RpcError,
     RPC_METHOD_NOT_FOUND,
 };
 use crate::wallet::{cache_wallet_name, scan_wallet_name, CacheState, WalletGuard};
@@ -36,7 +36,7 @@ impl BlockchainGateway for BitcoinCoreRpc {
         match response.multipath_expansion {
             Some(paths) if !paths.is_empty() => Ok(paths),
             // `descriptor` alone would be the first path, a partial scan.
-            _ if is_multipath(&canonical) => Err(AnalysisError::descriptor_normalization(
+            _ if is_multipath(&canonical) => Err(AnalysisError::invalid_input(
                 InputRef::Unplaced,
                 "this node does not expand multipath descriptors (Bitcoin Core 29.0 \
                          or later does); pass each path as its own descriptor",
@@ -54,7 +54,9 @@ impl BlockchainGateway for BitcoinCoreRpc {
         if descriptor.desc.contains('*') {
             params.push(json!([0, descriptor.range_end]));
         }
-        let strings: Vec<String> = self.call(None, "deriveaddresses", params)?;
+        let strings: Vec<String> = self
+            .call_rpc(None, "deriveaddresses", params)
+            .map_err(derive_error)?;
         // The reply to a call that carried the descriptor may be the descriptor itself, from
         // a server that is not Core: neither it nor the parser's reading of it is quoted.
         strings
@@ -122,7 +124,7 @@ impl BlockchainGateway for BitcoinCoreRpc {
             let wallet_name = scan_wallet_name(
                 SystemTime::now()
                     .duration_since(UNIX_EPOCH)
-                    .map_err(|error| AnalysisError::internal(error.to_string()))?
+                    .map_err(|error| AnalysisError::internal(format!("system clock: {error}")))?
                     .as_millis(),
             );
             self.create_watch_only_wallet(&wallet_name)?;
@@ -315,6 +317,33 @@ mod tests {
     use stealth_model::error::{AnalysisError, InputRef};
 
     #[test]
+    fn a_descriptor_the_node_cannot_derive_without_private_keys_is_invalid_input() {
+        use stealth_model::gateway::{BlockchainGateway, ResolvedDescriptor};
+        let rpc = fake_node(
+            "deriveaddresses",
+            json!({ "code": -5, "message": "Cannot derive script without private keys" }),
+        );
+        let error = rpc
+            .derive_addresses(&ResolvedDescriptor {
+                desc: format!("addr({ADDR})"),
+                internal: false,
+                active: false,
+                range_end: 0,
+            })
+            .expect_err("a hardened step after a public key");
+        assert!(
+            matches!(
+                &error,
+                AnalysisError::InvalidInput {
+                    input: InputRef::Unplaced,
+                    ..
+                }
+            ),
+            "{error:?}"
+        );
+    }
+
+    #[test]
     fn an_address_the_node_derives_that_cannot_be_read_is_an_unexpected_reply() {
         use stealth_model::gateway::{BlockchainGateway, ResolvedDescriptor};
         let rpc = answering_node(vec![("deriveaddresses", json!(["not-an-address"]))]);
@@ -359,7 +388,7 @@ mod tests {
             .normalize_descriptor("addr(bogus)")
             .expect_err("Core rejected it");
         assert!(
-            matches!(error, AnalysisError::DescriptorNormalization { .. }),
+            matches!(error, AnalysisError::InvalidInput { .. }),
             "{error:?}"
         );
     }
@@ -405,7 +434,7 @@ mod tests {
         let error = rpc
             .normalize_descriptor(MULTIPATH)
             .expect_err("only the first path would be scanned");
-        let AnalysisError::DescriptorNormalization {
+        let AnalysisError::InvalidInput {
             input: InputRef::Unplaced,
             reason: message,
             ..
@@ -430,7 +459,7 @@ mod tests {
         assert!(
             matches!(
                 &error,
-                AnalysisError::DescriptorNormalization { reason, .. } if reason.contains("multipath")
+                AnalysisError::InvalidInput { reason, .. } if reason.contains("multipath")
             ),
             "{error:?}"
         );
@@ -470,6 +499,35 @@ mod tests {
             json!({ "code": -32601, "message": "Method not found" }),
         );
         assert_eq!(rpc.pruned(), Ok(false));
+    }
+
+    #[test]
+    fn a_descriptor_without_an_address_is_invalid_input() {
+        use stealth_model::gateway::{BlockchainGateway, ResolvedDescriptor};
+        // Core's answer to deriveaddresses for pk(KEY) or raw(51) (rpc/output_script.cpp).
+        let rpc = fake_node(
+            "deriveaddresses",
+            json!({ "code": -5, "message": "Descriptor does not have a corresponding address" }),
+        );
+        let error = rpc
+            .derive_addresses(&ResolvedDescriptor {
+                desc: "raw(51)#8lvh9jxk".into(),
+                internal: false,
+                active: false,
+                range_end: 0,
+            })
+            .expect_err("no address");
+        assert!(
+            matches!(
+                &error,
+                AnalysisError::InvalidInput {
+                    input: InputRef::Unplaced,
+                    reason,
+                    ..
+                } if reason == "Descriptor does not have a corresponding address"
+            ),
+            "{error:?}"
+        );
     }
 
     #[test]

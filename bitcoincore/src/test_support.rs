@@ -175,9 +175,6 @@ pub(crate) fn assert_names_call_and_txid(
     call: &str,
 ) {
     let message = result.unwrap_err().to_string();
-    let body = message
-        .strip_prefix("environment unavailable: ")
-        .unwrap_or(&message);
-    assert!(body.starts_with(&format!("{call}: ")), "{message}");
+    assert!(message.starts_with(&format!("{call}: ")), "{message}");
     assert!(message.contains(TXID), "{message}");
 }
