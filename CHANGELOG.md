@@ -71,6 +71,10 @@ Rust version: 1.93.1.
   path on the node. The cache wallet's calls are read as the scan wallet's: a
   node without wallet support, or a cache wallet in pruned blocks, is
   `HistoryUnavailable` on either path.
+- `stealth-model`: `AnalysisError::kind` gives every error an `ErrorKind`, a
+  closed set to match exhaustively; a new kind is a breaking release. Each kind
+  has a stable name (`ErrorKind::name`), as do an input's kind and a history's
+  reason.
 
 ### Fixed
 
