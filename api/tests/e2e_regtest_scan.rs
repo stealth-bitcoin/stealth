@@ -372,3 +372,95 @@ impl ApiServer {
         }
     }
 }
+
+async fn gateway_with(rpc_url: String, user: String, pass: String) -> BitcoinCoreRpc {
+    tokio::task::spawn_blocking(move || {
+        BitcoinCoreRpc::from_url(&rpc_url, Some(user), Some(pass)).expect("failed to build gateway")
+    })
+    .await
+    .unwrap()
+}
+
+async fn post_scan(server: &ApiServer, body: Value) -> ScanResponse {
+    let response = reqwest::Client::new()
+        .post(server.url("/api/wallet/scan"))
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    let status = response.status();
+    let body: Value = response.json().await.unwrap();
+    ScanResponse { status, body }
+}
+
+#[tokio::test]
+async fn a_txid_the_node_does_not_know_is_404_never_502() {
+    let node = start_node();
+    let (user, pass) = read_cookie_file(&node.params.cookie_file).expect("cookie");
+    let server = ApiServer::spawn(gateway_with(node.rpc_url(), user, pass).await).await;
+    let unknown = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+    let answer = post_scan(
+        &server,
+        json!({ "utxos": [{ "txid": unknown, "vout": 0 }] }),
+    )
+    .await;
+    assert_eq!(answer.status, StatusCode::NOT_FOUND, "{}", answer.body);
+    assert_eq!(answer.body["error"]["code"], "not_found");
+    let message = answer.body["error"]["message"].as_str().unwrap_or_default();
+    assert!(message.contains(unknown), "{message}");
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn a_descriptor_the_node_cannot_parse_is_400() {
+    let node = start_node();
+    let (user, pass) = read_cookie_file(&node.params.cookie_file).expect("cookie");
+    let server = ApiServer::spawn(gateway_with(node.rpc_url(), user, pass).await).await;
+    let answer = post_scan(&server, json!({ "descriptor": "addr(not-an-address)" })).await;
+    assert_eq!(answer.status, StatusCode::BAD_REQUEST, "{}", answer.body);
+    assert_eq!(answer.body["error"]["code"], "invalid_input");
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn credentials_the_node_refuses_are_502_and_never_echoed() {
+    let node = start_node();
+    let secret = "hunter2-not-echoed";
+    let server =
+        ApiServer::spawn(gateway_with(node.rpc_url(), "nobody".into(), secret.into()).await).await;
+    let answer = post_scan(
+        &server,
+        json!({ "descriptor": "addr(bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080)" }),
+    )
+    .await;
+    assert_eq!(answer.status, StatusCode::BAD_GATEWAY, "{}", answer.body);
+    assert_eq!(answer.body["error"]["code"], "node_auth_failed");
+    assert!(!answer.body.to_string().contains(secret), "{}", answer.body);
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn a_node_that_is_not_listening_is_503() {
+    let server = ApiServer::spawn(
+        gateway_with("http://127.0.0.1:1".into(), "alice".into(), "s3cret".into()).await,
+    )
+    .await;
+    let answer = post_scan(
+        &server,
+        json!({ "descriptor": "addr(bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080)" }),
+    )
+    .await;
+    assert_eq!(
+        answer.status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "{}",
+        answer.body
+    );
+    assert_eq!(answer.body["error"]["code"], "node_unreachable");
+    assert!(
+        !answer.body.to_string().contains("s3cret"),
+        "{}",
+        answer.body
+    );
+    server.stop().await;
+}

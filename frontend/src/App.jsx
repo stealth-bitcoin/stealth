@@ -61,7 +61,12 @@ export default function App() {
         setLimitExceeded(next.limit_exceeded)
         setScanId(null)
       } else if (next.state === 'failed') {
-        setError(next.error ? `Scan failed: ${next.error}` : 'Scan failed. Please try again.')
+        // The API sends an { code, message } object; an older one sent a string.
+        setError(
+          next.error
+            ? `Scan failed: ${next.error.message ?? next.error}`
+            : 'Scan failed. Please try again.',
+        )
         setScreen('input')
         setScanId(null)
       } else if (next.state === 'cancelled') {

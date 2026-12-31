@@ -504,7 +504,8 @@ impl std::fmt::Display for InputRef {
 /// variant of the error is given its kind in this crate, where the match is
 /// exhaustive. A new kind is a breaking release.
 ///
-/// Each kind has a stable [`name`](Self::name), for answers a program reads.
+/// Each kind has a stable [`name`](Self::name), for answers a program reads;
+/// `stealth-api` answers a failure with its kind's name as the error code.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ErrorKind {
     /// Fix the input.
