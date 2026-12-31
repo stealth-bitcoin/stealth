@@ -85,24 +85,59 @@ describe('App scan flow', () => {
     expect(screen.getByText(SHORT_DESC)).toBeTruthy()
   })
 
-  it('returns to the input screen with a friendly message when the scan fails', async () => {
-    queueJobs(job('failed', { error: { code: 'invalid_input', message: 'Descriptor is invalid' } }))
+  it('returns to the input screen saying what to fix when the scan fails', async () => {
+    queueJobs(
+      job('failed', {
+        error: { code: 'invalid_input', message: 'invalid input: the node cannot parse descriptor' },
+      }),
+    )
     render(<App />)
     await submitScan()
     await tick()
     expect(screen.getByPlaceholderText(/paste a descriptor/i)).toBeTruthy()
-    expect(screen.getByRole('alert').textContent).toBe('Scan failed: Descriptor is invalid')
+    const alert = screen.getByRole('alert').textContent
+    expect(alert).toMatch(/check the descriptor, address or outputs/i)
+    expect(alert).toContain('Details: invalid input: the node cannot parse descriptor')
   })
 
-  it('still reads a failed job whose error is a plain string', async () => {
-    queueJobs(job('failed', { error: 'Descriptor is invalid' }))
+  it('asks to start the node when the job could not reach it', async () => {
+    queueJobs(
+      job('failed', {
+        error: { code: 'node_unreachable', message: 'getdescriptorinfo: could not reach the node' },
+      }),
+    )
     render(<App />)
     await submitScan()
     await tick()
-    expect(screen.getByRole('alert').textContent).toBe('Scan failed: Descriptor is invalid')
+    expect(screen.getByRole('alert').textContent).toMatch(/start the node/i)
   })
 
-  it('falls back to a generic message when a failed job has no error string', async () => {
+  it('asks to check the credentials when the node refused them', async () => {
+    queueJobs(job('failed', { error: { code: 'node_auth_failed', message: 'refused' } }))
+    render(<App />)
+    await submitScan()
+    await tick()
+    expect(screen.getByRole('alert').textContent).toMatch(/check the rpc user and password/i)
+  })
+
+  it('points at the node when a scanned history holds a transaction the node cannot return', async () => {
+    queueJobs(
+      job('failed', {
+        error: {
+          code: 'node_tx_missing',
+          message: 'the node lists a transaction it cannot return: gettransaction t',
+        },
+      }),
+    )
+    render(<App />)
+    await submitScan()
+    await tick()
+    const alert = screen.getByRole('alert').textContent
+    expect(alert).toMatch(/your bitcoin node lists a transaction/i)
+    expect(alert).not.toMatch(/check the transaction id/i)
+  })
+
+  it('falls back to a generic message when a failed job has no error', async () => {
     queueJobs(job('failed'))
     render(<App />)
     await submitScan()
@@ -126,6 +161,17 @@ describe('App scan flow', () => {
     expect(screen.getByPlaceholderText(/paste a descriptor/i)).toBeTruthy()
     expect(screen.getByRole('alert').textContent).toMatch(/could not start the scan/i)
     expect(getScan).not.toHaveBeenCalled()
+  })
+
+  it('says what to fix when the API refuses to start the scan', async () => {
+    const refused = new Error('HTTP 400')
+    refused.apiError = { code: 'invalid_input', message: '`utxos` must not be empty' }
+    startScan.mockRejectedValue(refused)
+    render(<App />)
+    await submitScan()
+    const alert = screen.getByRole('alert').textContent
+    expect(alert).toMatch(/check the descriptor, address or outputs/i)
+    expect(alert).toContain('`utxos` must not be empty')
   })
 
   it('clears the previous error when a new scan is submitted', async () => {
@@ -247,7 +293,13 @@ describe('App scan flow', () => {
   describe('a history above the limit', () => {
     const tooLarge = () =>
       job('failed', {
-        error: "analysis failed: this scan's history holds 12345 transactions",
+        error: {
+          code: 'history_too_large',
+          message: "this scan's history holds 12345 transactions",
+          of: 'wallet',
+          tx_count: 12345,
+          limit: 5000,
+        },
         limit_exceeded: { tx_count: 12345, limit: 5000 },
       })
 

@@ -4,6 +4,7 @@ import LoadingScreen from './screens/LoadingScreen'
 import ReportScreen from './screens/ReportScreen'
 import ErrorBoundary from './components/ErrorBoundary'
 import { startScan, getScan, cancelScan } from './services/walletService'
+import { scanErrorMessage } from './lib/scanErrorMessage'
 
 const POLL_INTERVAL_MS = 1000
 const MAX_POLL_FAILURES = 5
@@ -61,12 +62,7 @@ export default function App() {
         setLimitExceeded(next.limit_exceeded)
         setScanId(null)
       } else if (next.state === 'failed') {
-        // The API sends an { code, message } object; an older one sent a string.
-        setError(
-          next.error
-            ? `Scan failed: ${next.error.message ?? next.error}`
-            : 'Scan failed. Please try again.',
-        )
+        setError(scanErrorMessage(next.error))
         setScreen('input')
         setScanId(null)
       } else if (next.state === 'cancelled') {
@@ -95,7 +91,9 @@ export default function App() {
       id = await startScan(nextScan.body)
     } catch (err) {
       console.error('Failed to start scan:', err)
-      setError('Could not start the scan. Please try again.')
+      setError(
+        err.apiError ? scanErrorMessage(err.apiError) : 'Could not start the scan. Please try again.',
+      )
       setScreen('input')
       cancelWaiting.current?.resolve()
       cancelWaiting.current = null

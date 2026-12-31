@@ -32,6 +32,17 @@ describe('startScan', () => {
     stubFetch({ ok: false, status: 400 })
     await expect(startScan({ descriptor: 'x' })).rejects.toThrow(/failed to start/i)
   })
+
+  it("keeps the API's error object on the thrown error", async () => {
+    const error = { code: 'invalid_input', message: '`max_txs` and `no_limits` cannot be combined' }
+    stubFetch({ ok: false, status: 400, json: () => Promise.resolve({ error }) })
+    await expect(startScan({ descriptor: 'x' })).rejects.toMatchObject({ apiError: error })
+  })
+
+  it('throws without an error object when the body is not JSON', async () => {
+    stubFetch({ ok: false, status: 502, json: () => Promise.reject(new SyntaxError('not JSON')) })
+    await expect(startScan({ descriptor: 'x' })).rejects.toMatchObject({ apiError: null })
+  })
 })
 
 describe('getScan', () => {
